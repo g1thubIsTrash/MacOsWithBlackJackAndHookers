@@ -1,3 +1,5 @@
-# Build-Ergebnis (./build.sh)
+# Build-Ergebnis (./build.sh), wird als Release-ZIP veröffentlicht
 *.app/
+*.zip
+.vscode/
 .DS_Store

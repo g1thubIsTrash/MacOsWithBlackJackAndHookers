@@ -19,13 +19,27 @@ Solange kein Menü offen ist und das Dock nicht benutzt wird, misst und zeichnet
 
 Die Komponenten sind unabhängig voneinander. Eine lässt sich abschalten, indem man ihre `Start()`-Zeile in `main.go` entfernt.
 
-## Voraussetzungen
+## Herunterladen
+
+Die fertige App liegt als ZIP unter [Releases](../../releases/latest).
+ZIP entpacken und `MacOsWithBlackjackAndHookers.app` nach `/Programme` ziehen.
+
+Die App ist nicht von Apple notarisiert, deshalb blockiert macOS den ersten Start.
+Einmalig freigeben: Systemeinstellungen → Datenschutz & Sicherheit → „Dennoch öffnen“, oder im Terminal:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/MacOsWithBlackjackAndHookers.app
+```
+
+## Selbst bauen
+
+### Voraussetzungen
 
 - macOS 14 oder neuer (entwickelt auf macOS 26, Apple Silicon)
 - Go 1.25 oder neuer
 - Xcode Command Line Tools (`xcode-select --install`)
 
-## Bauen und starten
+### Bauen und starten
 
 ```sh
 ./build.sh
