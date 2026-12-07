@@ -1,4 +1,4 @@
-# Build-Ergebnis (./build.sh), wird als Release-ZIP veröffentlicht
+# Build output (./build.sh), published as a release ZIP
 *.app/
 *.zip
 .vscode/

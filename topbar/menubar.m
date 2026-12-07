@@ -1,15 +1,15 @@
-// Menüleisten-UI: drei einzeln verschiebbare Anzeigen (CPU/GPU, RAM, Leistung), jede in den
-// Einstellungen abschaltbar, + Ein-/Ausblenden von Symbolen (Prinzip wie SaneBar/Hidden Bar).
+// Menu bar UI: three individually movable displays (CPU/GPU, RAM, power), each of which can be
+// turned off in the settings, + showing/hiding of icons (same principle as SaneBar/Hidden Bar).
 //
-// Standard-Reihenfolge (von links nach rechts):
-//   [versteckte Symbole]  │  ‹  [CPU/GPU] [RAM] [W]
-// Jedes Element lässt sich per ⌘-Ziehen verschieben, die Position wird gespeichert.
-// Alles links vom Trenner „│“ wird ausgeblendet, indem der Trenner auf 10.000 pt
-// verbreitert wird und die Symbole aus dem Bildschirm schiebt (siehe „Ausblenden“).
+// Default order (left to right):
+//   [hidden icons]  │  ‹  [CPU/GPU] [RAM] [W]
+// Every item can be moved with ⌘-drag; its position is saved.
+// Everything left of the separator “│” is hidden by widening the separator to 10,000 pt,
+// which pushes the icons off screen (see “Hiding”).
 //
-// Menüs: Leistung → Akku + energiehungrigste Apps, RAM → Belegung + speicherhungrigste Apps,
-// CPU/GPU → Temperaturen. Die Apps werden nur gemessen, solange ein Menü offen ist; die letzte
-// Messung bleibt danach 30 s als Basis erhalten, damit ein Menüwechsel sofort Werte zeigt.
+// Menus: power → battery + most energy-hungry apps, RAM → usage + most memory-hungry apps,
+// CPU/GPU → temperatures. Apps are only measured while a menu is open; the last measurement
+// is kept as a baseline for 30 s afterwards so that switching menus shows values immediately.
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include "menubar.h"
@@ -19,33 +19,33 @@
 
 static const CGFloat kCollapsedLength = 10000;
 static const CGFloat kHeight = 22;
-static const CGFloat kItemPadding = 0; // kein eigener Rand – den Abstand regelt macOS (NSStatusItemSpacing)
+static const CGFloat kItemPadding = 0; // no padding of our own – macOS handles the spacing (NSStatusItemSpacing)
 static NSString *const kCollapsedKey = @"collapsed";
-// Einstellungen (Rechtsklick auf ein Menüleisten-Symbol). Die Dock-Einstellungen liest das Dock
-// aus denselben Defaults; nach einer Änderung bekommt es kDockSettingsNotification.
+// Settings (right-click on a menu bar icon). The dock reads its settings from the same
+// defaults; after a change it receives kDockSettingsNotification.
 static NSString *const kLiveModeKey = @"topbar.liveMode";
-static NSString *const kRamGBKey = @"topbar.ramGB";            // RAM in GB statt Prozent
-static NSString *const kFileManagerKey = @"dock.fileManager"; // Pfad der App
-static NSString *const kToggleKeyKey = @"dock.toggleKey";     // Kürzel für „Dock immer anzeigen“
+static NSString *const kRamGBKey = @"topbar.ramGB";            // RAM in GB instead of percent
+static NSString *const kFileManagerKey = @"dock.fileManager"; // path of the app
+static NSString *const kToggleKeyKey = @"dock.toggleKey";     // shortcut for “always show dock”
 static NSString *const kDockPositionKey = @"dock.position"; // bottom | left | right
 static NSString *const kDockModeKey = @"dock.mode";         // dock | linux
 static NSString *const kDockThemeKey = @"dock.theme";       // default | terminal
 static NSString *const kDockSettingsNotification = @"local.topbar.dockSettingsChanged";
 static const NSUInteger kTopApps = 5;
 static const CGFloat kRowWidth = 300, kRowHeight = 24, kAccessoryX = 64;
-static const NSTimeInterval kOpenInterval = 2; // Messabstand bei offenem Menü
-static const NSTimeInterval kKeepBaseline = 30; // so lange nach dem Schließen gilt die letzte Messung als Basis
+static const NSTimeInterval kOpenInterval = 2; // sampling interval while a menu is open
+static const NSTimeInterval kKeepBaseline = 30; // how long after closing the last measurement serves as baseline
 
-// ---------- Menüzeile ----------
-// Info-Zeile (Text links, Wert rechts) oder App-Zeile (Symbol, Name, Wert, ×).
-// Klick auf eine App-Zeile öffnet die Aktivitätsanzeige, Klick auf × beendet die App.
+// ---------- Menu row ----------
+// Info row (text left, value right) or app row (icon, name, value, ×).
+// Clicking an app row opens Activity Monitor, clicking × quits the app.
 
 @interface TBRow : NSView
 @property(copy) NSString *label, *value;
 @property(strong) NSImage *icon;
-@property pid_t pid; // > 0 = App-Zeile
-@property(strong, nonatomic) NSView *accessory; // Bedienelement (z. B. Lüfter-Schalter)
-@property BOOL accessoryLeading;                 // links nach der Beschriftung statt ganz rechts
+@property pid_t pid; // > 0 = app row
+@property(strong, nonatomic) NSView *accessory; // control (e.g. fan switch)
+@property BOOL accessoryLeading;                 // on the left after the label instead of at the far right
 @property(copy) void (^onQuit)(pid_t pid);
 @end
 
@@ -98,7 +98,7 @@ static const NSTimeInterval kKeepBaseline = 30; // so lange nach dem Schließen 
 - (void)mouseUp:(NSEvent *)e {
     if (!self.isApp) return;
     if (NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.xRect)) {
-        if (self.onQuit) self.onQuit(self.pid); // Menü bleibt offen, die Liste aktualisiert sich
+        if (self.onQuit) self.onQuit(self.pid); // menu stays open, the list refreshes itself
         return;
     }
     [self.enclosingMenuItem.menu cancelTracking];
@@ -160,13 +160,13 @@ static const NSTimeInterval kKeepBaseline = 30; // so lange nach dem Schließen 
 
 typedef NS_ENUM(NSInteger, TBMenuKind) { TBMenuTemps, TBMenuMemory, TBMenuPower };
 
-// Anzeigen in der Menüleiste: Einstellungs-Schlüssel, Name, Messung (metrics.h)
+// Menu bar displays: settings key, name, measurement (metrics.h)
 static NSString *const kShowKeys[3] = {@"topbar.show.cpugpu", @"topbar.show.ram", @"topbar.show.power"};
-static NSString *const kShowNames[3] = {@"CPU/GPU", @"RAM", @"Energie"};
+static NSString *const kShowNames[3] = {@"CPU/GPU", @"RAM", @"Energy"};
 static const int kShowBits[3] = {TB_READ_CPUGPU, TB_READ_RAM, TB_READ_POWER};
 
-// Akku nur lesen, solange das Leistungsmenü offen ist (und kurz danach, für den Menüwechsel).
-static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü offen
+// Only read the battery while the power menu is open (and shortly after, for menu switching).
+static _Atomic double gBatteryUntil; // system uptime in s; INFINITY = menu open
 
 @interface TBController : NSObject <NSMenuDelegate, NSWindowDelegate>
 @property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle, *separator;
@@ -176,17 +176,17 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
 @implementation TBController {
     NSFont *_smallFont, *_largeFont;
     CGFloat _smallPctWidth, _largePctWidth, _gbWidth, _wattWidth;
-    NSArray<NSString *> *_lines;        // Kopfzeilen von Go (RAM, Akku)
-    NSMapTable<NSMenu *, NSArray<TBRow *> *> *_rows; // Zeilen je Menü, in Anzeigereihenfolge
+    NSArray<NSString *> *_lines;        // header lines from Go (RAM, battery)
+    NSMapTable<NSMenu *, NSArray<TBRow *> *> *_rows; // rows per menu, in display order
     NSMenu *_openMenu;
     NSTimer *_timer;
     NSDate *_lastSample;
     NSSegmentedControl *_fanSwitch;
-    NSMapTable<NSStatusBarButton *, NSMenu *> *_menus; // Detailmenü je Anzeige
-    NSArray<NSString *> *_shown;     // zuletzt gezeichnete Texte (CPU/GPU, RAM, Leistung)
-    NSArray<NSString *> *_values;    // letzte Werte von Go
+    NSMapTable<NSStatusBarButton *, NSMenu *> *_menus; // detail menu per display
+    NSArray<NSString *> *_shown;     // last drawn texts (CPU/GPU, RAM, power)
+    NSArray<NSString *> *_values;    // last values from Go
     NSCache<NSString *, NSImage *> *_imageCache;
-    // Kürzel aufnehmen
+    // shortcut recording
     NSPanel *_recorder;
     id _recordMonitor;
 }
@@ -194,12 +194,12 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
 - (void)setup {
     _smallFont = [NSFont monospacedDigitSystemFontOfSize:9.5 weight:NSFontWeightSemibold];
     _largeFont = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightMedium];
-    // Breite für zweistellige Werte; „100%“ kommt selten vor und verbreitert nur dann.
+    // Width for two-digit values; “100%” is rare and only widens the item when it occurs.
     _smallPctWidth = [self width:@"88%" font:_smallFont];
     _largePctWidth = [self width:@"88%" font:_largeFont];
-    _gbWidth = [self width:@"88,8G" font:_largeFont];
-    // Mindestbreite für einstellige Werte (Akkubetrieb) – ab 10 W wird es eine Ziffer breiter.
-    _wattWidth = [self width:@"8,8W" font:_largeFont];
+    _gbWidth = [self width:@"88.8G" font:_largeFont];
+    // Minimum width for single-digit values (on battery) – from 10 W on it gets one digit wider.
+    _wattWidth = [self width:@"8.8W" font:_largeFont];
 
     _lines = @[ @"…", @"…" ];
     _rows = [NSMapTable strongToStrongObjectsMapTable];
@@ -207,9 +207,9 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
     _shown = @[ @"", @"", @"" ];
     _values = @[ @"–", @"–", @"–", @"–" ];
     _imageCache = [NSCache new];
-    _imageCache.countLimit = 2000; // ~ alle vorkommenden Werte, wenige MB
+    _imageCache.countLimit = 2000; // ~ all values that occur, a few MB
 
-    gBatteryUntil = NSProcessInfo.processInfo.systemUptime + 5; // eine erste Akku-Zeile messen
+    gBatteryUntil = NSProcessInfo.processInfo.systemUptime + 5; // measure an initial battery line
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d registerDefaults:@{
         kCollapsedKey : @YES,
@@ -218,7 +218,7 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
         kShowKeys[2] : @YES
     }];
 
-    // Zuerst erzeugte Items stehen am weitesten rechts.
+    // Items created first are placed furthest to the right.
     NSStatusBar *bar = NSStatusBar.systemStatusBar;
     self.power = [self statsItem:@"tbx.power" kind:TBMenuPower bar:bar];
     self.ram = [self statsItem:@"tbx.ram" kind:TBMenuMemory bar:bar];
@@ -228,7 +228,7 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
     self.separator = [bar statusItemWithLength:NSVariableStatusItemLength];
     self.separator.autosaveName = @"tbx.separator";
     self.separator.button.image = [self separatorImage];
-    self.separator.button.toolTip = @"Symbole links von hier werden ausgeblendet (⌘-Ziehen zum Verschieben)";
+    self.separator.button.toolTip = @"Icons left of here are hidden (⌘-drag to move)";
     [self applyVisibility];
 
     [self updateBar:_values];
@@ -236,10 +236,10 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
     self.toggle.button.target = self;
     self.toggle.button.action = @selector(toggleClicked:);
     [self.toggle.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
-    self.toggle.button.toolTip = @"Symbole ein-/ausblenden · Rechtsklick: Einstellungen";
+    self.toggle.button.toolTip = @"Show/hide icons · Right-click: Settings";
 
     [self applyCollapsed:NO];
-    // Erst wenn die Items platziert sind, kann geprüft werden, ob der Trenner links vom Pfeil sitzt.
+    // Only once the items are placed can we check whether the separator is left of the arrow.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       [self applyCollapsed:[d boolForKey:kCollapsedKey]];
     });
@@ -253,7 +253,7 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
     NSStatusItem *item = [bar statusItemWithLength:NSVariableStatusItemLength];
     item.autosaveName = name;
     item.button.imagePosition = NSImageOnly;
-    // Kein festes item.menu: Linksklick öffnet das Detailmenü, Rechtsklick die Einstellungen.
+    // No fixed item.menu: left-click opens the detail menu, right-click the settings.
     item.button.target = self;
     item.button.action = @selector(statsClicked:);
     [item.button sendActionOn:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown];
@@ -263,7 +263,7 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
 
 - (NSArray<NSStatusItem *> *)statsItems { return @[ self.cpuGpu, self.ram, self.power ]; }
 
-// Anzeigen laut Einstellung ein-/ausblenden. Ausgeblendete werden auch nicht gemessen (mb_shown).
+// Show/hide displays according to the settings. Hidden ones are not measured either (mb_shown).
 - (void)applyVisibility {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSMutableArray *shown = [_shown mutableCopy];
@@ -271,7 +271,7 @@ static _Atomic double gBatteryUntil; // Systemlaufzeit in s; INFINITY = Menü of
         BOOL on = [d boolForKey:kShowKeys[i]];
         NSStatusItem *it = self.statsItems[i];
         if (it.visible != on) it.visible = on;
-        if (!on) shown[i] = @""; // beim Wiedereinblenden neu zeichnen
+        if (!on) shown[i] = @""; // redraw when shown again
     }
     _shown = shown;
     [self updateBar:_values];
@@ -283,7 +283,7 @@ static BOOL isRightClick(void) {
            (e.modifierFlags & NSEventModifierFlagControl);
 }
 
-// Menü an einem Status-Item aufklappen (blockiert, bis es geschlossen ist).
+// Pop up a menu at a status item (blocks until it is closed).
 - (void)popUp:(NSMenu *)menu from:(NSStatusBarButton *)button {
     NSStatusItem *item = self.toggle;
     for (NSStatusItem *it in self.statsItems)
@@ -302,7 +302,7 @@ static BOOL isRightClick(void) {
     else [self applyCollapsed:!self.collapsed];
 }
 
-// ---------- Einstellungen ----------
+// ---------- Settings ----------
 
 - (NSSwitch *)switchFor:(NSString *)key action:(SEL)action tag:(NSInteger)tag {
     NSSwitch *sw = [NSSwitch new];
@@ -329,53 +329,53 @@ static BOOL isRightClick(void) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
-    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Menüleiste"]];
+    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Menu Bar"]];
     [menu addItem:[self controlRow:@"Live"
                            control:[self switchFor:kLiveModeKey action:@selector(liveSwitched:) tag:0]
-                           tooltip:@"Werte jede Sekunde und ungeglättet. Aus: Anzeige ändert sich erst ab einer kleinen "
-                                   @"Differenz, spätestens nach einer Minute – spart Energie."]];
-    NSString *tips[3] = {@"CPU- und GPU-Auslastung · Menü: Temperaturen und Lüfter",
-                         @"Belegter Arbeitsspeicher · Menü: speicherhungrigste Apps",
-                         @"Leistungsaufnahme in Watt · Menü: Akku und energiehungrigste Apps"};
+                           tooltip:@"Values every second, unsmoothed. Off: the display only changes after a small "
+                                   @"difference, or after one minute at the latest – saves energy."]];
+    NSString *tips[3] = {@"CPU and GPU usage · Menu: temperatures and fans",
+                         @"Memory used · Menu: most memory-hungry apps",
+                         @"Power draw in watts · Menu: battery and most energy-hungry apps"};
     for (int i = 0; i < 3; i++)
         [menu addItem:[self controlRow:kShowNames[i]
                                control:[self switchFor:kShowKeys[i] action:@selector(showSwitched:) tag:i]
-                               tooltip:[tips[i] stringByAppendingString:@" · Aus: ausgeblendet und nicht gemessen"]]];
+                               tooltip:[tips[i] stringByAppendingString:@" · Off: hidden and not measured"]]];
     [menu addItem:[self controlRow:@"RAM in"
                            control:[self segments:@[ @"%", @"GB" ] selected:[d boolForKey:kRamGBKey] ? 1 : 0 action:@selector(ramUnitChosen:)]
-                           tooltip:@"RAM-Anzeige in der Menüleiste: Anteil in Prozent oder belegte Gigabyte"]];
+                           tooltip:@"RAM display in the menu bar: percentage or gigabytes used"]];
 
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Dock"]];
     NSArray *positions = @[ @"bottom", @"left", @"right" ];
     NSUInteger posIndex = [positions indexOfObject:[d stringForKey:kDockPositionKey] ?: @"bottom"];
-    // Segmente in Bildschirm-Reihenfolge: Links · Unten · Rechts
+    // Segments in screen order: Left · Bottom · Right
     [menu addItem:[self controlRow:@"Position"
-                           control:[self segments:@[ @"Links", @"Unten", @"Rechts" ]
+                           control:[self segments:@[ @"Left", @"Bottom", @"Right" ]
                                          selected:posIndex == 1 ? 0 : posIndex == 2 ? 2 : 1
                                            action:@selector(positionChosen:)]
-                           tooltip:@"An welchem Bildschirmrand das Dock erscheint"]];
-    [menu addItem:[self controlRow:@"Modus"
+                           tooltip:@"Which screen edge the dock appears on"]];
+    [menu addItem:[self controlRow:@"Mode"
                            control:[self segments:@[ @"Dock", @"Linux" ]
                                          selected:[[d stringForKey:kDockModeKey] isEqualToString:@"linux"] ? 1 : 0
                                            action:@selector(modeChosen:)]
-                           tooltip:@"Linux: Taskleiste über die ganze Bildschirmkante – laufende Apps mit Namen, Uhr rechts"]];
-    [menu addItem:[self controlRow:@"Design"
+                           tooltip:@"Linux: taskbar across the whole screen edge – running apps with names, clock on the right"]];
+    [menu addItem:[self controlRow:@"Theme"
                            control:[self segments:@[ @"Default", @"Terminal" ]
                                          selected:[[d stringForKey:kDockThemeKey] isEqualToString:@"terminal"] ? 1 : 0
                                            action:@selector(themeChosen:)]
-                           tooltip:@"Default: schlicht · Terminal: grüner Phosphor-Monitor"]];
+                           tooltip:@"Default: plain · Terminal: green phosphor monitor"]];
     [menu addItem:[self fileManagerItem]];
     [menu addItem:[self shortcutItem]];
 
     [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Beenden" action:@selector(terminate:) keyEquivalent:@"q"];
+    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
     [menu addItem:quit];
     return menu;
 }
 
-// Menüzeile: Beschriftung links, Bedienelement rechts, Erklärung als Tooltip.
+// Menu row: label on the left, control on the right, explanation as tooltip.
 - (NSMenuItem *)controlRow:(NSString *)title control:(NSView *)control tooltip:(NSString *)tip {
     NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 250, 28)];
     NSTextField *label = [NSTextField labelWithString:title];
@@ -435,9 +435,9 @@ static BOOL isRightClick(void) {
     [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
 }
 
-// ---------- Dateimanager ----------
+// ---------- File manager ----------
 
-// Wie dock_file_manager_path() im Dock: Einstellung, sonst Dorian, sonst Finder.
+// Like dock_file_manager_path() in the dock: setting, else Dorian, else Finder.
 static NSString *currentFileManager(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *p = [NSUserDefaults.standardUserDefaults stringForKey:kFileManagerKey];
@@ -467,12 +467,12 @@ static NSString *appName(NSString *path) {
         [sub addItem:it];
     }
     [sub addItem:NSMenuItem.separatorItem];
-    [sub addItem:[self item:@"Andere App wählen …" action:@selector(chooseFileManager:) object:nil checked:NO]];
-    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Dateimanager: %@", appName(current)]
+    [sub addItem:[self item:@"Choose Other App…" action:@selector(chooseFileManager:) object:nil checked:NO]];
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"File Manager: %@", appName(current)]
                                                 action:nil
                                          keyEquivalent:@""];
     it.submenu = sub;
-    it.toolTip = @"Steht immer ganz vorn im Dock und öffnet die Ordner aus dem Dock";
+    it.toolTip = @"Always first in the dock and opens the folders from the dock";
     return it;
 }
 
@@ -487,21 +487,21 @@ static NSString *appName(NSString *path) {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.directoryURL = [NSURL fileURLWithPath:@"/Applications"];
     panel.allowedContentTypes = @[ UTTypeApplicationBundle ];
-    panel.message = @"Dateimanager für das Dock wählen";
+    panel.message = @"Choose a file manager for the dock";
     [NSApp activateIgnoringOtherApps:YES];
     if ([panel runModal] == NSModalResponseOK && panel.URL) [self setFileManager:panel.URL.path];
 }
 
-// ---------- Kürzel für „Dock immer anzeigen“ ----------
-// Wert (vom Dock gelesen): cmd | opt | ctrl | shift = doppelt tippen, off,
-// oder combo:<keyCode>:<NSEventModifierFlags>:<Anzeige>.
+// ---------- Shortcut for “always show dock” ----------
+// Value (read by the dock): cmd | opt | ctrl | shift = double-tap, off,
+// or combo:<keyCode>:<NSEventModifierFlags>:<display>.
 
 - (NSMenuItem *)shortcutItem {
     NSString *current = [NSUserDefaults.standardUserDefaults stringForKey:kToggleKeyKey] ?: @"cmd";
-    NSArray *taps = @[ @[ @"cmd", @"⌘ doppelt tippen" ], @[ @"opt", @"⌥ doppelt tippen" ], @[ @"ctrl", @"⌃ doppelt tippen" ],
-                       @[ @"shift", @"⇧ doppelt tippen" ] ];
+    NSArray *taps = @[ @[ @"cmd", @"Double-Tap ⌘" ], @[ @"opt", @"Double-Tap ⌥" ], @[ @"ctrl", @"Double-Tap ⌃" ],
+                       @[ @"shift", @"Double-Tap ⇧" ] ];
     NSMenu *sub = [NSMenu new];
-    NSString *label = @"aus";
+    NSString *label = @"Off";
     for (NSArray *t in taps) {
         BOOL on = [current isEqualToString:t[0]];
         if (on) label = t[1];
@@ -511,16 +511,16 @@ static NSString *appName(NSString *path) {
     NSArray *parts = [current componentsSeparatedByString:@":"];
     BOOL combo = parts.count >= 4 && [parts[0] isEqualToString:@"combo"];
     if (combo) label = parts[3];
-    [sub addItem:[self item:combo ? [NSString stringWithFormat:@"Tastenkombination: %@ – neu aufnehmen …", parts[3]]
-                                  : @"Tastenkombination aufnehmen …"
+    [sub addItem:[self item:combo ? [NSString stringWithFormat:@"Shortcut: %@ – Record New…", parts[3]]
+                                  : @"Record Shortcut…"
                      action:@selector(recordShortcut:)
                      object:nil
                     checked:combo]];
     [sub addItem:NSMenuItem.separatorItem];
-    [sub addItem:[self item:@"Aus" action:@selector(shortcutChosen:) object:@"off" checked:[current isEqualToString:@"off"]]];
-    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Kürzel: %@", label] action:nil keyEquivalent:@""];
+    [sub addItem:[self item:@"Off" action:@selector(shortcutChosen:) object:@"off" checked:[current isEqualToString:@"off"]]];
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Shortcut: %@", label] action:nil keyEquivalent:@""];
     it.submenu = sub;
-    it.toolTip = @"Schaltet das Dock zwischen „immer anzeigen“ und „automatisch ausblenden“ um";
+    it.toolTip = @"Toggles the dock between “always show” and “automatically hide”";
     return it;
 }
 
@@ -533,7 +533,7 @@ static NSString *appName(NSString *path) {
 
 static NSString *keyName(NSEvent *e) {
     switch (e.keyCode) {
-    case 49: return @"Leertaste";
+    case 49: return @"Space";
     case 36: return @"↩";
     case 48: return @"⇥";
     case 51: return @"⌫";
@@ -549,19 +549,19 @@ static NSString *keyName(NSEvent *e) {
     return c.uppercaseString;
 }
 
-// Kleines Fenster, das die nächste Tastenkombination aufnimmt (Esc bricht ab).
+// Small window that records the next key combination (Esc cancels).
 - (void)recordShortcut:(id)sender {
     if (_recorder) return;
     NSPanel *p = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 320, 96)
                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
-    p.title = @"Kürzel für das Dock";
+    p.title = @"Dock Shortcut";
     p.releasedWhenClosed = NO;
     p.level = NSFloatingWindowLevel;
     p.delegate = self;
-    NSTextField *t = [NSTextField wrappingLabelWithString:@"Neue Tastenkombination drücken …\n"
-                                                          @"mit ⌘, ⌥ oder ⌃ · Esc bricht ab"];
+    NSTextField *t = [NSTextField wrappingLabelWithString:@"Press a new key combination…\n"
+                                                          @"with ⌘, ⌥ or ⌃ · Esc cancels"];
     t.alignment = NSTextAlignmentCenter;
     t.frame = NSMakeRect(16, 22, 288, 52);
     [p.contentView addSubview:t];
@@ -619,13 +619,13 @@ static NSString *keyName(NSEvent *e) {
     NSMutableArray<TBRow *> *rows = [NSMutableArray array];
 
     if (kind == TBMenuTemps) {
-        [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Temperaturen"]];
-        for (int i = 0; i < 5; i++) { // CPU, GPU, SSD, Akku, Lüfter
-            TBRow *r = [[TBRow alloc] initApp:i == 4]; // Lüfterzeile etwas höher für den Schalter
+        [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Temperatures"]];
+        for (int i = 0; i < 5; i++) { // CPU, GPU, SSD, battery, fans
+            TBRow *r = [[TBRow alloc] initApp:i == 4]; // fan row slightly taller for the switch
             if (i == 4) {
                 _fanSwitch = [self segments:@[ @"Auto", @"Max" ] selected:0 action:@selector(fanSwitched:)];
-                _fanSwitch.toolTip = @"Auto: macOS regelt die Lüfter · Max: Volllast, solange die App läuft";
-                r.accessoryLeading = YES; // Schalter vorn, Drehzahlen rechts
+                _fanSwitch.toolTip = @"Auto: macOS controls the fans · Max: full speed while the app is running";
+                r.accessoryLeading = YES; // switch in front, speeds on the right
                 r.accessory = _fanSwitch;
             }
             [menu addItem:[self itemWithRow:r]];
@@ -636,8 +636,8 @@ static NSString *keyName(NSEvent *e) {
         [menu addItem:[self itemWithRow:head]];
         [rows addObject:head];
         [menu addItem:NSMenuItem.separatorItem];
-        [menu addItem:[NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"Energiehungrigste Apps"
-                                                                            : @"Speicherhungrigste Apps"]];
+        [menu addItem:[NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"Most Energy-Hungry Apps"
+                                                                            : @"Most Memory-Hungry Apps"]];
         __weak TBController *weakSelf = self;
         for (NSUInteger i = 0; i < kTopApps; i++) {
             TBRow *r = [[TBRow alloc] initApp:YES];
@@ -648,25 +648,25 @@ static NSString *keyName(NSEvent *e) {
     }
     [_rows setObject:rows forKey:menu];
 
-    // Diese Anzeige aus der Menüleiste nehmen (zurück über Rechtsklick → Einstellungen).
+    // Remove this display from the menu bar (bring it back via right-click → Settings).
     [menu addItem:NSMenuItem.separatorItem];
     int index = kind == TBMenuTemps ? 0 : kind == TBMenuMemory ? 1 : 2;
-    NSMenuItem *hide = [self item:[NSString stringWithFormat:@"%@ ausblenden", kShowNames[index]]
+    NSMenuItem *hide = [self item:[NSString stringWithFormat:@"Hide %@", kShowNames[index]]
                            action:@selector(hideStat:)
                            object:nil
                           checked:NO];
     hide.tag = index;
-    hide.toolTip = @"Wieder einblenden: Rechtsklick auf ein Symbol → Einstellungen";
+    hide.toolTip = @"Show again: right-click an icon → Settings";
     [menu addItem:hide];
     return menu;
 }
 
-// ---------- Menüinhalt ----------
+// ---------- Menu content ----------
 
-// Unter 1 W in Milliwatt – im Leerlauf liegen die meisten Apps dort.
+// Below 1 W in milliwatts – most apps are there when idle.
 static NSString *formatWatts(double w) {
     if (w < 0.9995) return [NSString stringWithFormat:@"%.0f mW", w * 1000];
-    return [[NSString stringWithFormat:@"%.1f W", w] stringByReplacingOccurrencesOfString:@"." withString:@","];
+    return [NSString stringWithFormat:@"%.1f W", w];
 }
 
 static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f °C", c]; }
@@ -679,13 +679,13 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
         tb_read_temps(&t);
         NSMutableArray *fans = [NSMutableArray array];
         for (int i = 0; i < t.fanCount; i++)
-            [fans addObject:t.fanRPM[i] < 1 ? @"aus" : [NSString stringWithFormat:@"%.0f U/min", t.fanRPM[i]]];
+            [fans addObject:t.fanRPM[i] < 1 ? @"off" : [NSString stringWithFormat:@"%.0f RPM", t.fanRPM[i]]];
         NSArray *entries = @[
-            @[ @"CPU", t.cpuAvg < 0 ? @"" : [NSString stringWithFormat:@"Ø %@ · max %@", formatTemp(t.cpuAvg), formatTemp(t.cpuMax)] ],
-            @[ @"GPU", t.gpuAvg < 0 ? @"" : [NSString stringWithFormat:@"Ø %@ · max %@", formatTemp(t.gpuAvg), formatTemp(t.gpuMax)] ],
+            @[ @"CPU", t.cpuAvg < 0 ? @"" : [NSString stringWithFormat:@"avg %@ · max %@", formatTemp(t.cpuAvg), formatTemp(t.cpuMax)] ],
+            @[ @"GPU", t.gpuAvg < 0 ? @"" : [NSString stringWithFormat:@"avg %@ · max %@", formatTemp(t.gpuAvg), formatTemp(t.gpuMax)] ],
             @[ @"SSD", t.ssd < 0 ? @"" : formatTemp(t.ssd) ],
-            @[ @"Akku", t.battery < 0 ? @"" : formatTemp(t.battery) ],
-            @[ @"Lüfter", [fans componentsJoinedByString:@" · "] ],
+            @[ @"Battery", t.battery < 0 ? @"" : formatTemp(t.battery) ],
+            @[ @"Fans", [fans componentsJoinedByString:@" · "] ],
         ];
         _fanSwitch.selectedSegment = fan_is_max() ? 1 : 0;
         for (NSUInteger i = 0; i < rows.count; i++) {
@@ -705,10 +705,10 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     for (NSUInteger i = 1; i < rows.count; i++) {
         TBRow *r = rows[i];
         TBProc *p = i - 1 < top.count ? top[i - 1] : nil;
-        if (waiting && i == 1) { // Energie braucht zwei Messungen
+        if (waiting && i == 1) { // energy needs two measurements
             r.pid = 0;
             r.icon = nil;
-            r.label = @"Messe …";
+            r.label = @"Measuring…";
             r.value = @"";
             r.enclosingMenuItem.hidden = NO;
             r.needsDisplay = YES;
@@ -730,7 +730,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 - (void)fanSwitched:(NSSegmentedControl *)sender {
     BOOL max = sender.selectedSegment == 1;
     if (max == fan_is_max()) return;
-    // Beim ersten Mal kann der Passwortdialog erscheinen – vorher das Menü schließen.
+    // The password dialog may appear the first time – close the menu beforehand.
     if (max) [sender.enclosingMenuItem.menu cancelTracking];
     dispatch_async(dispatch_get_main_queue(), ^{
       fan_set_max(max, ^(BOOL ok) {
@@ -742,7 +742,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 
 - (void)quit:(pid_t)pid {
     procs_quit(pid);
-    // Kurz warten, bis die App weg ist, dann die Liste neu messen.
+    // Wait briefly until the app is gone, then measure the list again.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       if (!self->_openMenu) return;
       [self sample];
@@ -768,7 +768,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     if (menu.identifier.integerValue != TBMenuTemps) {
         if (!_lastSample || -_lastSample.timeIntervalSinceNow > kKeepBaseline) procs_reset();
         [self sample];
-        if (!procs_energy_ready()) first = 1; // erste Energiewerte schon nach 1 s
+        if (!procs_energy_ready()) first = 1; // first energy values after just 1 s
     }
     [self fillMenu:menu];
     [_timer invalidate];
@@ -779,7 +779,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
                                       userInfo:nil
                                        repeats:YES];
     _timer.tolerance = 0.2;
-    // Common Modes: läuft auch, während das Menü offen ist (Event-Tracking-Modus).
+    // Common modes: also runs while the menu is open (event tracking mode).
     [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
 }
 
@@ -791,9 +791,9 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     _timer = nil;
 }
 
-// ---------- Ausblenden ----------
-// Alles links vom Trenner wird ausgeblendet, indem der Trenner auf 10.000 pt verbreitert wird
-// und die Symbole aus dem Bildschirm schiebt.
+// ---------- Hiding ----------
+// Everything left of the separator is hidden by widening the separator to 10,000 pt,
+// which pushes the icons off screen.
 
 - (NSImage *)separatorImage {
     NSImage *img = [NSImage imageWithSize:NSMakeSize(5, 16) flipped:NO drawingHandler:^BOOL(NSRect r) {
@@ -805,7 +805,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     return img;
 }
 
-// Sicherheitsprüfung: Liegt der Trenner rechts vom Pfeil, würde der Pfeil selbst verschwinden.
+// Safety check: if the separator is right of the arrow, the arrow itself would disappear.
 - (BOOL)separatorIsLeftOfToggle {
     NSWindow *s = self.separator.button.window, *t = self.toggle.button.window;
     if (!s || !t) return NO;
@@ -817,20 +817,20 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     self.collapsed = collapsed;
     self.separator.length = collapsed ? kCollapsedLength : NSVariableStatusItemLength;
     NSImage *chevron = [NSImage imageWithSystemSymbolName:collapsed ? @"chevron.left" : @"chevron.right"
-                                 accessibilityDescription:@"Symbole ein-/ausblenden"];
+                                 accessibilityDescription:@"Show/hide icons"];
     self.toggle.button.image =
         [chevron imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11
                                                                                                weight:NSFontWeightSemibold]];
     [NSUserDefaults.standardUserDefaults setBool:collapsed forKey:kCollapsedKey];
 }
 
-// Template-Bild mit rechtsbündigen Textzeilen, damit es hell/dunkel passt und Ziffern nicht springen.
+// Template image with right-aligned text lines, so it fits light/dark mode and digits don't jump.
 - (NSImage *)imageWithLines:(NSArray<NSString *> *)lines font:(NSFont *)font width:(CGFloat)width {
     NSDictionary *attrs = @{NSFontAttributeName : font, NSForegroundColorAttributeName : NSColor.blackColor};
     for (NSString *s in lines) width = MAX(width, ceil([s sizeWithAttributes:attrs].width));
     NSImage *img = [NSImage imageWithSize:NSMakeSize(width, kHeight) flipped:NO drawingHandler:^BOOL(NSRect r) {
       CGFloat lineH = ceil(font.ascender - font.descender);
-      CGFloat y = (kHeight + lineH * lines.count) / 2; // Block vertikal zentrieren
+      CGFloat y = (kHeight + lineH * lines.count) / 2; // center the block vertically
       for (NSString *s in lines) {
           y -= lineH;
           CGFloat w = [s sizeWithAttributes:attrs].width;
@@ -842,9 +842,9 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     return img;
 }
 
-// values: CPU, GPU, RAM, Leistung
-// Nur geänderte und sichtbare Anzeigen neu zeichnen: Jedes Neuzeichnen eines Status-Items kostet
-// macOS einen Schnappschuss je Bildschirm. Fertige Bilder werden je Text zwischengespeichert.
+// values: CPU, GPU, RAM, power
+// Only redraw changed and visible displays: every redraw of a status item costs macOS
+// a snapshot per screen. Finished images are cached per text.
 - (void)updateBar:(NSArray<NSString *> *)values {
     _values = values;
     NSString *cpuGpu = [NSString stringWithFormat:@"%@\n%@", values[0], values[1]];
@@ -883,12 +883,12 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     return img;
 }
 
-// Leistung, Feld immer gleich breit:
-//   „8,4W“ normal · „22W“ mit etwas Abstand zum W, damit die erste Ziffer an derselben Stelle
-//   beginnt wie bei „8,4W“ · ab drei Stellen („123W“) steht das W klein über der Zahl.
+// Power, field always the same width:
+//   “8.4W” normal · “22W” with some space before the W, so the first digit starts at the same
+//   position as in “8.4W” · from three digits on (“123W”) a small W sits above the number.
 - (NSImage *)powerImage:(NSString *)value {
     NSString *number = [value hasSuffix:@"W"] ? [value substringToIndex:value.length - 1] : value;
-    BOOL plain = [number rangeOfString:@","].location == NSNotFound && ![number isEqualToString:@"–"];
+    BOOL plain = [number rangeOfString:@"."].location == NSNotFound && ![number isEqualToString:@"–"];
     if (plain && number.length == 2) {
         NSDictionary *a = @{NSFontAttributeName : _largeFont, NSForegroundColorAttributeName : NSColor.blackColor};
         CGFloat nw = ceil([number sizeWithAttributes:a].width), ww = ceil([@"W" sizeWithAttributes:a].width);
@@ -909,7 +909,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     NSDictionary *ua = @{NSFontAttributeName : unitFont, NSForegroundColorAttributeName : NSColor.blackColor};
     CGFloat nw = ceil([number sizeWithAttributes:na].width), width = MAX(_wattWidth, nw);
     NSImage *img = [NSImage imageWithSize:NSMakeSize(width, kHeight) flipped:NO drawingHandler:^BOOL(NSRect r) {
-      CGFloat x = width - nw; // rechtsbündig wie die anderen Werte
+      CGFloat x = width - nw; // right-aligned like the other values
       [number drawAtPoint:NSMakePoint(x, -1) withAttributes:na];
       CGFloat uw = [@"W" sizeWithAttributes:ua].width;
       [@"W" drawAtPoint:NSMakePoint(x + (nw - uw) / 2, kHeight - ceil(unitFont.ascender - unitFont.descender))
@@ -920,7 +920,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     return img;
 }
 
-// Feste Länge statt NSVariableStatusItemLength: spart den breiten Standardrand von macOS.
+// Fixed length instead of NSVariableStatusItemLength: avoids the wide default margin of macOS.
 - (void)setImage:(NSImage *)img of:(NSStatusItem *)item {
     item.button.image = img;
     item.length = img.size.width + kItemPadding;

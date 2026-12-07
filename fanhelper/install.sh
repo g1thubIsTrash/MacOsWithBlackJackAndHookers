@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installiert den Lüfter-Helfer als LaunchDaemon. Läuft als root (die App fragt per
-# macOS-Passwortdialog). Aufruf: install.sh <Pfad zum fanhelper im App-Bundle>
+# Installs the fan helper as a LaunchDaemon. Runs as root (the app asks via the
+# macOS password dialog). Usage: install.sh <path to fanhelper in the app bundle>
 set -e
 LABEL=local.topbar.fanhelper
 DEST=/Library/PrivilegedHelperTools/$LABEL
@@ -8,7 +8,7 @@ PLIST=/Library/LaunchDaemons/$LABEL.plist
 
 launchctl bootout system/$LABEL 2>/dev/null || true
 install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools
-# Kopie nach root-eigenem Ort: Der Helfer im App-Bundle ist vom Benutzer änderbar.
+# Copy to a root-owned location: the helper in the app bundle is writable by the user.
 install -o root -g wheel -m 755 "$1" "$DEST"
 cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>

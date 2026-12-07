@@ -1,6 +1,6 @@
-// Spricht mit dem Lüfter-Helfer über /var/run/local.topbar.fan.sock.
-// Volllast gilt, solange diese Verbindung offen ist: Beendet sich die App (auch durch einen
-// Absturz), schließt das System den Socket und der Helfer stellt auf Automatik zurück.
+// Talks to the fan helper via /var/run/local.topbar.fan.sock.
+// Full speed applies as long as this connection is open: if the app quits (including a
+// crash), the system closes the socket and the helper switches back to automatic.
 #import "fan.h"
 #import <Cocoa/Cocoa.h>
 
@@ -11,13 +11,13 @@
 static NSString *const kSockPath = @"/var/run/local.topbar.fan.sock";
 static int fd = -1;
 static BOOL isMax;
-static BOOL installing; // Passwortdialog ist offen – weitere Klicks ignorieren
+static BOOL installing; // password dialog is open – ignore further clicks
 
 static int connectHelper(void) {
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0) return -1;
     int one = 1;
-    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); // kein Absturz, falls der Helfer weg ist
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); // no crash if the helper is gone
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     strlcpy(addr.sun_path, kSockPath.fileSystemRepresentation, sizeof addr.sun_path);
     if (connect(s, (struct sockaddr *)&addr, sizeof addr) != 0) {
@@ -32,22 +32,22 @@ static BOOL send_line(const char *line) {
         if (fd < 0) fd = connectHelper();
         if (fd < 0) return NO;
         if (write(fd, line, strlen(line)) == (ssize_t)strlen(line)) return YES;
-        close(fd); // Helfer wurde neu gestartet – einmal neu verbinden
+        close(fd); // helper was restarted – reconnect once
         fd = -1;
     }
     return NO;
 }
 
-// Installiert den Helfer per macOS-Passwortdialog. Läuft in einem eigenen osascript-Prozess:
-// Würde die App den Dialog selbst (NSAppleScript) zeigen, blockiert ihr Main-Thread, der Dialog
-// bekommt keinen Tastaturfokus und die sichere Eingabe sperrt alle Tastatureingaben.
+// Installs the helper via the macOS password dialog. Runs in a separate osascript process:
+// if the app showed the dialog itself (NSAppleScript), its main thread would block, the dialog
+// wouldn't get keyboard focus and secure input would lock out all keyboard input.
 static void installHelper(void (^done)(BOOL ok)) {
     NSString *res = NSBundle.mainBundle.resourcePath;
     NSString *src = [NSString stringWithFormat:
         @"tell me to activate\n"
         @"do shell script \"/bin/sh \" & quoted form of \"%@/install-fanhelper.sh\" & \" \" & "
         @"quoted form of \"%@/fanhelper\" with administrator privileges with prompt "
-        @"\"Für die Lüftersteuerung (Auto/Max) wird einmalig ein kleiner Hilfsdienst installiert.\"",
+        @"\"Fan control (Auto/Max) requires a small helper service to be installed once.\"",
         res, res];
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
@@ -58,7 +58,7 @@ static void installHelper(void (^done)(BOOL ok)) {
     };
     NSError *err = nil;
     if (![task launchAndReturnError:&err]) {
-        NSLog(@"osascript nicht startbar: %@", err);
+        NSLog(@"Could not launch osascript: %@", err);
         done(NO);
     }
 }
@@ -79,7 +79,7 @@ void fan_set_max(BOOL on, void (^done)(BOOL ok)) {
         if (done) done(YES);
         return;
     }
-    // Helfer fehlt: installieren (Passwortdialog), dann kurz auf den Socket warten.
+    // Helper missing: install it (password dialog), then wait briefly for the socket.
     if (installing) {
         if (done) done(NO);
         return;
@@ -96,7 +96,7 @@ void fan_set_max(BOOL on, void (^done)(BOOL ok)) {
       void (^attempt)(void) = ^{
         if (send_line("max\n")) {
             isMax = YES;
-            retry = nil; // Zyklus Block ↔ Variable auflösen
+            retry = nil; // break the block ↔ variable cycle
             if (done) done(YES);
         } else if (++tries < 15) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), retry);

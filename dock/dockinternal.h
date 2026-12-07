@@ -1,31 +1,31 @@
-// Schnittstelle zwischen Dock (dockbar.m), Vorschau (preview.m) und Downloads (downloads.m).
-// Nur für Objective-C.
+// Interface between the dock (dockbar.m), previews (preview.m) and downloads (downloads.m).
+// Objective-C only.
 #pragma once
 #import <Cocoa/Cocoa.h>
 
-// Wird gesendet, wenn die Vorschau oder die Downloads-Liste geschlossen wurde.
+// Posted when the preview or the downloads list has been closed.
 extern NSString *const DKPopupDidHideNotification;
 
-// Dock (dockbar.m): nach einer Auswahl (App, Fenster, Datei) das Dock ausblenden.
+// Dock (dockbar.m): hide the dock after a selection (app, window, file).
 void dock_dismiss(void);
-// Dateimanager laut Einstellung „dock.fileManager“ (Standard: Dorian, sonst Finder).
+// File manager per the “dock.fileManager” setting (default: Dorian, otherwise Finder).
 NSString *dock_file_manager_path(void);
-// Öffnet einen Ordner im Dateimanager.
+// Opens a folder in the file manager.
 void dock_open_in_file_manager(NSURL *folder);
-// Rahmen für Vorschau/Downloads-Liste: neben dem Symbol, je nach Dock-Position darüber,
-// rechts oder links davon, und auf dem Bildschirm gehalten.
+// Frame for the preview/downloads list: next to the icon – above it, to its right or to its left
+// depending on the dock position – and kept on screen.
 NSRect dock_popup_frame(NSRect anchor, NSSize size, NSScreen *screen, CGFloat gap);
-// Seite, an der das Dock sitzt: 0 = unten, 1 = links, 2 = rechts.
+// Side the dock sits on: 0 = bottom, 1 = left, 2 = right.
 int dock_popup_side(void);
 
-// Fenster-Vorschau (preview.m). anchor = Symbolrahmen in Bildschirmkoordinaten.
+// Window preview (preview.m). anchor = icon frame in screen coordinates.
 void preview_init(void);
 void preview_show(NSRunningApplication *app, NSRect anchor, NSScreen *screen);
 void preview_hide(void);
-void preview_schedule_hide(void); // schließt, außer die Maus ist auf der Vorschau oder dem Symbol
+void preview_schedule_hide(void); // closes unless the mouse is over the preview or the icon
 BOOL preview_visible(void);
 
-// Downloads-Liste (downloads.m).
+// Downloads list (downloads.m).
 void downloads_init(void);
 void downloads_show(NSRect anchor, NSScreen *screen);
 void downloads_hide(void);

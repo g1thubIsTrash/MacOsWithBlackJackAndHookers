@@ -1,28 +1,28 @@
-// Eigenes Dock auf jedem Bildschirm.
+// Custom dock on every screen.
 //
-// - Inhalt: Dateimanager │ angeheftete, nicht laufende Apps │ laufende Apps │ angeheftete Ordner.
-//   Der Dateimanager (Einstellung, Standard Dorian) steht immer ganz links bzw. oben.
-//   Beim ersten Start werden die Einträge aus dem System-Dock übernommen.
-// - Ziehen: Symbole umsortieren, aus dem Dock ziehen = entfernen, Apps/Ordner aus dem
-//   Finder ablegen = anheften, Dateien auf eine App ziehen = damit öffnen.
-// - Kennzeichen (z. B. ungelesene Nachrichten) kommen aus dem ausgeblendeten System-Dock.
-// - Automatisch ausblenden je Bildschirm: Maus an den unteren Rand → Dock erscheint.
-//   Ein Kürzel (Standard: doppelt ⌘ tippen, einstellbar) schaltet auf „immer anzeigen“ um.
-// - Sparsam im Leerlauf: Ein 1 pt schmales, unsichtbares Fenster an der Bildschirmkante meldet,
-//   wenn die Maus dort ankommt. Mausbewegungen werden nur verfolgt, solange das Dock sichtbar ist.
-//   Nach einer Auswahl (App, Fenster, Datei) blendet sich das Dock wieder aus.
-// - Das System-Dock wird ausgeblendet (sehr lange Einblendverzögerung) und beim
-//   Beenden wiederhergestellt.
+// - Contents: file manager │ pinned, non-running apps │ running apps │ pinned folders.
+//   The file manager (setting, default Dorian) is always leftmost or topmost.
+//   On first launch the items are imported from the system Dock.
+// - Dragging: reorder icons, drag out of the dock = remove, drop apps/folders from the
+//   Finder = pin, drag files onto an app = open with it.
+// - Badges (e.g. unread messages) come from the hidden system Dock.
+// - Auto-hide per screen: mouse to the bottom edge → dock appears.
+//   A shortcut (default: double-tap ⌘, configurable) toggles “always show”.
+// - Cheap when idle: a 1 pt narrow, invisible window at the screen edge reports when the
+//   mouse arrives there. Mouse movement is only tracked while the dock is visible.
+//   After a selection (app, window, file) the dock hides again.
+// - The system Dock is hidden (very long show delay) and restored
+//   on quit.
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import "dockinternal.h"
 #include "dock.h"
 #include <signal.h>
 
-extern bool CoreDockGetAutoHideEnabled(void); // privat, aber stabil
+extern bool CoreDockGetAutoHideEnabled(void); // private, but stable
 
 static const CGFloat kIcon = 48, kItemPad = 4, kPadV = 7, kSepW = 11, kMargin = 4;
-// Taskleiste (Modus „Linux“)
+// Taskbar (“Linux” mode)
 static const CGFloat kBar = 36, kBarIcon = 20, kTaskMax = 190, kTaskMin = 44, kClockW = 118;
 static const NSTimeInterval kShowDelay = 0.20, kHideDelay = 0.35, kBadgeInterval = 2;
 static const NSTimeInterval kDoubleTapInterval = 0.4, kMaxTapDuration = 0.3;
@@ -32,13 +32,13 @@ static NSString *const kAlwaysVisibleKey = @"dock.alwaysVisible";
 static NSString *const kSavedSystemDockKey = @"dock.savedSystemDock";
 static NSString *const kDragType = @"local.topbar.dockitem";
 static NSString *const kFinderID = @"com.apple.finder";
-// Einstellungen (gesetzt im Rechtsklick-Menü der Menüleiste, siehe topbar/menubar.m).
+// Settings (set in the menu bar's right-click menu, see topbar/menubar.m).
 static NSString *const kPositionKey = @"dock.position"; // bottom | left | right
 static NSString *const kModeKey = @"dock.mode";          // dock | linux
 static NSString *const kThemeKey = @"dock.theme";       // default | terminal
-static NSString *const kFileManagerKey = @"dock.fileManager"; // Pfad der Dateimanager-App
-// Kürzel für „immer anzeigen“: cmd | opt | ctrl | shift (doppelt tippen), off,
-// oder combo:<keyCode>:<NSEventModifierFlags>:<Anzeige>
+static NSString *const kFileManagerKey = @"dock.fileManager"; // path of the file manager app
+// Shortcut for “always show”: cmd | opt | ctrl | shift (double-tap), off,
+// or combo:<keyCode>:<NSEventModifierFlags>:<label>
 static NSString *const kToggleKey = @"dock.toggleKey";
 static NSString *const kSettingsNotification = @"local.topbar.dockSettingsChanged";
 
@@ -46,12 +46,12 @@ typedef NS_ENUM(NSInteger, DKPos) { DKPosBottom, DKPosLeft, DKPosRight };
 typedef NS_ENUM(NSInteger, DKTheme) { DKThemeDefault, DKThemeTerminal };
 static DKPos gPos;
 static DKTheme gTheme;
-static BOOL gLinux; // Modus „Linux“: Taskleiste statt Dock
+static BOOL gLinux; // “Linux” mode: taskbar instead of dock
 static BOOL isVertical(void) { return gPos != DKPosBottom; }
 
-// ---------- System-Dock ----------
+// ---------- System Dock ----------
 
-// Liest die Pfade der Einträge („persistent-apps“ / „persistent-others“) aus dem System-Dock.
+// Reads the item paths (“persistent-apps” / “persistent-others”) from the system Dock.
 static NSArray<NSString *> *systemDockPaths(NSString *key) {
     NSMutableArray *paths = [NSMutableArray array];
     NSArray *entries = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)key, CFSTR("com.apple.dock")));
@@ -78,7 +78,7 @@ static void restartSystemDock(void) {
     [t waitUntilExit];
 }
 
-// Blendet das System-Dock aus (Einblenden erst nach 1000 s) bzw. stellt die alten Werte wieder her.
+// Hides the system Dock (shows only after 1000 s) or restores the old values.
 static void setSystemDockHidden(BOOL hidden) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     CFStringRef dock = CFSTR("com.apple.dock");
@@ -88,7 +88,7 @@ static void setSystemDockHidden(BOOL hidden) {
             [d setObject:@{@"autohide" : @(CoreDockGetAutoHideEnabled()), @"delay" : delay ?: @(-1)}
                   forKey:kSavedSystemDockKey];
         if ([delay isKindOfClass:NSNumber.class] && [delay doubleValue] >= 1000 && CoreDockGetAutoHideEnabled())
-            return; // schon ausgeblendet
+            return; // already hidden
         CFPreferencesSetAppValue(CFSTR("autohide-delay"), (__bridge CFNumberRef) @(1000.0), dock);
         CFPreferencesSetAppValue(CFSTR("autohide"), kCFBooleanTrue, dock);
     } else {
@@ -106,11 +106,11 @@ static void setSystemDockHidden(BOOL hidden) {
     restartSystemDock();
 }
 
-// Kennzeichen (AXStatusLabel) aller Einträge des System-Docks, nach Pfad.
+// Badges (AXStatusLabel) of all system Dock items, by path.
 static NSDictionary<NSString *, NSString *> *systemDockBadges(void) {
     NSMutableDictionary *badges = [NSMutableDictionary dictionary];
-    // Dock-Prozess merken (die Suche über LaunchServices kostet jedes Mal eine XPC-Anfrage);
-    // nach `killall Dock` wird neu gesucht.
+    // Cache the Dock process (looking it up via LaunchServices costs an XPC request each time);
+    // looked up again after `killall Dock`.
     static NSRunningApplication *dock;
     if (!dock || dock.terminated)
         dock = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.dock"].firstObject;
@@ -148,7 +148,7 @@ static NSDictionary<NSString *, NSString *> *systemDockBadges(void) {
     return badges;
 }
 
-// ---------- Modell ----------
+// ---------- Model ----------
 
 typedef NS_ENUM(NSInteger, DKKind) { DKKindApp, DKKindFolder, DKKindSeparator };
 
@@ -157,23 +157,23 @@ typedef NS_ENUM(NSInteger, DKKind) { DKKindApp, DKKindFolder, DKKindSeparator };
 @property(strong) NSURL *url;
 @property(strong) NSString *name;
 @property(strong) NSImage *icon;
-@property(strong) NSRunningApplication *app; // nil = läuft nicht
+@property(strong) NSRunningApplication *app; // nil = not running
 @property BOOL pinned;
-@property BOOL fixed; // Dateimanager: immer ganz vorn, nicht verschiebbar
+@property BOOL fixed; // file manager: always first, not movable
 @property(copy) NSString *badge;
-@property(strong) NSImage *styledIcon; // Symbol im Stil des Designs (Terminal), zwischengespeichert
+@property(strong) NSImage *styledIcon; // icon in the theme's style (Terminal), cached
 @property(copy) NSString *styledKey;
 @end
 @implementation DKItem
 @end
 
-// ---------- Designs ----------
+// ---------- Themes ----------
 //
-// Default   – flach, einfarbig, ohne Rahmen und Schatten; Hervorhebung mit vier Eck-Klammern
-// Terminal  – grüner Phosphor-Monitor: schwarz, Symbole einfarbig grün, feine Scanlines
+// Default   – flat, solid color, no border or shadow; highlight with four corner brackets
+// Terminal  – green phosphor monitor: black, monochrome green icons, fine scanlines
 //
-// Unabhängig davon der Modus: „Dock“ (schwebend, Symbole) oder „Linux“ (Taskleiste über die
-// ganze Bildschirmkante, laufende Apps als Schaltflächen mit Namen, Uhr rechts).
+// Independent of that, the mode: “Dock” (floating, icons) or “Linux” (taskbar across the
+// whole screen edge, running apps as buttons with names, clock on the right).
 
 static NSColor *rgb(unsigned hex) {
     return [NSColor colorWithSRGBRed:((hex >> 16) & 0xff) / 255.0 green:((hex >> 8) & 0xff) / 255.0 blue:(hex & 0xff) / 255.0 alpha:1];
@@ -185,10 +185,10 @@ static void fill(NSColor *c, NSRect r) {
 static BOOL isTerminal(void) { return gTheme == DKThemeTerminal; }
 
 #define TERM_GREEN 0x33ff66
-static const CGFloat kBracket = 2; // Strichstärke der Eck-Klammern
-static const CGFloat kPx = 1;      // Pixelgröße des Terminal-Rahmens (1 pt = 2 Retina-Pixel)
+static const CGFloat kBracket = 2; // line width of the corner brackets
+static const CGFloat kPx = 1;      // pixel size of the Terminal border (1 pt = 2 Retina pixels)
 
-// Kasten mit Treppen-Ecken und 1-Pixel-Rahmen (Pixelart-Look).
+// Box with stepped corners and a 1-pixel border (pixel-art look).
 static void pixelBox(NSRect r, CGFloat u, NSColor *bg, NSColor *border) {
     CGFloat x = NSMinX(r), y = NSMinY(r), w = NSWidth(r), h = NSHeight(r);
     fill(bg, NSMakeRect(x + u, y + u, w - 2 * u, h - 2 * u));
@@ -202,13 +202,13 @@ static void pixelBox(NSRect r, CGFloat u, NSColor *bg, NSColor *border) {
     fill(border, NSMakeRect(x + w - 2 * u, y + h - 2 * u, u, u));
 }
 
-// Vordergrund- und Akzentfarben des Designs
+// Foreground and accent colors of the theme
 static NSColor *fgColor(CGFloat alpha) {
     return isTerminal() ? [rgb(TERM_GREEN) colorWithAlphaComponent:alpha] : [NSColor.labelColor colorWithAlphaComponent:alpha];
 }
 
-// Symbol als Bitmap mit n×n Pixeln, Pixel einzeln nachbearbeitet.
-typedef void (^DKPixelFn)(unsigned char *px); // RGBA, vormultipliziert
+// Icon as an n×n pixel bitmap, each pixel post-processed.
+typedef void (^DKPixelFn)(unsigned char *px); // RGBA, premultiplied
 static NSImage *processedIcon(NSImage *src, CGFloat size, NSInteger n, DKPixelFn fn) {
     NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL
                                                                     pixelsWide:n
@@ -241,13 +241,13 @@ static NSImage *DKStyledIcon(DKItem *it, CGFloat size) {
     if ([it.styledKey isEqualToString:key] && it.styledIcon) return it.styledIcon;
     NSImage *img;
     {
-        // Einfarbig grün nach Helligkeit, wie auf einem Phosphor-Monitor.
+        // Monochrome green by luminance, like on a phosphor monitor.
         img = processedIcon(it.icon, size, (NSInteger)(size * 2), ^(unsigned char *p) {
           int a = p[3];
           if (!a) return;
           double l = (0.30 * p[0] + 0.59 * p[1] + 0.11 * p[2]) * 1.12 + 0.10 * a;
           l = MIN(l, a);
-          p[0] = (unsigned char)(l * 0.28); // leicht entsättigt statt Neon
+          p[0] = (unsigned char)(l * 0.28); // slightly desaturated instead of neon
           p[1] = (unsigned char)l;
           p[2] = (unsigned char)(l * 0.48);
         });
@@ -258,12 +258,12 @@ static NSImage *DKStyledIcon(DKItem *it, CGFloat size) {
 }
 
 static void DKDrawPanel(NSRect b) {
-    if (isTerminal()) { // Pixel-Rahmen mit Treppen-Ecken
+    if (isTerminal()) { // pixel border with stepped corners
         pixelBox(b, kPx, [NSColor colorWithWhite:0.02 alpha:0.96], fgColor(0.6));
         return;
     }
     NSColor *bg = [NSColor.windowBackgroundColor colorWithAlphaComponent:0.82];
-    if (gLinux) { // Taskleiste: eckig, bündig an der Bildschirmkante, feine Linie zur Bildschirmmitte hin
+    if (gLinux) { // taskbar: square, flush with the screen edge, thin line toward the screen center
         fill(bg, b);
         NSRect edge = gPos == DKPosLeft    ? NSMakeRect(NSMaxX(b) - 1, 0, 1, NSHeight(b))
                       : gPos == DKPosRight ? NSMakeRect(0, 0, 1, NSHeight(b))
@@ -287,7 +287,7 @@ static void DKDrawSeparator(NSRect b, NSRect ir) {
     fill(fgColor(0.18), line);
 }
 
-// Hervorhebung: vier Eck-Klammern um r (Default) bzw. grüne Fläche (Terminal).
+// Highlight: four corner brackets around r (Default) or a green fill (Terminal).
 static void DKDrawHover(NSRect r, BOOL drop) {
     if (isTerminal()) {
         fill(fgColor(drop ? 0.25 : 0.12), r);
@@ -302,7 +302,7 @@ static void DKDrawHover(NSRect r, BOOL drop) {
     fill(c, NSMakeRect(x1 - l, y1 - u, l, u)), fill(c, NSMakeRect(x1 - u, y1 - l, u, l));
 }
 
-// Anzeige „läuft“ – immer auf der Seite zum Bildschirmrand, Länge len entlang der Kante.
+// “Running” indicator – always on the side facing the screen edge, length len along the edge.
 static void DKDrawRunning(NSRect b, NSRect ir, CGFloat len) {
     NSPoint c;
     switch (gPos) {
@@ -322,7 +322,7 @@ static void DKDrawScanlines(NSRect b) {
     for (CGFloat y = 0; y < NSHeight(b); y += 2) NSRectFillUsingOperation(NSMakeRect(0, y, NSWidth(b), 1), NSCompositingOperationSourceOver);
 }
 
-// Kennzeichen; Mittelpunkt der rechten oberen Ecke bei corner.
+// Badge; center of the top-right corner at corner.
 static void DKDrawBadge(NSString *badge, NSPoint corner) {
     if (isTerminal()) {
         NSString *text = [NSString stringWithFormat:@"[%@]", badge];
@@ -362,15 +362,15 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 - (BOOL)performDrop:(id<NSDraggingInfo>)info in:(DKContentView *)cv;
 @end
 
-// ---------- Symbol ----------
+// ---------- Icon ----------
 
 @interface DKItemView : NSView
 @property(strong) DKItem *item;
 @property(weak) DKController *owner;
 @property CGFloat iconSize;
 @property(nonatomic) BOOL hovered;
-@property(nonatomic) BOOL dropTarget; // Dateien schweben über dieser App
-@property BOOL wide;                  // Taskleiste: Schaltfläche mit Symbol und Name
+@property(nonatomic) BOOL dropTarget; // files are hovering over this app
+@property BOOL wide;                  // taskbar: button with icon and name
 @end
 
 @implementation DKItemView {
@@ -405,7 +405,7 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
     return NSMakeRect(floor((self.bounds.size.width - _iconSize) / 2), kPadV, _iconSize, _iconSize);
 }
 
-// Anker für Vorschau/Downloads: in der Taskleiste die ganze Schaltfläche.
+// Anchor for preview/downloads: in the taskbar, the whole button.
 - (NSRect)iconRectOnScreen {
     NSRect r = gLinux ? self.bounds : [self iconRect];
     return [self.window convertRectToScreen:[self convertRect:r toView:nil]];
@@ -421,8 +421,8 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
         [self drawTask:ir];
         return;
     }
-    // Hervorhebung beim Überfahren – Teil des Dock-Fensters, verschwindet also mit ihm.
-    // Bis zu 4 pt Abstand zum Symbol, aber innerhalb der eigenen View (sonst abgeschnitten).
+    // Hover highlight – part of the dock window, so it disappears with it.
+    // Up to 4 pt from the icon, but inside the view itself (otherwise clipped).
     if (_hovered || _dropTarget) DKDrawHover(NSIntersectionRect(NSInsetRect(ir, -2 * kBracket, -2 * kBracket), self.bounds), _dropTarget);
     [DKStyledIcon(_item, _iconSize) drawInRect:ir fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
     if (isTerminal()) DKDrawScanlines(self.bounds);
@@ -430,7 +430,7 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
     if (_item.badge.length) DKDrawBadge(_item.badge, NSMakePoint(NSMaxX(ir) + 2, NSMaxY(ir) + 2));
 }
 
-// Taskleisten-Schaltfläche: aktive App hinterlegt und unterstrichen, laufende Apps mit Namen.
+// Taskbar button: active app highlighted and underlined, running apps with names.
 - (void)drawTask:(NSRect)ir {
     NSRect btn = isVertical() ? NSInsetRect(self.bounds, 3, 2) : NSInsetRect(self.bounds, 2, 3);
     BOOL active = _item.app.active;
@@ -504,11 +504,11 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 }
 @end
 
-// ---------- Inhalt des Dock-Fensters: Hintergrund + Ablageziel ----------
+// ---------- Dock window content: background + drop target ----------
 
 @interface DKContentView : NSView
 @property(weak) DKController *owner;
-@property(strong) NSView *marker; // Einfügemarke beim Ziehen
+@property(strong) NSView *marker; // insertion marker while dragging
 - (void)applyTheme;
 @end
 
@@ -552,7 +552,7 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)info { return [_owner performDrop:info in:self]; }
 @end
 
-// ---------- Uhr rechts in der Taskleiste ----------
+// ---------- Clock on the right of the taskbar ----------
 
 @interface DKClockView : NSView
 @end
@@ -568,9 +568,9 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
     _time = [NSDateFormatter new];
     _time.dateFormat = @"HH:mm";
     _date = [NSDateFormatter new];
-    _date.locale = [NSLocale localeWithLocaleIdentifier:@"de_DE"];
-    _date.dateFormat = @"EE d. MMM";
-    // Zur vollen Minute neu zeichnen, dann jede Minute.
+    _date.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
+    _date.dateFormat = @"EEE, MMM d";
+    // Redraw on the full minute, then every minute.
     NSDate *now = [NSDate date];
     NSTimeInterval toNext = 60 - fmod(now.timeIntervalSinceReferenceDate, 60);
     __weak DKClockView *weakSelf = self;
@@ -598,13 +598,13 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 }
 @end
 
-// ---------- Dock-Fenster (eins je Bildschirm) ----------
+// ---------- Dock window (one per screen) ----------
 
 @interface DKDockWindow : NSPanel
 @property(strong) NSScreen *dkScreen;
 @property BOOL shown;
 @property(strong) NSTimer *hideTimer;
-@property(strong) NSPanel *edge; // unsichtbarer Auslöser an der Bildschirmkante
+@property(strong) NSPanel *edge; // invisible trigger at the screen edge
 @end
 
 @implementation DKDockWindow
@@ -612,8 +612,8 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-// Inhalt des Kanten-Fensters: meldet, wenn die Maus (auch beim Ziehen aus dem Finder) die
-// Bildschirmkante erreicht. Ersetzt die Überwachung aller Mausbewegungen, solange das Dock aus ist.
+// Content of the edge window: reports when the mouse (also while dragging from the Finder)
+// reaches the screen edge. Replaces monitoring all mouse movement while the dock is hidden.
 @interface DKEdgeView : NSView
 @property(weak) DKController *owner;
 @end
@@ -641,31 +641,31 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 }
 @end
 
-// ---------- Steuerung ----------
+// ---------- Controller ----------
 
 typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWith, DKDropAddApps, DKDropAddFolders };
 
 @implementation DKController {
     NSMutableArray<DKDockWindow *> *_windows;
     NSArray<DKItem *> *_items;
-    NSMutableArray<NSString *> *_appOrder; // Reihenfolge der Apps im Dock (angeheftet + laufend)
-    NSSet<NSString *> *_wasRunning;         // laufende Apps beim letzten Aufbau (erkennt neu gestartete)
+    NSMutableArray<NSString *> *_appOrder; // order of apps in the dock (pinned + running)
+    NSSet<NSString *> *_wasRunning;         // running apps at the last rebuild (detects newly launched ones)
     NSDictionary<NSString *, NSString *> *_badges;
     NSTimer *_hoverTimer, *_badgeTimer;
     dispatch_queue_t _badgeQueue;
     BOOL _badgeBusy;
-    DKDockWindow *_popupWindow; // Dock, zu dem die offene Vorschau/Liste gehört
-    DKDockWindow *_holdWindow;  // Dock, über dem gerade gezogen wird – bleibt sichtbar
+    DKDockWindow *_popupWindow; // dock the open preview/list belongs to
+    DKDockWindow *_holdWindow;  // dock currently being dragged over – stays visible
     BOOL _alwaysVisible;
-    BOOL _suppressed; // nach einer Auswahl: nicht wieder einblenden, bis die Maus das Dock verlassen hat
-    // Ziehen
+    BOOL _suppressed; // after a selection: don't show again until the mouse has left the dock
+    // Dragging
     DKItem *_dragItem;
     DKDropAction _dropAction;
     NSInteger _dropIndex;
     DKItemView *_dropTargetView;
-    // Mausbewegungen – nur solange ein Dock sichtbar ist (siehe updateMouseMonitor)
+    // Mouse movement – only while a dock is visible (see updateMouseMonitor)
     id _moveMonitor, _moveMonitorLocal;
-    // Kürzel: doppelt tippen (Sondertaste _tapFlag) oder Tastenkombination (_hotKey)
+    // Shortcut: double-tap (modifier key _tapFlag) or key combination (_hotKey)
     NSEventModifierFlags _tapFlag;
     id _flagsMonitor;
     EventHotKeyRef _hotKey;
@@ -676,7 +676,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 
 - (void)start {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    if (![d objectForKey:kPinnedAppsKey]) { // erster Start: Einträge aus dem System-Dock übernehmen
+    if (![d objectForKey:kPinnedAppsKey]) { // first launch: import items from the system Dock
         [d setObject:systemDockPaths(@"persistent-apps") forKey:kPinnedAppsKey];
         [d setObject:systemDockPaths(@"persistent-others") forKey:kPinnedOthersKey];
     }
@@ -690,7 +690,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     _windows = [NSMutableArray array];
     [self rebuild];
 
-    // Kennzeichen werden nur gelesen, solange ein Dock sichtbar ist (siehe updateBadgeTimer).
+    // Badges are only read while a dock is visible (see updateBadgeTimer).
     [self refreshBadges];
 
     NSNotificationCenter *wc = NSWorkspace.sharedWorkspace.notificationCenter;
@@ -705,7 +705,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [nc addObserver:self selector:@selector(updateVisibility) name:DKPopupDidHideNotification object:nil];
     [nc addObserver:self selector:@selector(settingsChanged) name:kSettingsNotification object:nil];
 
-    // Beim Beenden das System-Dock wiederherstellen – auch bei `pkill`.
+    // Restore the system Dock on quit – also on `pkill`.
     [nc addObserverForName:NSApplicationWillTerminateNotification
                     object:nil
                      queue:nil
@@ -723,9 +723,9 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self applyToggleKey];
 }
 
-// Mausbewegungen verfolgen, solange das Dock sichtbar ist (zum Ausblenden), nach einer Auswahl
-// gesperrt ist oder eine Vorschau offen ist. Sonst meldet nur das Kanten-Fenster die Maus –
-// im Leerlauf weckt keine Mausbewegung die App.
+// Track mouse movement while the dock is visible (to hide it), is suppressed after a selection,
+// or a preview is open. Otherwise only the edge window reports the mouse –
+// when idle, no mouse movement wakes the app.
 - (void)updateMouseMonitor {
     BOOL anyShown = NO;
     for (DKDockWindow *w in _windows) anyShown |= w.shown;
@@ -752,13 +752,13 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self updateMouseMonitor];
 }
 
-// ---------- Inhalt ----------
+// ---------- Content ----------
 
 - (void)loadSettings {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSString *pos = [d stringForKey:kPositionKey], *theme = [d stringForKey:kThemeKey];
     gPos = [pos isEqualToString:@"left"] ? DKPosLeft : [pos isEqualToString:@"right"] ? DKPosRight : DKPosBottom;
-    gTheme = [theme isEqualToString:@"terminal"] ? DKThemeTerminal : DKThemeDefault; // alles andere (auch alte Designs) → Default
+    gTheme = [theme isEqualToString:@"terminal"] ? DKThemeTerminal : DKThemeDefault; // anything else (including old themes) → Default
     gLinux = [[d stringForKey:kModeKey] isEqualToString:@"linux"];
 }
 
@@ -767,8 +767,8 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self applyToggleKey];
     preview_hide();
     downloads_hide();
-    [self rebuild]; // Dateimanager kann sich geändert haben
-    // Kurz zeigen, wie es jetzt aussieht.
+    [self rebuild]; // file manager may have changed
+    // Briefly show what it looks like now.
     for (DKDockWindow *w in _windows) [self setWindow:w shown:YES];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
       [self updateVisibility];
@@ -798,7 +798,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
                ?: [NSMutableArray array];
 }
 
-// Angeheftete Apps in der aktuellen Dock-Reihenfolge speichern.
+// Save pinned apps in the current dock order.
 - (void)savePinned:(NSSet<NSString *> *)pinned {
     NSMutableArray *ordered = [NSMutableArray array];
     for (NSString *p in _appOrder)
@@ -809,7 +809,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 - (void)rebuild {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSFileManager *fm = NSFileManager.defaultManager;
-    // Der Dateimanager hat seinen festen Platz vorn und taucht in den übrigen Bereichen nicht auf.
+    // The file manager has its fixed place at the front and doesn't appear in the other sections.
     NSString *fmPath = dock_file_manager_path();
     NSMutableArray<NSString *> *pinnedList = [[d stringArrayForKey:kPinnedAppsKey] ?: @[] mutableCopy];
     [pinnedList removeObject:fmPath];
@@ -822,12 +822,12 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
         if (ra.activationPolicy != NSApplicationActivationPolicyRegular || !ra.bundleURL) continue;
         NSString *path = ra.bundleURL.path.stringByStandardizingPath;
         if ([path isEqualToString:fmPath]) fmApp = fmApp ?: ra;
-        if ([path isEqualToString:fmPath] || [ra.bundleIdentifier isEqualToString:kFinderID]) continue; // Finder nicht im Dock
+        if ([path isEqualToString:fmPath] || [ra.bundleIdentifier isEqualToString:kFinderID]) continue; // no Finder in the dock
         running[path] = ra;
         [runningPaths addObject:path];
     }
 
-    // Reihenfolge fortschreiben: Beendete, nicht angeheftete Apps raus, neue rechts anhängen.
+    // Update the order: drop quit, unpinned apps; append new ones on the right.
     if (!_appOrder) _appOrder = [pinnedList mutableCopy];
     [_appOrder removeObject:fmPath];
     for (NSString *p in [_appOrder copy])
@@ -837,9 +837,9 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     for (NSString *p in runningPaths)
         if (![_appOrder containsObject:p]) [_appOrder addObject:p];
 
-    // Bereiche: angeheftete, nicht laufende Apps │ laufende Apps │ Ordner.
-    // _appOrder folgt dieser Reihenfolge, damit Ziehen/Einfügen die richtigen Positionen trifft.
-    // Eine App, die gerade gestartet wurde, kommt ans Ende der laufenden.
+    // Sections: pinned, non-running apps │ running apps │ folders.
+    // _appOrder follows this order so dragging/inserting hits the right positions.
+    // A just-launched app goes to the end of the running ones.
     NSMutableArray<NSString *> *idle = [NSMutableArray array], *active = [NSMutableArray array], *started = [NSMutableArray array];
     for (NSString *p in _appOrder) {
         if (!running[p]) [idle addObject:p];
@@ -876,7 +876,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     }
     [groups addObject:folders];
 
-    // Bereiche mit Trennern verbinden, leere Bereiche auslassen.
+    // Join sections with separators, skip empty sections.
     NSMutableArray<DKItem *> *items = [NSMutableArray array];
     for (NSArray<DKItem *> *g in groups) {
         if (!g.count) continue;
@@ -892,12 +892,12 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self layoutWindows];
 }
 
-// Liest die Kennzeichen im Hintergrund (Bedienungshilfen-Abfragen an das Dock dauern
-// einige Millisekunden) und übernimmt sie danach auf dem Main-Thread.
+// Reads the badges in the background (Accessibility queries to the Dock take a few
+// milliseconds) and then applies them on the main thread.
 - (void)refreshBadges {
     if (_badgeBusy) return;
     _badgeBusy = YES;
-    // Bei Bedarf anlegen: Im Immer-an-Modus wird schon beim Aufbau eingeblendet.
+    // Create on demand: in always-on mode the dock is shown during the rebuild already.
     if (!_badgeQueue) _badgeQueue = dispatch_queue_create("dock.badges", DISPATCH_QUEUE_SERIAL);
     dispatch_async(_badgeQueue, ^{
       NSDictionary *badges = systemDockBadges();
@@ -913,7 +913,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     });
 }
 
-// Timer nur, solange mindestens ein Dock sichtbar ist; beim Einblenden sofort aktualisieren.
+// Timer only while at least one dock is visible; update immediately when shown.
 - (void)updateBadgeTimer {
     BOOL anyShown = NO;
     for (DKDockWindow *w in _windows) anyShown |= w.shown;
@@ -931,7 +931,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     }
 }
 
-// Ein Dock-Fenster je Bildschirm anlegen und mit Symbolen füllen.
+// Create one dock window per screen and fill it with icons.
 - (void)layoutWindows {
     NSArray<NSScreen *> *screens = NSScreen.screens;
     while (_windows.count > screens.count) {
@@ -970,14 +970,14 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     edge.backgroundColor = NSColor.clearColor;
     edge.hasShadow = NO;
     edge.hidesOnDeactivate = NO;
-    edge.ignoresMouseEvents = NO; // sonst fielen Ereignisse durch das durchsichtige Fenster
+    edge.ignoresMouseEvents = NO; // otherwise events would fall through the transparent window
     edge.collectionBehavior = w.collectionBehavior;
     edge.contentView = [[DKEdgeView alloc] initWithOwner:self];
     w.edge = edge;
     return w;
 }
 
-// Kanten-Fenster: 1 pt breit an der Bildschirmkante, so lang wie das Dock.
+// Edge window: 1 pt wide at the screen edge, as long as the dock.
 - (void)placeEdge:(DKDockWindow *)w {
     NSRect sf = w.dkScreen.frame, f = w.frame;
     NSRect r = gPos == DKPosLeft    ? NSMakeRect(NSMinX(sf), NSMinY(f), 1, NSHeight(f))
@@ -999,7 +999,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     BOOL vertical = isVertical();
     NSRect sf = screen.frame, vf = screen.visibleFrame;
 
-    // Symbole verkleinern, falls das Dock sonst länger als der Bildschirm wäre.
+    // Shrink icons if the dock would otherwise be longer than the screen.
     NSUInteger icons = 0, seps = 0;
     for (DKItem *it in _items) it.kind == DKKindSeparator ? seps++ : icons++;
     CGFloat maxLen = (vertical ? vf.size.height : sf.size.width) - 2 * kMargin;
@@ -1007,7 +1007,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     if (icons && icons * (icon + kItemPad) + seps * kSepW + 2 * kItemPad > maxLen)
         icon = floor((maxLen - seps * kSepW - 2 * kItemPad) / icons - kItemPad);
 
-    // Erst Länge bestimmen, dann anordnen (senkrecht von oben nach unten).
+    // Determine the length first, then lay out (vertically from top to bottom).
     NSMutableArray<DKItemView *> *views = [NSMutableArray array];
     CGFloat len = kItemPad;
     for (DKItem *it in _items) {
@@ -1044,9 +1044,9 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self placeEdge:w];
 }
 
-// Modus „Linux“: Leiste über die ganze Bildschirmkante. Waagerecht: nicht laufende Apps und
-// Ordner als Symbol-Schaltflächen, laufende Apps als Schaltflächen mit Namen, Uhr rechts.
-// Senkrecht (links/rechts): nur Symbole, von oben nach unten.
+// “Linux” mode: bar across the whole screen edge. Horizontal: non-running apps and
+// folders as icon buttons, running apps as buttons with names, clock on the right.
+// Vertical (left/right): icons only, from top to bottom.
 - (void)layoutTaskbar:(DKDockWindow *)w screen:(NSScreen *)screen {
     DKContentView *cv = (DKContentView *)w.contentView;
     BOOL vertical = isVertical();
@@ -1090,23 +1090,23 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self placeEdge:w];
 }
 
-// Taskleiste: aktive App hervorheben.
+// Taskbar: highlight the active app.
 - (void)activeAppChanged {
     if (!gLinux) return;
     for (DKDockWindow *w in _windows)
         for (DKItemView *v in [(DKContentView *)w.contentView itemViews]) v.needsDisplay = YES;
 }
 
-// ---------- Ein-/Ausblenden ----------
+// ---------- Show/hide ----------
 
-// Soll das Dock dieses Bildschirms sichtbar sein?
+// Should this screen's dock be visible?
 - (BOOL)wantsShown:(DKDockWindow *)w mouse:(NSPoint)p {
     if (w == _holdWindow) return YES;
     if (_suppressed) return NO;
     if (_alwaysVisible) return YES;
-    if ((preview_visible() || downloads_visible()) && w == _popupWindow) return YES; // Vorschau/Liste offen
+    if ((preview_visible() || downloads_visible()) && w == _popupWindow) return YES; // preview/list open
     if (w.shown && NSPointInRect(p, NSInsetRect(w.frame, -kMargin - 2, -kMargin - 2))) return YES;
-    // Maus am Bildschirmrand des Docks, im Bereich des Docks
+    // mouse at the dock's screen edge, within the dock's extent
     NSRect sf = w.dkScreen.frame, f = w.frame;
     switch (gPos) {
     case DKPosLeft:
@@ -1120,7 +1120,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 
 - (void)updateVisibility {
     NSPoint p = NSEvent.mouseLocation;
-    if (_suppressed) { // Sperre aufheben, sobald die Maus außerhalb aller Docks ist (auch am Rand darunter)
+    if (_suppressed) { // lift the suppression once the mouse is outside all docks (including the edge below)
         BOOL overDock = NO;
         for (DKDockWindow *w in _windows) overDock |= NSPointInRect(p, w.frame);
         if (!overDock) _suppressed = NO;
@@ -1162,9 +1162,9 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
         }];
 }
 
-// Nach einer Auswahl: Dock sofort ausblenden. Es bleibt aus – auch wenn sich darunter Symbole
-// neu aufbauen (z. B. weil die gewählte App startet) –, bis die Maus den Dock-Bereich verlässt.
-// Eine Auswahl beendet außerdem den Immer-an-Modus – man ist wieder im Einblende-Modus wie zuvor.
+// After a selection: hide the dock immediately. It stays hidden – even if icons beneath it
+// are rebuilt (e.g. because the chosen app launches) – until the mouse leaves the dock area.
+// A selection also ends always-on mode – back to auto-show mode as before.
 - (void)dismiss {
     [_hoverTimer invalidate];
     _hoverTimer = nil;
@@ -1189,7 +1189,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self updateVisibility];
 }
 
-// ---------- Kürzel für „immer anzeigen“ ----------
+// ---------- Shortcut for “always show” ----------
 
 static OSStatus hotKeyPressed(EventHandlerCallRef ref, EventRef event, void *ctx) {
     DKController *c = (__bridge DKController *)ctx;
@@ -1199,8 +1199,8 @@ static OSStatus hotKeyPressed(EventHandlerCallRef ref, EventRef event, void *ctx
     return noErr;
 }
 
-// Liest die Einstellung und richtet entweder das Doppeltippen (Überwachung der Sondertasten)
-// oder eine systemweite Tastenkombination (Carbon-Hotkey, kostet im Leerlauf nichts) ein.
+// Reads the setting and sets up either the double-tap (monitoring modifier keys)
+// or a system-wide key combination (Carbon hotkey, costs nothing when idle).
 - (void)applyToggleKey {
     if (_hotKey) UnregisterEventHotKey(_hotKey);
     _hotKey = NULL;
@@ -1225,7 +1225,7 @@ static OSStatus hotKeyPressed(EventHandlerCallRef ref, EventRef event, void *ctx
         return;
     }
     NSArray<NSString *> *parts = [key componentsSeparatedByString:@":"];
-    if (parts.count < 3 || ![parts[0] isEqualToString:@"combo"]) return; // „off“
+    if (parts.count < 3 || ![parts[0] isEqualToString:@"combo"]) return; // “off”
     static BOOL handlerInstalled;
     if (!handlerInstalled) {
         EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
@@ -1239,8 +1239,8 @@ static OSStatus hotKeyPressed(EventHandlerCallRef ref, EventRef event, void *ctx
     RegisterEventHotKey((UInt32)parts[1].intValue, mods, hid, GetApplicationEventTarget(), 0, &_hotKey);
 }
 
-// Wurde in den letzten `seconds` Sekunden eine Taste oder Maustaste gedrückt?
-// (Fragt den Zeitstempel des Systems ab, statt jeden Tastendruck mitzulesen.)
+// Was a key or mouse button pressed in the last `seconds` seconds?
+// (Queries the system's timestamp instead of reading every keystroke.)
 static BOOL inputWithin(NSTimeInterval seconds) {
     CGEventSourceStateID s = kCGEventSourceStateCombinedSessionState;
     double t = MIN(CGEventSourceSecondsSinceLastEventType(s, kCGEventKeyDown),
@@ -1258,11 +1258,11 @@ static BOOL inputWithin(NSTimeInterval seconds) {
         _tapDown = YES;
         _tapDownAt = now;
         _tapClean = f == _tapFlag;
-        if (_lastTapAt > 0 && inputWithin(now - _lastTapAt)) _lastTapAt = 0; // Taste zwischen den beiden Tippern
+        if (_lastTapAt > 0 && inputWithin(now - _lastTapAt)) _lastTapAt = 0; // key pressed between the two taps
     } else if (!down && _tapDown) {
         _tapDown = NO;
         if (!_tapClean || now - _tapDownAt > kMaxTapDuration || inputWithin(now - _tapDownAt)) {
-            _lastTapAt = 0; // gehalten, zu lang oder zusammen mit einer Taste (z. B. ⌘C)
+            _lastTapAt = 0; // held, too long, or combined with a key (e.g. ⌘C)
         } else if (_lastTapAt > 0 && now - _lastTapAt < kDoubleTapInterval) {
             _lastTapAt = 0;
             [self toggleAlwaysVisible];
@@ -1270,13 +1270,13 @@ static BOOL inputWithin(NSTimeInterval seconds) {
             _lastTapAt = now;
         }
     } else if (down && f != _tapFlag) {
-        _tapClean = NO; // zusammen mit anderen Sondertasten
+        _tapClean = NO; // combined with other modifier keys
     } else if (!down && f) {
-        _lastTapAt = 0; // andere Sondertaste dazwischen
+        _lastTapAt = 0; // another modifier key in between
     }
 }
 
-// Anzeige des Kürzels für Menüs, z. B. „⌘ ⌘“.
+// Shortcut label for menus, e.g. “⌘ ⌘”.
 - (NSString *)toggleKeyLabel {
     NSString *key = [NSUserDefaults.standardUserDefaults stringForKey:kToggleKey] ?: @"cmd";
     NSDictionary *taps = @{@"cmd" : @"⌘ ⌘", @"opt" : @"⌥ ⌥", @"ctrl" : @"⌃ ⌃", @"shift" : @"⇧ ⇧"};
@@ -1285,7 +1285,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     return parts.count >= 4 ? parts[3] : nil;
 }
 
-// ---------- Symbole: Überfahren, Klick, Menü ----------
+// ---------- Icons: hover, click, menu ----------
 
 - (BOOL)isDownloads:(DKItem *)it {
     return it.kind == DKKindFolder && [it.url.path.stringByStandardizingPath isEqualToString:downloads_path()];
@@ -1301,7 +1301,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
         downloads_schedule_hide();
         return;
     }
-    if (preview_visible() || downloads_visible()) { // Wechsel zwischen Symbolen: sofort
+    if (preview_visible() || downloads_visible()) { // switching between icons: immediately
         [self popupFor:v];
         return;
     }
@@ -1319,11 +1319,11 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     downloads_schedule_hide();
 }
 
-// Vorschau (App) bzw. Downloads-Liste (Downloads-Ordner) über dem Symbol zeigen.
+// Show the preview (app) or downloads list (Downloads folder) above the icon.
 - (void)popupFor:(DKItemView *)v {
     _popupWindow = (DKDockWindow *)v.window;
-    // Anker bis an den Rand des Dock-Fensters verlängern: Die Vorschau schließt ohne Lücke an,
-    // die Maus verlässt auf dem Weg vom Symbol zur Vorschau nie Dock oder Vorschau.
+    // Extend the anchor to the edge of the dock window: the preview attaches without a gap,
+    // so the mouse never leaves the dock or preview on its way from the icon to the preview.
     NSRect anchor = [v iconRectOnScreen], wf = _popupWindow.frame;
     switch (gPos) {
     case DKPosLeft: anchor.size.width = NSMaxX(wf) - NSMinX(anchor); break;
@@ -1342,12 +1342,12 @@ static BOOL inputWithin(NSTimeInterval seconds) {
 - (void)itemClicked:(DKItemView *)v {
     DKItem *it = v.item;
     if (it.kind == DKKindApp) {
-        // Startet die App bzw. holt sie nach vorn (öffnet ein Fenster, falls keins offen ist).
+        // Launches the app or brings it to the front (opens a window if none is open).
         NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
         cfg.activates = YES;
         [NSWorkspace.sharedWorkspace openApplicationAtURL:it.url configuration:cfg completionHandler:nil];
     } else {
-        dock_open_in_file_manager(it.url); // Ordner (auch Downloads) immer im gewählten Dateimanager
+        dock_open_in_file_manager(it.url); // folders (including Downloads) always in the chosen file manager
     }
     [self dismiss];
 }
@@ -1365,7 +1365,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     if (action) action();
 }
 
-// Menüaktionen blenden das Dock nicht aus (Entfernen, Beenden usw.).
+// Menu actions don't hide the dock (Remove, Quit, etc.).
 - (NSMenu *)menuForItem:(DKItem *)it {
     preview_hide();
     downloads_hide();
@@ -1374,12 +1374,12 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     NSString *fmName = [NSFileManager.defaultManager displayNameAtPath:dock_file_manager_path()].stringByDeletingPathExtension;
     if (it.kind == DKKindApp && !it.fixed) {
         [self addTo:m
-              title:it.pinned ? @"Aus dem Dock entfernen" : @"Im Dock behalten"
+              title:it.pinned ? @"Remove from Dock" : @"Keep in Dock"
              action:^{
                [weakSelf setApp:it.url.path pinned:!it.pinned];
              }];
         [self addTo:m
-              title:[NSString stringWithFormat:@"Ordner in %@ öffnen", fmName]
+              title:[NSString stringWithFormat:@"Show in %@", fmName]
              action:^{
                dock_open_in_file_manager(it.url.URLByDeletingLastPathComponent);
              }];
@@ -1388,19 +1388,19 @@ static BOOL inputWithin(NSTimeInterval seconds) {
         if (it.app) {
             [m addItem:NSMenuItem.separatorItem];
             [self addTo:m
-                  title:@"Beenden"
+                  title:@"Quit"
                  action:^{
                    [it.app terminate];
                  }];
         }
     } else if (it.kind == DKKindFolder) {
         [self addTo:m
-              title:[NSString stringWithFormat:@"In %@ öffnen", fmName]
+              title:[NSString stringWithFormat:@"Open in %@", fmName]
              action:^{
                dock_open_in_file_manager(it.url);
              }];
         [self addTo:m
-              title:@"Aus dem Dock entfernen"
+              title:@"Remove from Dock"
              action:^{
                [weakSelf removeFolder:it.url.path];
              }];
@@ -1408,8 +1408,8 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     [m addItem:NSMenuItem.separatorItem];
     NSString *shortcut = [self toggleKeyLabel];
     NSMenuItem *always = [self addTo:m
-                               title:shortcut ? [NSString stringWithFormat:@"Dock immer anzeigen (%@)", shortcut]
-                                              : @"Dock immer anzeigen"
+                               title:shortcut ? [NSString stringWithFormat:@"Always Show Dock (%@)", shortcut]
+                                              : @"Always Show Dock"
                               action:^{
                                 [weakSelf toggleAlwaysVisible];
                               }];
@@ -1417,12 +1417,12 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     return m;
 }
 
-// ---------- Einträge ändern ----------
+// ---------- Modifying items ----------
 
 - (void)setApp:(NSString *)path pinned:(BOOL)pin {
     NSMutableSet *pinned = [[self pinnedApps] mutableCopy];
     pin ? [pinned addObject:path] : [pinned removeObject:path];
-    [self savePinned:pinned]; // Position bleibt erhalten
+    [self savePinned:pinned]; // position is kept
     [self rebuild];
 }
 
@@ -1468,7 +1468,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     [self rebuild];
 }
 
-// ---------- Ziehen: Quelle (Symbol aus dem Dock ziehen) ----------
+// ---------- Dragging: source (dragging an icon out of the dock) ----------
 
 - (void)beginDragOf:(DKItemView *)v event:(NSEvent *)e {
     [_hoverTimer invalidate];
@@ -1480,7 +1480,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     v.hovered = NO;
 
     NSPasteboardItem *pi = [NSPasteboardItem new];
-    [pi setString:v.item.url.path forType:kDragType]; // bewusst keine Datei-URL: Finder soll nichts verschieben
+    [pi setString:v.item.url.path forType:kDragType]; // deliberately no file URL: Finder must not move anything
     NSDraggingItem *di = [[NSDraggingItem alloc] initWithPasteboardWriter:pi];
     [di setDraggingFrame:[v iconRect] contents:v.item.icon];
     [v beginDraggingSessionWithItems:@[ di ] event:e source:self];
@@ -1499,7 +1499,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
 
 - (void)draggingSession:(NSDraggingSession *)s movedToPoint:(NSPoint)p {
     BOOL inside = [self pointInsideDock:p];
-    s.animatesToStartingPositionsOnCancelOrFail = inside; // außerhalb: verschwindet statt zurückzuspringen
+    s.animatesToStartingPositionsOnCancelOrFail = inside; // outside: vanishes instead of snapping back
     [(inside ? NSCursor.arrowCursor : NSCursor.disappearingItemCursor) set];
 }
 
@@ -1508,7 +1508,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     _dragItem = nil;
     _holdWindow = nil;
     [NSCursor.arrowCursor set];
-    // Aus dem Dock gezogen → entfernen (laufende Apps bleiben, nur nicht mehr angeheftet).
+    // Dragged out of the dock → remove (running apps stay, just no longer pinned).
     if (it && op == NSDragOperationNone && ![self pointInsideDock:p]) {
         if (it.kind == DKKindApp)
             [self setApp:it.url.path pinned:NO];
@@ -1518,7 +1518,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     [self updateVisibility];
 }
 
-// ---------- Ziehen: Ziel (über dem Dock loslassen) ----------
+// ---------- Dragging: destination (dropping onto the dock) ----------
 
 - (DKItemView *)itemViewAt:(NSPoint)p in:(DKContentView *)cv {
     for (DKItemView *v in cv.itemViews)
@@ -1526,8 +1526,8 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     return nil;
 }
 
-// Einfügeposition innerhalb des Bereichs (Apps oder Ordner) und Lage der Einfügemarke
-// (x bzw. bei senkrechtem Dock y; dort stehen die Symbole von oben nach unten).
+// Insertion index within the section (apps or folders) and position of the insertion marker
+// (x, or y for a vertical dock; there the icons run from top to bottom).
 - (NSInteger)insertionIndexAt:(NSPoint)p kind:(DKKind)kind in:(DKContentView *)cv marker:(CGFloat *)marker {
     BOOL vertical = isVertical();
     NSMutableArray<DKItemView *> *views = [NSMutableArray array];
@@ -1559,7 +1559,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     NSPasteboard *pb = info.draggingPasteboard;
     CGFloat mx = 0;
 
-    // Symbol aus dem Dock: umsortieren
+    // icon from the dock: reorder
     if (_dragItem && [pb.types containsObject:kDragType]) {
         _dropIndex = [self insertionIndexAt:p kind:_dragItem.kind in:cv marker:&mx];
         [cv showMarkerAt:mx];
@@ -1579,8 +1579,8 @@ static BOOL inputWithin(NSTimeInterval seconds) {
         allFolders &= dir.boolValue && !app;
     }
     DKItemView *hit = [self itemViewAt:p in:cv];
-    // Dateien auf eine App → damit öffnen. Ordner nur, wenn sie genau auf der Mitte landen,
-    // sonst werden sie angeheftet. Apps werden immer angeheftet.
+    // Files onto an app → open with it. Folders only if they land right on the center,
+    // otherwise they get pinned. Apps are always pinned.
     BOOL center = hit && NSPointInRect(p, isVertical() ? NSInsetRect(hit.frame, 0, hit.frame.size.height * 0.2)
                                                        : NSInsetRect(hit.frame, hit.frame.size.width * 0.2, 0));
     if (hit.item.kind == DKKindApp && !allApps && (!allFolders || center)) {
@@ -1589,7 +1589,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
         _dropAction = DKDropOpenWith;
         return NSDragOperationCopy;
     }
-    if (allApps || allFolders) { // Apps bzw. Ordner anheften
+    if (allApps || allFolders) { // pin apps or folders
         DKKind kind = allApps ? DKKindApp : DKKindFolder;
         _dropIndex = [self insertionIndexAt:p kind:kind in:cv marker:&mx];
         [cv showMarkerAt:mx];
@@ -1689,9 +1689,9 @@ void dock_open_in_file_manager(NSURL *folder) {
     NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
     cfg.activates = YES;
     if ([bundleID isEqualToString:@"Dorian"]) {
-        // Dorian (Tauri-App) nimmt Ordner nicht als „Dokument öffnen“ an, sondern als Startargument.
-        // Deshalb immer eine neue Instanz mit dem Pfad starten: Läuft Dorian schon, reicht sein
-        // Einzelinstanz-Plugin den Pfad an das offene Fenster weiter und die neue Instanz beendet sich.
+        // Dorian (Tauri app) doesn't accept folders via “open document”, only as a launch argument.
+        // So always launch a new instance with the path: if Dorian is already running, its
+        // single-instance plugin forwards the path to the open window and the new instance quits.
         cfg.createsNewApplicationInstance = YES;
         cfg.arguments = @[ folder.path ];
         [ws openApplicationAtURL:app configuration:cfg completionHandler:nil];

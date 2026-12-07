@@ -1,15 +1,15 @@
-// Liste der neuesten Downloads über dem Downloads-Symbol im Dock.
+// List of the newest downloads above the Downloads icon in the dock.
 //
-// - die 5 zuletzt hinzugefügten Einträge aus ~/Downloads
-// - laufende Downloads mit Fortschrittsbalken: Browser veröffentlichen ihren Fortschritt
-//   per NSProgress (wie im Finder); sonst erkennt man sie an .crdownload/.part/.download
-// - Knopf „In … öffnen“ öffnet den Ordner im gewählten Dateimanager
+// - the 5 most recently added items from ~/Downloads
+// - active downloads with a progress bar: browsers publish their progress
+//   via NSProgress (as in Finder); otherwise they're recognized by .crdownload/.part/.download
+// - “Open in …” button opens the folder in the chosen file manager
 #import "dockinternal.h"
 
 static const CGFloat kW = 320, kRowH = 44, kHeaderH = 36, kPad = 8;
 static const NSUInteger kMaxRows = 5;
 
-// Ordnersymbol im Retro-Pixel-Look, als Template-Bild (passt sich hell/dunkel an).
+// Folder icon in a retro pixel look, as a template image (adapts to light/dark).
 static NSImage *pixelFolderIcon(void) {
     static const char *rows[] = {
         ".####.......",
@@ -24,7 +24,7 @@ static NSImage *pixelFolderIcon(void) {
         "############",
     };
     const int n = sizeof rows / sizeof rows[0], cols = 12;
-    const CGFloat px = 1.5; // ein „Pixel“ = 1,5 pt → auf Retina 3 echte Pixel, scharfkantig
+    const CGFloat px = 1.5; // one “pixel” = 1.5 pt → 3 real pixels on Retina, crisp edges
     NSImage *img = [NSImage imageWithSize:NSMakeSize(cols * px, n * px)
                                   flipped:YES
                            drawingHandler:^BOOL(NSRect r) {
@@ -42,14 +42,14 @@ static BOOL isPartialDownload(NSURL *url) {
     return [@[ @"crdownload", @"part", @"download", @"opdownload" ] containsObject:url.pathExtension.lowercaseString];
 }
 
-// Knopf, der auch im nicht aktiven Panel sofort auf den ersten Klick reagiert.
+// Button that responds to the first click immediately, even in the inactive panel.
 @interface DLButton : NSButton
 @end
 @implementation DLButton
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 @end
 
-// ---------- Zeile ----------
+// ---------- Row ----------
 
 @interface DLRow : NSView
 @property(strong) NSURL *url;
@@ -101,7 +101,7 @@ static BOOL isPartialDownload(NSURL *url) {
     return self;
 }
 
-// progress: nil = fertig, sonst laufend (fraction < 0 = unbestimmt)
+// progress: nil = finished, otherwise in progress (fraction < 0 = indeterminate)
 - (void)updateWithProgress:(NSProgress *)progress partial:(BOOL)partial subtitle:(NSString *)subtitle {
     BOOL running = progress != nil || partial;
     _bar.hidden = !running;
@@ -116,7 +116,7 @@ static BOOL isPartialDownload(NSURL *url) {
     } else {
         [_bar startAnimation:nil];
     }
-    self.toolTip = determinate ? [NSString stringWithFormat:@"%.0f %%", progress.fractionCompleted * 100] : @"Lädt …";
+    self.toolTip = determinate ? [NSString stringWithFormat:@"%.0f%%", progress.fractionCompleted * 100] : @"Loading…";
 }
 
 - (void)mouseEntered:(NSEvent *)e {
@@ -151,9 +151,9 @@ static BOOL isPartialDownload(NSURL *url) {
     NSRect _anchor;
     NSScreen *_screen;
     NSArray<DLRow *> *_rows;
-    NSString *_signature; // aktuelle Liste – Zeilen nur neu bauen, wenn sie sich ändert
+    NSString *_signature; // current list – rebuild rows only when it changes
     NSMutableDictionary<NSString *, NSProgress *> *_progress;
-    id _clickMonitor; // Klick in einer anderen App → schließen; nur solange die Liste offen ist
+    id _clickMonitor; // click in another app → close; only while the list is open
     id _subscription;
     NSByteCountFormatter *_bytes;
     NSRelativeDateTimeFormatter *_dates;
@@ -195,7 +195,7 @@ static BOOL isPartialDownload(NSURL *url) {
                                  userInfo:nil]];
     _panel.contentView = _bg;
 
-    // Fortschritt laufender Downloads mitlesen (Safari, Chrome & Co. veröffentlichen ihn).
+    // Track the progress of active downloads (Safari, Chrome and others publish it).
     __weak DLController *weakSelf = self;
     _subscription = [NSProgress
         addSubscriberForFileURL:_dir
@@ -236,7 +236,7 @@ static BOOL isPartialDownload(NSURL *url) {
     }];
 }
 
-// Die neuesten Einträge, sortiert nach „hinzugefügt am“.
+// The newest items, sorted by “date added”.
 - (NSArray<NSURL *> *)newestEntries:(NSError **)error {
     NSArray *keys = @[ NSURLAddedToDirectoryDateKey, NSURLCreationDateKey, NSURLFileSizeKey, NSURLIsDirectoryKey ];
     NSArray<NSURL *> *urls = [NSFileManager.defaultManager contentsOfDirectoryAtURL:_dir
@@ -267,7 +267,7 @@ static BOOL isPartialDownload(NSURL *url) {
     [url getResourceValue:&dir forKey:NSURLIsDirectoryKey error:nil];
     [url getResourceValue:&size forKey:NSURLFileSizeKey error:nil];
     [url getResourceValue:&date forKey:NSURLAddedToDirectoryDateKey error:nil];
-    NSString *what = dir.boolValue && ![url.pathExtension isEqualToString:@"app"] ? @"Ordner"
+    NSString *what = dir.boolValue && ![url.pathExtension isEqualToString:@"app"] ? @"Folder"
                                                                                   : [_bytes stringFromByteCount:size.longLongValue];
     return date ? [NSString stringWithFormat:@"%@ · %@", what, [_dates localizedStringForDate:date relativeToDate:NSDate.date]]
                 : what;
@@ -293,7 +293,7 @@ static BOOL isPartialDownload(NSURL *url) {
     NSUInteger n = MAX(entries.count, 1);
     CGFloat height = kHeaderH + n * kRowH + kPad;
 
-    // Kopfzeile: Titel + „In … öffnen“
+    // Header: title + “Open in …”
     NSTextField *title = [NSTextField labelWithString:@"Downloads"];
     title.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     title.frame = NSMakeRect(14, height - 26, 120, 18);
@@ -303,7 +303,7 @@ static BOOL isPartialDownload(NSURL *url) {
     open.bordered = NO;
     open.imagePosition = NSImageOnly;
     open.contentTintColor = NSColor.secondaryLabelColor;
-    open.toolTip = [NSString stringWithFormat:@"In %@ öffnen", [NSFileManager.defaultManager displayNameAtPath:dock_file_manager_path()].stringByDeletingPathExtension];
+    open.toolTip = [NSString stringWithFormat:@"Open in %@", [NSFileManager.defaultManager displayNameAtPath:dock_file_manager_path()].stringByDeletingPathExtension];
     open.frame = NSMakeRect(kW - 34, height - 31, 24, 24);
     [_bg addSubview:open];
 
@@ -313,7 +313,7 @@ static BOOL isPartialDownload(NSURL *url) {
         NSURL *url = entries[i];
         DLRow *row = [[DLRow alloc] initWithFrame:NSMakeRect(kPad, height - kHeaderH - (i + 1) * kRowH, kW - 2 * kPad, kRowH)
                                               url:url];
-        row.onClick = ^{ // Auswahl → Datei öffnen, Dock ausblenden
+        row.onClick = ^{ // selection → open file, hide dock
           [weakSelf hide];
           [NSWorkspace.sharedWorkspace openURL:url];
           dock_dismiss();
@@ -325,14 +325,14 @@ static BOOL isPartialDownload(NSURL *url) {
 
     if (entries.count == 0) {
         NSTextField *empty = [NSTextField
-            labelWithString:error ? @"Kein Zugriff auf den Downloads-Ordner" : @"Keine Downloads"];
+            labelWithString:error ? @"No access to the Downloads folder" : @"No Downloads"];
         empty.textColor = NSColor.secondaryLabelColor;
         empty.font = [NSFont systemFontOfSize:12];
         empty.frame = NSMakeRect(14, height - kHeaderH - kRowH + 14, kW - 28, 16);
         [_bg addSubview:empty];
     }
 
-    // Neben dem Symbol (zur Bildschirmmitte hin) platzieren und auf dem Bildschirm halten.
+    // Place next to the icon (towards the screen center) and keep it on screen.
     [_panel setFrame:dock_popup_frame(_anchor, NSMakeSize(kW, height), _screen, 0) display:YES];
     [_panel orderFrontRegardless];
 }
@@ -343,7 +343,7 @@ static BOOL isPartialDownload(NSURL *url) {
     dock_dismiss();
 }
 
-// ---------- Ausblenden ----------
+// ---------- Hiding ----------
 
 - (void)mouseEntered:(NSEvent *)e { [self cancelHide]; }
 - (void)mouseExited:(NSEvent *)e { [self scheduleHide]; }
@@ -375,7 +375,7 @@ static BOOL isPartialDownload(NSURL *url) {
 }
 @end
 
-// ---------- C-Schnittstelle für dockbar.m ----------
+// ---------- C interface for dockbar.m ----------
 
 static DLController *downloads;
 

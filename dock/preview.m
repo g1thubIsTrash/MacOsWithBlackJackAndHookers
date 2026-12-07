@@ -1,19 +1,19 @@
-// Fenstervorschau über Dock-Symbolen (Prinzip wie DockDoor).
+// Window previews above dock icons (same idea as DockDoor).
 //
-// ScreenCaptureKit liefert die Fenster der App und kleine Vorschaubilder,
-// ein nicht aktivierendes Panel zeigt sie über dem Symbol. Klick → Fenster nach vorn,
-// ✕ → Fenster schließen (beim letzten Fenster die App beenden).
+// ScreenCaptureKit provides the app's windows and small thumbnails,
+// a non-activating panel shows them above the icon. Click → bring window to front,
+// ✕ → close window (quit the app when it's the last window).
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import "dockinternal.h"
 
-// Private, aber seit Jahren stabile API: liefert die CGWindowID zu einem AX-Fenster.
+// Private API, but stable for years: returns the CGWindowID for an AX window.
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *windowID);
 
 NSString *const DKPopupDidHideNotification = @"DKPopupDidHide";
 
 static const CGFloat kTileW = 220, kTileH = 140, kTitleH = 20, kGap = 8, kInset = 10;
-static const CGFloat kQuitW = 80, kQuitH = 64; // Kachel „App beenden“ für Apps ohne Fenster
+static const CGFloat kQuitW = 80, kQuitH = 64; // “Quit App” tile for apps without windows
 static const NSUInteger kMaxTiles = 10;
 
 static void focusWindow(pid_t pid, CGWindowID wid);
@@ -30,9 +30,9 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
         imageWithSymbolConfiguration:cfg];
 }
 
-// ---------- Vorschau-Kachel ----------
+// ---------- Preview tile ----------
 
-// Knopf, der auch im nicht aktiven Panel sofort auf den ersten Klick reagiert.
+// Button that responds to the first click immediately, even in the inactive panel.
 @interface DPCloseButton : NSButton
 @end
 @implementation DPCloseButton
@@ -56,7 +56,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
         initWithFrame:NSMakeRect(6, kTitleH, frame.size.width - 12, frame.size.height - kTitleH - 6)];
     _imageView.imageScaling = NSImageScaleProportionallyUpOrDown;
     _imageView.image = image;
-    // Kein Panel-Hintergrund: Schatten heben Bild und Titel vom Desktop ab.
+    // No panel background: shadows lift the image and title off the desktop.
     NSShadow *shadow = [NSShadow new];
     shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.6];
     shadow.shadowBlurRadius = 6;
@@ -64,7 +64,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     _imageView.shadow = shadow;
     [self addSubview:_imageView];
 
-    NSTextField *label = [NSTextField labelWithString:title.length ? title : @"Ohne Titel"];
+    NSTextField *label = [NSTextField labelWithString:title.length ? title : @"Untitled"];
     label.frame = NSMakeRect(4, 2, frame.size.width - 8, kTitleH - 4);
     label.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
     label.textColor = NSColor.whiteColor;
@@ -76,12 +76,12 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     label.shadow = textShadow;
     [self addSubview:label];
 
-    // Schließen-Knopf oben links (wie die rote Ampel), erscheint beim Überfahren.
+    // Close button at the top left (like the red traffic light), appears on hover.
     _closeButton = [[DPCloseButton alloc] initWithFrame:NSMakeRect(2, frame.size.height - 22, 20, 20)];
-    _closeButton.image = redX(15, @"Fenster schließen");
+    _closeButton.image = redX(15, @"Close Window");
     _closeButton.bordered = NO;
     _closeButton.imagePosition = NSImageOnly;
-    _closeButton.toolTip = @"Fenster schließen";
+    _closeButton.toolTip = @"Close Window";
     _closeButton.target = self;
     _closeButton.action = @selector(closeClicked:);
     _closeButton.hidden = YES;
@@ -122,7 +122,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-// ---------- Steuerung ----------
+// ---------- Controller ----------
 
 @interface DPController : NSObject
 @property(readonly) BOOL visible;
@@ -130,14 +130,14 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
 
 @implementation DPController {
     DPPanel *_panel;
-    NSView *_background; // durchsichtiger Container für die Kacheln
+    NSView *_background; // transparent container for the tiles
     NSTimer *_hideTimer;
     pid_t _shownPid;
     NSRect _anchor;
     NSScreen *_screen;
-    NSUInteger _generation; // verwirft veraltete asynchrone Ergebnisse
+    NSUInteger _generation; // discards stale asynchronous results
     NSCache<NSNumber *, NSImage *> *_thumbs;
-    id _clickMonitor; // Klick in einer anderen App → schließen; nur solange die Vorschau offen ist
+    id _clickMonitor; // click in another app → close; only while the preview is open
 }
 
 - (instancetype)init {
@@ -154,7 +154,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     _panel.opaque = NO;
     _panel.backgroundColor = NSColor.clearColor;
     _panel.hasShadow = NO;
-    _panel.ignoresMouseEvents = NO; // auch der durchsichtige Rand gehört zur Vorschau (Maus verlässt sie nicht)
+    _panel.ignoresMouseEvents = NO; // the transparent margin belongs to the preview too (the mouse doesn't leave it)
     _panel.hidesOnDeactivate = NO;
     _panel.acceptsMouseMovedEvents = YES;
     _panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
@@ -188,7 +188,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     [self loadApp:app];
 }
 
-// Fenster der App sammeln (asynchron) und anzeigen.
+// Collect the app's windows (asynchronously) and show them.
 - (void)loadApp:(NSRunningApplication *)app {
     NSUInteger gen = ++_generation;
     pid_t pid = app.processIdentifier;
@@ -196,8 +196,8 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
         getShareableContentExcludingDesktopWindows:YES
                                onScreenWindowsOnly:NO
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
-                                   // Nur echte Fenster, die die App auch über die Bedienungshilfen meldet –
-                                   // filtert unsichtbare Hilfsfenster (z. B. bei Electron-Apps wie Beeper).
+                                   // Only real windows that the app also reports via Accessibility –
+                                   // filters out invisible helper windows (e.g. in Electron apps like Beeper).
                                    NSSet<NSNumber *> *real = axWindowIDs(pid);
                                    NSMutableArray<SCWindow *> *windows = [NSMutableArray array];
                                    for (SCWindow *w in content.windows) {
@@ -219,13 +219,13 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     for (NSView *v in [_background.subviews copy]) [v removeFromSuperview];
     __weak DPController *weakSelf = self;
 
-    // App läuft ohne offenes Fenster → statt Vorschau ein kleines ✕ zum Beenden.
+    // App is running without an open window → a small ✕ to quit instead of a preview.
     if (windows.count == 0) {
         DPTile *tile = [[DPTile alloc] initWithFrame:NSMakeRect(kInset, kInset, kQuitW, kQuitH)
-                                               title:@"Beenden"
-                                               image:redX(26, @"App beenden")];
+                                               title:@"Quit"
+                                               image:redX(26, @"Quit App")];
         tile.imageView.imageScaling = NSImageScaleNone;
-        tile.toolTip = [NSString stringWithFormat:@"%@ beenden", app.localizedName];
+        tile.toolTip = [NSString stringWithFormat:@"Quit %@", app.localizedName];
         [tile.closeButton removeFromSuperview];
         tile.closeButton = nil;
         tile.onClick = ^{
@@ -237,7 +237,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
         return;
     }
 
-    // Kacheln verkleinern, falls sie sonst nicht auf den Bildschirm passen.
+    // Shrink the tiles if they wouldn't fit on the screen otherwise.
     NSUInteger n = windows.count;
     CGFloat avail = _screen.frame.size.width - 2 * kInset - 20;
     CGFloat need = n * kTileW + (n - 1) * kGap;
@@ -254,7 +254,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
         DPTile *tile = [[DPTile alloc] initWithFrame:NSMakeRect(kInset + i * (tw + kGap), kInset, tw, th)
                                                title:w.title
                                                image:cached ?: app.icon];
-        tile.onClick = ^{ // Auswahl → Fenster nach vorn, Dock ausblenden
+        tile.onClick = ^{ // selection → bring window to front, hide dock
           [weakSelf hide];
           focusWindow(pid, wid);
           dock_dismiss();
@@ -265,7 +265,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
         };
         [_background addSubview:tile];
 
-        // Vorschaubild in passender Größe aufnehmen.
+        // Capture a thumbnail at a suitable size.
         NSSize box = tile.imageView.frame.size;
         CGFloat ratio = MIN(box.width / w.frame.size.width, box.height / w.frame.size.height);
         NSSize thumb =
@@ -292,16 +292,16 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     [self placePanel:size app:app];
 }
 
-// Panel neben dem Symbol (zur Bildschirmmitte hin) platzieren, auf dem Bildschirm halten und anzeigen.
+// Place the panel next to the icon (towards the screen center), keep it on screen and show it.
 - (void)placePanel:(NSSize)size app:(NSRunningApplication *)app {
-    // Kein Rand zum Dock hin: Die Kacheln sitzen direkt am Dock, sonst bliebe eine durchsichtige Lücke.
+    // No margin towards the dock: the tiles sit right at the dock, otherwise a transparent gap would remain.
     switch (dock_popup_side()) {
-    case 1: // Dock links → Rand links weg
+    case 1: // dock on the left → drop left margin
         for (NSView *v in _background.subviews) [v setFrameOrigin:NSMakePoint(v.frame.origin.x - kInset, v.frame.origin.y)];
         size.width -= kInset;
         break;
-    case 2: size.width -= kInset; break; // Dock rechts → Rand rechts weg
-    default: // Dock unten → Rand unten weg
+    case 2: size.width -= kInset; break; // dock on the right → drop right margin
+    default: // dock at the bottom → drop bottom margin
         for (NSView *v in _background.subviews) [v setFrameOrigin:NSMakePoint(v.frame.origin.x, v.frame.origin.y - kInset)];
         size.height -= kInset;
     }
@@ -310,7 +310,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     _shownPid = app.processIdentifier;
 }
 
-// Letztes Fenster → App beenden, sonst Fenster schließen und Vorschau neu aufbauen.
+// Last window → quit the app, otherwise close the window and rebuild the preview.
 - (void)closeWindow:(CGWindowID)wid app:(NSRunningApplication *)app last:(BOOL)last {
     [_thumbs removeObjectForKey:@(wid)];
     if (last) {
@@ -324,14 +324,14 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     });
 }
 
-// ---------- Ausblenden ----------
+// ---------- Hiding ----------
 
 - (void)mouseEntered:(NSEvent *)e { [self cancelHide]; }
 - (void)mouseExited:(NSEvent *)e { [self scheduleHide]; }
 
 - (void)scheduleHide {
     if (!_panel.isVisible || _hideTimer) return;
-    // Kurze Verzögerung, damit man vom Symbol zur Vorschau wechseln kann.
+    // Short delay so the mouse can move from the icon to the preview.
     _hideTimer = [NSTimer scheduledTimerWithTimeInterval:0.3 repeats:NO block:^(NSTimer *t) {
       self->_hideTimer = nil;
       NSPoint p = NSEvent.mouseLocation;
@@ -357,10 +357,10 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
 }
 @end
 
-// ---------- Fenster über die Bedienungshilfen ----------
+// ---------- Windows via Accessibility ----------
 
-// IDs aller Fenster, die die App über die Bedienungshilfen meldet (inkl. minimierter).
-// nil, wenn die Abfrage scheitert – dann wird nicht gefiltert.
+// IDs of all windows the app reports via Accessibility (including minimized ones).
+// nil if the query fails – no filtering is done then.
 static NSSet<NSNumber *> *axWindowIDs(pid_t pid) {
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 0.5);
@@ -378,7 +378,7 @@ static NSSet<NSNumber *> *axWindowIDs(pid_t pid) {
     return ids;
 }
 
-// Sucht das AX-Fenster zur CGWindowID. Rückgabe muss mit CFRelease freigegeben werden.
+// Finds the AX window for the CGWindowID. The result must be released with CFRelease.
 static AXUIElementRef copyAXWindow(AXUIElementRef app, CGWindowID wid) {
     AXUIElementRef found = NULL;
     CFArrayRef windows = NULL;
@@ -408,8 +408,8 @@ static void focusWindow(pid_t pid, CGWindowID wid) {
     [[NSRunningApplication runningApplicationWithProcessIdentifier:pid] activateWithOptions:0];
 }
 
-// Drückt den Schließen-Knopf des Fensters – wie ein Klick auf die rote Ampel,
-// d. h. die App fragt ggf. selbst nach ungesicherten Änderungen.
+// Presses the window's close button – like clicking the red traffic light,
+// i.e. the app itself asks about unsaved changes if needed.
 static void closeWindow(pid_t pid, CGWindowID wid) {
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 1.0);
@@ -425,7 +425,7 @@ static void closeWindow(pid_t pid, CGWindowID wid) {
     CFRelease(app);
 }
 
-// ---------- C-Schnittstelle für dockbar.m ----------
+// ---------- C interface for dockbar.m ----------
 
 static DPController *preview;
 

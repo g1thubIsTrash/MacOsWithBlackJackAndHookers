@@ -1,5 +1,5 @@
-// Liest Systemwerte direkt über Mach- und IOKit-APIs.
-// Kein Starten von Prozessen (pmset/ioreg), dadurch sehr sparsam.
+// Reads system values directly via Mach and IOKit APIs.
+// No spawning of processes (pmset/ioreg), which keeps it very lightweight.
 #include "metrics.h"
 
 #include <CoreFoundation/CoreFoundation.h>
@@ -85,7 +85,7 @@ static double readGPU(void) {
     return best;
 }
 
-// ---------- SMC (Gesamtleistung, Temperaturen) ----------
+// ---------- SMC (total power, temperatures) ----------
 
 typedef struct { unsigned char major, minor, build, reserved; unsigned short release; } smc_vers_t;
 typedef struct { unsigned short version, length; unsigned int cpu, gpu, mem; } smc_plimit_t;
@@ -101,8 +101,8 @@ typedef struct {
 } smc_data_t;
 
 static io_connect_t smcConn;
-static int smcState; // 0 = ungeöffnet, 1 = offen, -1 = nicht verfügbar
-// Go-Messschleife (Leistung) und Main-Thread (Temperaturen im Menü) teilen sich die Verbindung.
+static int smcState; // 0 = not opened, 1 = open, -1 = not available
+// The Go measurement loop (power) and the main thread (temperatures in the menu) share the connection.
 static pthread_mutex_t smcLock = PTHREAD_MUTEX_INITIALIZER;
 
 #define FOURCC(a, b, c, d) (((unsigned)(a) << 24) | ((unsigned)(b) << 16) | ((unsigned)(c) << 8) | (unsigned)(d))
@@ -113,7 +113,7 @@ static int smcCall(smc_data_t *in, smc_data_t *out) {
     return IOConnectCallStructMethod(smcConn, 2, in, sizeof *in, out, &sz) == KERN_SUCCESS && out->result == 0;
 }
 
-// Nur mit gehaltenem smcLock aufrufen.
+// Call only while holding smcLock.
 static int smcOpen(void) {
     if (smcState == 0) {
         smcState = -1;
@@ -133,7 +133,7 @@ static int smcKeyInfo(unsigned key, smc_keyinfo_t *info) {
     return 1;
 }
 
-// Liest einen flt-Wert; NAN bei Fehler.
+// Reads a flt value; NAN on error.
 static float smcReadFloat(unsigned key, unsigned size) {
     smc_data_t in = {0}, out = {0};
     in.key = key;
@@ -146,7 +146,7 @@ static float smcReadFloat(unsigned key, unsigned size) {
 }
 
 static double readSystemPower(void) {
-    static int pstr; // 0 = ungeprüft, 1 = vorhanden, -1 = fehlt
+    static int pstr; // 0 = unchecked, 1 = present, -1 = missing
     static unsigned pstrSize;
     double w = -1;
     pthread_mutex_lock(&smcLock);
@@ -166,25 +166,25 @@ static double readSystemPower(void) {
     return w;
 }
 
-// ---------- Temperaturen ----------
+// ---------- Temperatures ----------
 
 enum { kGroupCPU, kGroupGPU, kGroupSSD, kGroupBattery, kGroupFan, kGroups };
 typedef struct { unsigned key, size; unsigned char group; } temp_key_t;
 static temp_key_t *tempKeys;
-static int tempKeyCount, tempKeysState; // 0 = noch nicht gesucht, 1 = fertig
+static int tempKeyCount, tempKeysState; // 0 = not searched yet, 1 = done
 
 static int groupFor(unsigned key) {
     char c0 = key >> 24, c1 = key >> 16, c2 = key >> 8, c3 = key;
-    if (c0 == 'F' && c2 == 'A' && c3 == 'c' && c1 >= '0' && c1 <= '9') return kGroupFan; // Lüfter-Drehzahl
+    if (c0 == 'F' && c2 == 'A' && c3 == 'c' && c1 >= '0' && c1 <= '9') return kGroupFan; // fan speed
     if (c0 != 'T') return -1;
-    if (c1 == 'p' || c1 == 'e') return kGroupCPU; // Performance- und Effizienz-Kerne
+    if (c1 == 'p' || c1 == 'e') return kGroupCPU; // performance and efficiency cores
     if (c1 == 'g') return kGroupGPU;
     if (c1 == 'H' && c2 == '0') return kGroupSSD;
     if (c1 == 'B' && c3 == 'T') return kGroupBattery;
     return -1;
 }
 
-// Einmalig alle SMC-Keys durchgehen (einige tausend Aufrufe, deshalb im Hintergrund beim Start).
+// Walk all SMC keys once (a few thousand calls, hence in the background at startup).
 static void findTempKeys(void) {
     if (tempKeysState) return;
     tempKeysState = 1;
@@ -206,7 +206,7 @@ static void findTempKeys(void) {
         int g = groupFor(r.key);
         if (g < 0 || !smcKeyInfo(r.key, &info) || info.dataType != kTypeFlt) continue;
         float v = smcReadFloat(r.key, info.dataSize);
-        if (g != kGroupFan && !(v > 0)) continue; // Sensoren mit 0 °C sind nicht bestückt
+        if (g != kGroupFan && !(v > 0)) continue; // sensors reading 0 °C are not fitted
         tempKeys[tempKeyCount++] = (temp_key_t){r.key, info.dataSize, (unsigned char)g};
     }
 }
@@ -246,7 +246,7 @@ void tb_prepare_temps(void) {
     pthread_mutex_unlock(&smcLock);
 }
 
-// ---------- Akku ----------
+// ---------- Battery ----------
 
 static io_service_t battery;
 
@@ -278,7 +278,7 @@ static void readBattery(tb_metrics *m) {
             int ok;
             long long mw = numberFromDict(v, "SystemPowerIn", &ok);
             if (ok) m->adapterW = mw / 1000.0;
-            // Fallback, falls der SMC-Sensor fehlt: SystemLoad = Systemverbrauch
+            // Fallback if the SMC sensor is missing: SystemLoad = system consumption
             mw = numberFromDict(v, "SystemLoad", &ok);
             if (ok && m->systemW < 0) m->systemW = mw / 1000.0;
         }
@@ -296,7 +296,7 @@ void tb_read(tb_metrics *m, int what) {
     if (what & TB_READ_RAM) readRAM(&m->ramUsedGB, &m->ramTotalGB);
     if (what & TB_READ_POWER) {
         m->systemW = readSystemPower();
-        // Akku nur bei offenem Leistungsmenü – oder als Ersatz, falls der SMC-Sensor fehlt.
+        // Battery only while the power menu is open – or as a substitute if the SMC sensor is missing.
         if ((what & TB_READ_BATTERY) || m->systemW < 0) readBattery(m);
     }
 }

@@ -1,9 +1,9 @@
-// MacOsWithBlackjackAndHookers – schlanke macOS-Hintergrund-App aus unabhängigen Komponenten:
+// MacOsWithBlackjackAndHookers – lightweight macOS background app made of independent components:
 //
-//   - topbar:      Systemwerte in der Menüleiste + Symbole ein-/ausblenden (wie SaneBar)
-//   - dock:        eigenes Dock auf jedem Bildschirm mit Fenster-Vorschau (wie DockDoor)
+//   - topbar:      system stats in the menu bar + show/hide icons (like SaneBar)
+//   - dock:        custom Dock on every display with window previews (like DockDoor)
 //
-// Eine Komponente lässt sich abschalten, indem man ihre Start-Zeile entfernt.
+// A component can be disabled by removing its Start line.
 package main
 
 import (
@@ -15,7 +15,7 @@ import (
 )
 
 func init() {
-	// Cocoa muss auf dem Main-Thread laufen.
+	// Cocoa must run on the main thread.
 	runtime.LockOSThread()
 }
 

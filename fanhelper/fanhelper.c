@@ -1,14 +1,14 @@
-// Root-Helfer für die Lüftersteuerung (LaunchDaemon local.topbar.fanhelper).
+// Root helper for fan control (LaunchDaemon local.topbar.fanhelper).
 //
-// Das Schreiben von SMC-Keys erlaubt macOS nur root. Der Helfer kann genau zwei Dinge:
-// Lüfter auf Automatik (macOS regelt) oder auf Maximaldrehzahl.
+// macOS only lets root write SMC keys. The helper can do exactly two things:
+// set the fans to automatic (macOS controls them) or to maximum speed.
 //
-// Protokoll über den Unix-Socket /var/run/local.topbar.fan.sock, je Zeile ein Befehl:
-//   "max"    → diese Verbindung wünscht Volllast
-//   "auto"   → diese Verbindung wünscht Automatik
-//   "status" → Antwort "max" oder "auto"
-// Volllast gilt nur, solange eine Verbindung sie wünscht. Wird die App beendet oder stürzt
-// sie ab, schließt sich die Verbindung und der Helfer schaltet zurück auf Automatik.
+// Protocol over the Unix socket /var/run/local.topbar.fan.sock, one command per line:
+//   "max"    → this connection requests full speed
+//   "auto"   → this connection requests automatic
+//   "status" → reply "max" or "auto"
+// Full speed applies only while some connection requests it. If the app quits or
+// crashes, the connection closes and the helper switches back to automatic.
 #include <IOKit/IOKitLib.h>
 #include <errno.h>
 #include <math.h>
@@ -100,7 +100,7 @@ static int fanCount(void) {
 
 static int fansAreMax;
 
-// Prüft, ob alle Lüfter im manuellen Modus auf Maximum stehen.
+// Checks whether all fans are in manual mode at maximum.
 static int maxApplied(void) {
     int n = fanCount();
     for (int i = 0; i < n; i++) {
@@ -119,7 +119,7 @@ static int maxApplied(void) {
 
 static void applyMax(void) {
     unsigned char one = 1;
-    // Apple Silicon: „Ftst“ entsperrt den manuellen Modus (bei manchen Modellen nötig).
+    // Apple Silicon: “Ftst” unlocks manual mode (required on some models).
     writeKey("Ftst", &one, 1);
     int n = fanCount();
     for (int i = 0; i < n; i++) {
@@ -148,7 +148,7 @@ static void applyAuto(void) {
 static void setMax(int on) {
     if (on == fansAreMax) return;
     fansAreMax = on;
-    syslog(LOG_NOTICE, "Lüfter: %s", on ? "Maximum" : "Automatik");
+    syslog(LOG_NOTICE, "Fans: %s", on ? "maximum" : "automatic");
     if (on) applyMax();
     else applyAuto();
 }
@@ -160,11 +160,11 @@ int main(void) {
     openlog("local.topbar.fanhelper", LOG_PID, LOG_DAEMON);
     io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSMC"));
     if (!svc || IOServiceOpen(svc, mach_task_self(), 0, &conn) != KERN_SUCCESS) {
-        syslog(LOG_ERR, "AppleSMC nicht verfügbar");
+        syslog(LOG_ERR, "AppleSMC not available");
         return 1;
     }
     IOObjectRelease(svc);
-    applyAuto(); // sauberer Start, falls ein früherer Lauf abgebrochen wurde
+    applyAuto(); // clean start in case a previous run was aborted
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, onSignal);
@@ -179,7 +179,7 @@ int main(void) {
         syslog(LOG_ERR, "Socket: %s", strerror(errno));
         return 1;
     }
-    chmod(SOCK_PATH, 0666); // jeder lokale Benutzer darf – es gibt nur „auto“ und „max“
+    chmod(SOCK_PATH, 0666); // any local user may connect – there is only “auto” and “max”
 
     int fds[MAX_CLIENTS], wantMax[MAX_CLIENTS];
     for (int i = 0; i < MAX_CLIENTS; i++) fds[i] = -1, wantMax[i] = 0;
@@ -194,7 +194,7 @@ int main(void) {
                 p[n] = (struct pollfd){fds[i], POLLIN, 0};
                 idx[n++] = i;
             }
-        // Bei Volllast jede Sekunde prüfen, ob die Firmware den Modus zurückgesetzt hat.
+        // At full speed, check every second whether the firmware has reset the mode.
         int r = poll(p, n, fansAreMax ? 1000 : -1);
         if (r < 0 && errno != EINTR) break;
 

@@ -1,79 +1,81 @@
 # MacOsWithBlackjackAndHookers
 
-Schlanke macOS-Hintergrund-App, die mehrere kleine Werkzeuge in einem Prozess bündelt:
-Systemwerte in der Menüleiste, ein eigenes Dock und (als Prototyp) Anrufe vom Android-Handy.
-Geschrieben in Go mit cgo und Objective-C/Cocoa, ohne weitere Abhängigkeiten.
+> **Note:** Everything in this repository – code, UI and this README – was vibe-coded with Claude Opus 5.5.
 
-Oberste Ziele sind geringer Energieverbrauch im Leerlauf und wenig Arbeitsspeicher (unter 100 MB).
-Solange kein Menü offen ist und das Dock nicht benutzt wird, misst und zeichnet die App nur das Nötigste.
+A lightweight macOS background app that bundles several small tools into one process:
+system stats in the menu bar, a custom dock and (as a prototype) phone calls from an Android phone.
+Written in Go with cgo and Objective-C/Cocoa, with no further dependencies.
 
-## Komponenten
+The main goals are low energy use while idle and little memory (under 100 MB).
+As long as no menu is open and the dock is not in use, the app measures and draws only what is necessary.
 
-| Ordner     | Inhalt |
-|------------|--------|
-| `topbar/`  | CPU/GPU, RAM und Energie in der Menüleiste, Detailmenüs mit Prozessen, Akku-Status, Lüfter auf Volllast, Menüleisten-Symbole ausblenden, Einstellungen |
-| `dock/`    | Eigenes Dock bzw. Taskleiste auf jedem Bildschirm: angeheftete und laufende Apps, Dateimanager fest vorn, Ordner, Downloads, Fenster-Vorschau, Einblenden per Bildschirmkante oder Tastenkürzel |
-| `phone/`   | Prototyp (Branch `android-telefon`): Der Mac meldet sich per Bluetooth als Freisprecheinrichtung beim Handy; Anrufe annehmen, ablehnen, stummschalten, über Mac-Lautsprecher oder Headset telefonieren |
-| `fanhelper/` | Kleiner root-Helfer (LaunchDaemon), der die Lüfter auf Volllast oder Automatik stellt |
-| `macapp/`  | Gemeinsamer Cocoa-Rahmen (App ohne Dock-Symbol) |
+## Components
 
-Die Komponenten sind unabhängig voneinander. Eine lässt sich abschalten, indem man ihre `Start()`-Zeile in `main.go` entfernt.
+| Folder     | Contents |
+|------------|----------|
+| `topbar/`  | CPU/GPU, RAM and energy in the menu bar, detail menus with processes, battery status, fans at full speed, hiding menu bar icons, settings |
+| `dock/`    | Custom dock or taskbar on every display: pinned and running apps, file manager always first, folders, downloads, window previews, reveal via screen edge or keyboard shortcut |
+| `phone/`   | Prototype (branch `android-telefon`): the Mac registers with the phone as a Bluetooth hands-free device; answer, decline and mute calls, talk through the Mac's speakers or a headset |
+| `fanhelper/` | Small root helper (LaunchDaemon) that switches the fans between full speed and automatic |
+| `macapp/`  | Shared Cocoa scaffolding (app without a Dock icon) |
 
-## Herunterladen
+The components are independent of each other. To disable one, remove its `Start()` line in `main.go`.
 
-Die fertige App liegt als ZIP unter [Releases](../../releases/latest).
-ZIP entpacken und `MacOsWithBlackjackAndHookers.app` nach `/Programme` ziehen.
+## Download
 
-Die App ist nicht von Apple notarisiert, deshalb blockiert macOS den ersten Start.
-Einmalig freigeben: Systemeinstellungen → Datenschutz & Sicherheit → „Dennoch öffnen“, oder im Terminal:
+The ready-to-use app is available as a ZIP under [Releases](../../releases/latest).
+Unzip it and drag `MacOsWithBlackjackAndHookers.app` into `/Applications`.
+
+The app is not notarized by Apple, so macOS blocks the first launch.
+Allow it once: System Settings → Privacy & Security → “Open Anyway”, or in Terminal:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/MacOsWithBlackjackAndHookers.app
 ```
 
-## Selbst bauen
+## Building it yourself
 
-### Voraussetzungen
+### Requirements
 
-- macOS 14 oder neuer (entwickelt auf macOS 26, Apple Silicon)
-- Go 1.25 oder neuer
+- macOS 14 or later (developed on macOS 26, Apple silicon)
+- Go 1.25 or later
 - Xcode Command Line Tools (`xcode-select --install`)
 
-### Bauen und starten
+### Build and run
 
 ```sh
 ./build.sh
 open MacOsWithBlackjackAndHookers.app
 ```
 
-`build.sh` baut die App und signiert sie mit einem Zertifikat namens „TopBar Dev“, falls es im Schlüsselbund liegt.
-Ohne dieses Zertifikat wird ad hoc signiert; dann fragt macOS nach jedem Build erneut nach den Rechten.
-Ein eigenes Zertifikat legt man in der Schlüsselbundverwaltung unter
-„Zertifikatsassistent → Zertifikat erstellen …“ an (Typ: Codesignatur).
+`build.sh` builds the app and signs it with a certificate named “TopBar Dev” if it exists in the keychain.
+Without that certificate the app is signed ad hoc, and macOS asks for permissions again after every build.
+You can create your own certificate in Keychain Access under
+“Certificate Assistant → Create a Certificate…” (type: Code Signing).
 
-Die App bitte immer über `open` starten, nicht das Programm im Bundle direkt aus dem Terminal.
-Sonst prüft macOS die Rechte des Terminals statt der App.
+Always launch the app with `open`, not by running the binary inside the bundle directly from Terminal.
+Otherwise macOS checks Terminal's permissions instead of the app's.
 
-## Rechte
+## Permissions
 
-Beim ersten Start fragt macOS nach:
+On first launch macOS asks for:
 
-- **Bedienungshilfen:** Fenster des Docks steuern, Menüleisten-Symbole ausblenden
-- **Bildschirmaufnahme:** Fenster-Vorschau im Dock
-- **Bluetooth und Mikrofon:** nur für den Handy-Prototyp
-- **Administrator-Passwort:** einmalig, wenn der Lüfter-Helfer installiert wird
+- **Accessibility:** controlling windows from the dock, hiding menu bar icons
+- **Screen Recording:** window previews in the dock
+- **Bluetooth and microphone:** only for the phone prototype
+- **Administrator password:** once, when the fan helper is installed
 
-## Bedienung
+## Usage
 
-Ein Rechtsklick auf eine der Anzeigen in der Menüleiste öffnet die Einstellungen:
-welche Werte angezeigt werden, RAM in % oder GB, Position, Modus und Design des Docks,
-Dateimanager, Tastenkürzel zum Ein- und Ausblenden des Docks sowie „Handy verknüpfen …“.
+Right-clicking any of the stats in the menu bar opens the settings:
+which values are shown, RAM in % or GB, dock position, mode and theme,
+file manager, keyboard shortcut to show and hide the dock, and “Link Phone…”.
 
-## Mitwirken
+## Contributing
 
-Das Repository ist öffentlich lesbar, nimmt aber keine Issues oder Pull Requests an.
-Forken und im eigenen Fork weiterentwickeln ist ausdrücklich erwünscht – im Rahmen der Lizenz.
+This repository is publicly readable but does not accept issues or pull requests.
+Forking it and continuing development in your own fork is explicitly welcome – within the terms of the license.
 
-## Lizenz
+## License
 
-Apache License 2.0, siehe [LICENSE](LICENSE) und [NOTICE](NOTICE).
+Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).

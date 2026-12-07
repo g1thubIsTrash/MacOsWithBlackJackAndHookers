@@ -3,7 +3,7 @@
 
 void app_init(void) {
     [NSApplication sharedApplication];
-    NSApp.activationPolicy = NSApplicationActivationPolicyAccessory; // kein Dock-Symbol
+    NSApp.activationPolicy = NSApplicationActivationPolicyAccessory; // no Dock icon
 }
 
 void app_run(void) { [NSApp run]; }

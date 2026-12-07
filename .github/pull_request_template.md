@@ -1,1 +1,1 @@
-Dieses Repository nimmt keine Pull Requests an. Forke es gern und entwickle in deinem Fork weiter.
+This repository does not accept pull requests. Feel free to fork it and continue development in your fork.

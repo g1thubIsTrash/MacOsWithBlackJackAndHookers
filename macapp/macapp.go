@@ -1,4 +1,4 @@
-// Package macapp kapselt die Cocoa-Anwendung (NSApplication), auf der alle Komponenten laufen.
+// Package macapp wraps the Cocoa application (NSApplication) that all components run on.
 package macapp
 
 /*
@@ -8,9 +8,9 @@ package macapp
 */
 import "C"
 
-// Init erzeugt die NSApplication als Hintergrund-App ohne Dock-Symbol.
-// Muss auf dem Main-Thread vor allen Komponenten aufgerufen werden.
+// Init creates the NSApplication as a background app without a Dock icon.
+// Must be called on the main thread before any component.
 func Init() { C.app_init() }
 
-// Run startet die Ereignisschleife und blockiert bis zum Beenden.
+// Run starts the event loop and blocks until the app quits.
 func Run() { C.app_run() }

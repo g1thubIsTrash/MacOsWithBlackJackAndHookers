@@ -1,11 +1,11 @@
-// Energie und Speicher je App – ohne root, ohne Hilfsprozesse.
+// Energy and memory per app – without root, without helper processes.
 //
-// Energie je App = CPU-Anteil + GPU-Anteil:
-//   CPU: ri_energy_nj aus proc_pid_rusage (Energieschätzung des Kernels je Prozess, je Kerntyp und Takt)
-//   GPU: gemessene GPU-Energie (IOReport „Energy Model“) verteilt nach der GPU-Zeit je Prozess
-//        (AppUsage/accumulatedGPUTime der AGXDeviceUserClient-Einträge in der IORegistry).
-// Speicher = Summe von ri_phys_footprint (dieselbe Zahl wie „Speicher“ in der Aktivitätsanzeige).
-// Prozesse anderer Benutzer (root) liefern keine rusage-Werte; ihr GPU-Anteil wird trotzdem gezählt.
+// Energy per app = CPU share + GPU share:
+//   CPU: ri_energy_nj from proc_pid_rusage (the kernel's energy estimate per process, per core type and clock)
+//   GPU: measured GPU energy (IOReport “Energy Model”) split by GPU time per process
+//        (AppUsage/accumulatedGPUTime of the AGXDeviceUserClient entries in the IORegistry).
+// Memory = sum of ri_phys_footprint (the same number as “Memory” in Activity Monitor).
+// Processes of other users (root) return no rusage values; their GPU share is still counted.
 #import "procs.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <IOKit/IOKitLib.h>
@@ -16,10 +16,10 @@
 #include <sys/resource.h>
 #include <time.h>
 
-// Privat, aber stabil (nutzt auch die Aktivitätsanzeige): zu welcher App ein Prozess gehört.
+// Private but stable (Activity Monitor uses it too): which app a process belongs to.
 extern int responsibility_get_pid_responsible_for_pid(pid_t pid);
 
-// IOReport (libIOReport, privat; nutzen auch macmon/asitop) – Energiezähler von CPU, GPU, DRAM usw.
+// IOReport (libIOReport, private; also used by macmon/asitop) – energy counters for CPU, GPU, DRAM, etc.
 typedef struct IOReportSubscriptionRef *IOReportSubscriptionRef;
 extern CFDictionaryRef IOReportCopyChannelsInGroup(CFStringRef group, CFStringRef subgroup, uint64_t, uint64_t, uint64_t);
 extern IOReportSubscriptionRef IOReportCreateSubscription(void *, CFMutableDictionaryRef channels,
@@ -34,7 +34,7 @@ extern CFStringRef IOReportChannelGetUnitLabel(CFDictionaryRef channel);
 
 typedef struct {
     pid_t pid;
-    uint64_t start;  // ri_proc_start_abstime – erkennt wiederverwendete PIDs
+    uint64_t start;  // ri_proc_start_abstime – detects reused PIDs
     uint64_t energy; // ri_energy_nj
 } sample_t;
 
@@ -44,17 +44,17 @@ static uint64_t prevTime;
 static NSArray<TBProc *> *groups = @[];
 static NSMutableDictionary<NSString *, NSImage *> *iconCache;
 static NSDictionary<NSNumber *, NSNumber *> *prevGPUTime; // pid → accumulatedGPUTime (ns)
-static double prevGPUEnergy = -1;                         // Joule, Zählerstand
-static BOOL energyReady;                                  // letzte Messung hatte eine Vorgängerin
+static double prevGPUEnergy = -1;                         // joules, counter value
+static BOOL energyReady;                                  // last measurement had a predecessor
 
 // ---------- GPU ----------
 
 static IOReportSubscriptionRef gpuSub;
 static CFMutableDictionaryRef gpuSubbed;
 
-// Zählerstand der GPU-Energie in Joule (< 0 = nicht verfügbar).
+// GPU energy counter value in joules (< 0 = not available).
 static double gpuEnergyJoules(void) {
-    static int state; // 0 = ungeöffnet, 1 = ok, -1 = fehlt
+    static int state; // 0 = not opened, 1 = ok, -1 = missing
     if (state == 0) {
         state = -1;
         CFDictionaryRef ch = IOReportCopyChannelsInGroup(CFSTR("Energy Model"), NULL, 0, 0, 0);
@@ -82,7 +82,7 @@ static double gpuEnergyJoules(void) {
     return joules;
 }
 
-// GPU-Zeit je Prozess: Jeder Metal-Client hat einen AGXDeviceUserClient unter dem IOAccelerator.
+// GPU time per process: every Metal client has an AGXDeviceUserClient under the IOAccelerator.
 static NSDictionary<NSNumber *, NSNumber *> *gpuTimes(NSMutableDictionary<NSNumber *, NSString *> *names) {
     NSMutableDictionary *times = [NSMutableDictionary dictionary];
     io_iterator_t accs;
@@ -129,7 +129,7 @@ static NSImage *iconFor(pid_t pid, NSRunningApplication *app) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (proc_pidpath(pid, path, sizeof path) <= 0) return nil;
     NSString *p = @(path);
-    // Programme in einem Bundle bekommen das Bundle-Symbol, alles andere das Terminal-Symbol.
+    // Programs inside a bundle get the bundle icon, everything else gets the Terminal icon.
     NSRange r = [p rangeOfString:@".app/"];
     NSString *key = r.location != NSNotFound ? [p substringToIndex:r.location + 4] : @"";
     if (!iconCache) iconCache = [NSMutableDictionary dictionary];
@@ -198,7 +198,7 @@ void procs_sample(void) {
     }
     free(pids);
 
-    // GPU-Anteil: Energie seit der letzten Messung im Verhältnis der GPU-Zeit verteilen.
+    // GPU share: split the energy since the last measurement in proportion to GPU time.
     NSMutableDictionary<NSNumber *, NSString *> *gpuNames = [NSMutableDictionary dictionary];
     NSDictionary<NSNumber *, NSNumber *> *times = gpuTimes(gpuNames);
     double energy = gpuEnergyJoules();
@@ -216,7 +216,7 @@ void procs_sample(void) {
             for (NSNumber *pid in delta) {
                 TBProc *g = groupFor(byApp, ownerOf(pid.intValue));
                 g.watts += gpuWatts * delta[pid].doubleValue / total;
-                if (!g.name && g.memoryBytes == 0 && g.pid == pid.intValue) g.name = gpuNames[pid]; // root-Prozess ohne rusage
+                if (!g.name && g.memoryBytes == 0 && g.pid == pid.intValue) g.name = gpuNames[pid]; // root process without rusage
             }
     }
     prevGPUTime = times;

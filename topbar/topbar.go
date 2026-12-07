@@ -1,6 +1,6 @@
-// Package topbar ist die Menüleisten-Komponente:
-// CPU-, GPU-, RAM-Auslastung und Systemleistung in Watt, plus Ein-/Ausblenden
-// von Menüleisten-Symbolen (Prinzip wie SaneBar/Hidden Bar).
+// Package topbar is the menu bar component:
+// CPU, GPU and RAM usage and system power in watts, plus showing/hiding
+// menu bar icons (same approach as SaneBar/Hidden Bar).
 package topbar
 
 /*
@@ -15,30 +15,29 @@ import "C"
 import (
 	"fmt"
 	"math"
-	"strings"
 	"time"
 	"unsafe"
 )
 
 const (
 	refreshInterval = 2 * time.Second // normal
-	liveInterval    = 1 * time.Second // Live-Modus
-	maxStale        = time.Minute     // spätestens so lange steht ein geglätteter Wert unverändert
+	liveInterval    = 1 * time.Second // live mode
+	maxStale        = time.Minute     // longest time a smoothed value stays unchanged
 )
 
-// Start legt die Menüleisten-Elemente an und startet die Messschleife.
-// Muss auf dem Main-Thread nach macapp.Init aufgerufen werden.
+// Start creates the menu bar items and starts the measurement loop.
+// Must be called on the main thread after macapp.Init.
 func Start() {
 	C.mb_init()
 	go refreshLoop()
 }
 
 func refreshLoop() {
-	C.tb_prepare_temps() // Sensorsuche einmalig hier, damit das CPU/GPU-Menü sofort öffnet
+	C.tb_prepare_temps() // sensor discovery once here, so the CPU/GPU menu opens instantly
 	var m C.tb_metrics
-	C.tb_read(&m, C.mb_shown()) // erste Messung als Basis für die CPU-Differenz
+	C.tb_read(&m, C.mb_shown()) // first measurement as the baseline for the CPU delta
 	for {
-		live := C.mb_live_mode() != 0 // Einstellung im Rechtsklick-Menü
+		live := C.mb_live_mode() != 0 // setting in the right-click menu
 		if live {
 			time.Sleep(liveInterval)
 		} else {
@@ -46,7 +45,7 @@ func refreshLoop() {
 		}
 		what := C.mb_shown()
 		if what == 0 {
-			continue // alle Anzeigen ausgeblendet: nichts messen
+			continue // all displays hidden: measure nothing
 		}
 		C.tb_read(&m, what)
 		publish(m, what, live)
@@ -61,8 +60,8 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 		ramPct = float64(m.ramUsedGB / m.ramTotalGB * 100)
 	}
 
-	// Hysterese: kleine Schwankungen nicht anzeigen – jedes Neuzeichnen der Menüleiste kostet mehr
-	// als die Messung selbst. Im Live-Modus wird jeder Wert sofort übernommen.
+	// Hysteresis: don't show small fluctuations – every menu bar redraw costs more
+	// than the measurement itself. In live mode every value is taken immediately.
 	now := time.Now()
 	ramStep := 2.0
 	if ramPct >= 70 {
@@ -70,7 +69,7 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 	}
 	ram := pct(shownRAM.update(ramPct, ramStep, live, now))
 	if C.mb_ram_gb() != 0 && shownRAM.v >= 0 && m.ramTotalGB > 0 {
-		// Geglättet wird weiter in Prozent, angezeigt die belegten GB dazu.
+		// Smoothing still happens in percent; the used GB are shown alongside.
 		ram = num(shownRAM.v/100*float64(m.ramTotalGB), 1) + "G"
 	}
 	wattStep := 1.0
@@ -84,7 +83,7 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 		barWatt(shownW.update(float64(m.systemW), wattStep, live, now)),
 	}
 	if what&C.TB_READ_BATTERY != 0 {
-		lastBatteryLine = batteryLine(m) // sonst wurde der Akku nicht gelesen: letzte Zeile behalten
+		lastBatteryLine = batteryLine(m) // otherwise the battery wasn't read: keep the last line
 	}
 	lines := [C.MB_MENU_LINES]string{
 		ramLine(m),
@@ -99,7 +98,7 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 	for i, s := range lines {
 		cLines[i] = C.CString(s)
 	}
-	C.mb_update(&cBar[0], &cLines[0]) // kopiert die Strings synchron
+	C.mb_update(&cBar[0], &cLines[0]) // copies the strings synchronously
 	for _, p := range cBar {
 		C.free(unsafe.Pointer(p))
 	}
@@ -108,17 +107,17 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 	}
 }
 
-// steadyValue ist ein angezeigter Wert mit Hysterese.
+// steadyValue is a displayed value with hysteresis.
 type steadyValue struct {
 	v  float64
-	at time.Time // wann v zuletzt übernommen wurde
+	at time.Time // when v was last taken
 	ok bool
 }
 
 var shownCPU, shownGPU, shownRAM, shownW steadyValue
 
-// update übernimmt einen neuen Messwert, wenn er sich um mindestens step unterscheidet,
-// spätestens aber nach maxStale – damit nie dauerhaft ein veralteter Wert dasteht.
+// update takes a new reading if it differs by at least step,
+// but no later than after maxStale – so an outdated value never sticks around.
 func (s *steadyValue) update(v, step float64, live bool, now time.Time) float64 {
 	if live || !s.ok || v < 0 || s.v < 0 || math.Abs(v-s.v) >= step || now.Sub(s.at) >= maxStale {
 		s.v, s.at, s.ok = v, now, true
@@ -128,33 +127,33 @@ func (s *steadyValue) update(v, step float64, live bool, now time.Time) float64 
 
 func ramLine(m C.tb_metrics) string {
 	if m.ramUsedGB < 0 || m.ramTotalGB <= 0 {
-		return "Arbeitsspeicher: –"
+		return "Memory: –"
 	}
 	free := float64(m.ramTotalGB - m.ramUsedGB)
-	return fmt.Sprintf("Belegt: %s GB von %.0f GB · frei: %s GB",
+	return fmt.Sprintf("Used: %s GB of %.0f GB · free: %s GB",
 		num(float64(m.ramUsedGB), 1), float64(m.ramTotalGB), num(math.Max(free, 0), 1))
 }
 
-// batteryLine zeigt nur den Zustand und den Eingangsstrom. Die Akkuleistung (Spannung × Strom)
-// meldet der Akku geglättet und verzögert – sie passte oft nicht zur Leistung in der Menüleiste.
+// batteryLine shows only the state and the input power. The battery reports its own power
+// (voltage × current) smoothed and delayed – it often didn't match the power in the menu bar.
 func batteryLine(m C.tb_metrics) string {
 	if m.hasBattery == 0 {
 		if m.adapterW >= 0 {
-			return "Eingang " + watt(float64(m.adapterW))
+			return "Input " + watt(float64(m.adapterW))
 		}
-		return "Kein Akku"
+		return "No battery"
 	}
-	s := fmt.Sprintf("Akku: %d %%", int(m.batteryPct))
+	s := fmt.Sprintf("Battery: %d%%", int(m.batteryPct))
 	switch {
 	case m.charging != 0:
-		s += " · lädt"
+		s += " · charging"
 	case m.onAC != 0:
-		s += " · am Netzteil"
+		s += " · on AC power"
 	default:
-		s += " · entlädt"
+		s += " · discharging"
 	}
 	if m.onAC != 0 && m.adapterW >= 0 {
-		s += " · Eingang " + watt(float64(m.adapterW))
+		s += " · Input " + watt(float64(m.adapterW))
 	}
 	return s
 }
@@ -176,20 +175,20 @@ func watt(v float64) string {
 	return num(v, 1) + "W"
 }
 
-// barWatt formatiert die Leistung für die Menüleiste so, dass das Feld gleich breit bleibt:
-// unter 10 W mit Nachkommastelle („8,4W“), ab 10 W ohne („22W“). Ab 100 W („123W“)
-// zeichnet die Menüleiste das W klein über der Zahl.
+// barWatt formats the power for the menu bar so the field keeps the same width:
+// below 10 W with one decimal (“8.4W”), from 10 W without (“22W”). From 100 W (“123W”)
+// the menu bar draws the W small above the number.
 func barWatt(v float64) string {
 	if v < 0 {
 		return "–"
 	}
-	if v < 9.95 { // 9,96 würde sonst zu „10,0W“ gerundet
+	if v < 9.95 { // 9.96 would otherwise round to “10.0W”
 		return num(v, 1) + "W"
 	}
 	return fmt.Sprintf("%.0fW", math.Round(v))
 }
 
-// num formatiert mit deutschem Dezimalkomma.
+// num formats with a decimal point.
 func num(v float64, decimals int) string {
-	return strings.Replace(fmt.Sprintf("%.*f", decimals, v), ".", ",", 1)
+	return fmt.Sprintf("%.*f", decimals, v)
 }

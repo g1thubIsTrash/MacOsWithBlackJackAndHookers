@@ -1,11 +1,11 @@
-// Package dock ist die Dock-Komponente:
+// Package dock is the dock component:
 //
-//   - eigenes Dock auf jedem Bildschirm (ersetzt das System-Dock, das dafür ausgeblendet wird)
-//   - Fenster-Vorschau beim Überfahren eines Symbols (Prinzip wie DockDoor)
-//   - doppelt ⌘ tippen: Dock immer anzeigen / automatisch ausblenden
+//   - a custom dock on every screen (replaces the system Dock, which gets hidden for it)
+//   - window previews when hovering over an icon (same idea as DockDoor)
+//   - double-tap ⌘: always show the dock / hide it automatically
 //
-// Benötigt die Rechte „Bedienungshilfen“ (Fenster fokussieren/schließen, ⌘-Tasten)
-// und „Bildschirmaufnahme“ (Vorschaubilder).
+// Requires the “Accessibility” permission (focusing/closing windows, ⌘ keys)
+// and “Screen Recording” (preview thumbnails).
 package dock
 
 /*
@@ -15,6 +15,6 @@ package dock
 */
 import "C"
 
-// Start blendet das System-Dock aus und zeigt das eigene Dock.
-// Muss auf dem Main-Thread nach macapp.Init aufgerufen werden.
+// Start hides the system Dock and shows the custom dock.
+// Must be called on the main thread after macapp.Init.
 func Start() { C.dock_start() }
