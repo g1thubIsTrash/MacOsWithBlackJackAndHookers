@@ -33,7 +33,7 @@ static NSString *const kDockThemeKey = @"dock.theme";       // default | termina
 static NSString *const kDockSettingsNotification = @"local.topbar.dockSettingsChanged";
 static const NSUInteger kTopApps = 5;
 static const CGFloat kRowWidth = 300, kRowHeight = 24, kAccessoryX = 64;
-static const NSTimeInterval kOpenInterval = 2; // sampling interval while a menu is open
+static const NSTimeInterval kOpenInterval = 2; // refresh interval of the temperature menu while open
 static const NSTimeInterval kKeepBaseline = 30; // how long after closing the last measurement serves as baseline
 
 // ---------- Menu row ----------
@@ -167,6 +167,7 @@ static const int kShowBits[3] = {TB_READ_CPUGPU, TB_READ_RAM, TB_READ_POWER};
 
 // Only read the battery while the power menu is open (and shortly after, for menu switching).
 static _Atomic double gBatteryUntil; // system uptime in s; INFINITY = menu open
+static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows unsmoothed values
 
 @interface TBController : NSObject <NSMenuDelegate, NSWindowDelegate>
 @property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle, *separator;
@@ -755,24 +756,25 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     _lastSample = [NSDate date];
 }
 
+// Temperature menu only. The RAM and energy menus are refreshed by updateLines:, i.e. at
+// the same moment as the menu bar, so the menu and the menu bar show matching values.
 - (void)tick {
-    if (!_openMenu) return;
-    if (_openMenu.identifier.integerValue != TBMenuTemps) [self sample];
-    [self fillMenu:_openMenu];
+    if (_openMenu) [self fillMenu:_openMenu];
 }
 
 - (void)menuWillOpen:(NSMenu *)menu {
     _openMenu = menu;
     if (menu.identifier.integerValue == TBMenuPower) gBatteryUntil = INFINITY;
-    NSTimeInterval first = kOpenInterval;
     if (menu.identifier.integerValue != TBMenuTemps) {
+        gStatsMenuOpen = 1;
         if (!_lastSample || -_lastSample.timeIntervalSinceNow > kKeepBaseline) procs_reset();
         [self sample];
-        if (!procs_energy_ready()) first = 1; // first energy values after just 1 s
+        [self fillMenu:menu];
+        return; // further updates come with each measurement (updateLines:)
     }
     [self fillMenu:menu];
     [_timer invalidate];
-    _timer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:first]
+    _timer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:kOpenInterval]
                                       interval:kOpenInterval
                                         target:self
                                       selector:@selector(tick)
@@ -786,6 +788,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 - (void)menuDidClose:(NSMenu *)menu {
     if (_openMenu != menu) return;
     _openMenu = nil;
+    gStatsMenuOpen = 0;
     if (menu.identifier.integerValue == TBMenuPower) gBatteryUntil = NSProcessInfo.processInfo.systemUptime + kKeepBaseline;
     [_timer invalidate];
     _timer = nil;
@@ -929,9 +932,9 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 - (void)updateLines:(NSArray<NSString *> *)lines {
     _lines = lines;
     if (_openMenu && _openMenu.identifier.integerValue != TBMenuTemps) {
-        TBRow *head = [_rows objectForKey:_openMenu].firstObject;
-        head.label = _openMenu.identifier.integerValue == TBMenuPower ? lines[1] : lines[0];
-        head.needsDisplay = YES;
+        // Same moment as the menu bar: per-app values cover the same interval as the bar.
+        [self sample];
+        [self fillMenu:_openMenu];
     }
 }
 @end
@@ -946,6 +949,8 @@ void mb_init(void) {
 int mb_live_mode(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kLiveModeKey] ? 1 : 0; }
 
 int mb_ram_gb(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kRamGBKey] ? 1 : 0; }
+
+int mb_menu_open(void) { return gStatsMenuOpen; }
 
 int mb_shown(void) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;

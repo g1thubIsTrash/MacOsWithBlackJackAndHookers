@@ -48,7 +48,9 @@ func refreshLoop() {
 			continue // all displays hidden: measure nothing
 		}
 		C.tb_read(&m, what)
-		publish(m, what, live)
+		// While the RAM or energy menu is open, show raw values like live mode,
+		// so the menu bar matches the numbers in the menu.
+		publish(m, what, live || C.mb_menu_open() != 0)
 	}
 }
 

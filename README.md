@@ -15,7 +15,7 @@ As long as no menu is open and the dock is not in use, the app measures and draw
 |------------|----------|
 | `topbar/`  | CPU/GPU, RAM and energy in the menu bar, detail menus with processes, battery status, fans at full speed, hiding menu bar icons, settings |
 | `dock/`    | Custom dock or taskbar on every display: pinned and running apps, file manager always first, folders, downloads, window previews, reveal via screen edge or keyboard shortcut |
-| `phone/`   | Prototype (branch `android-telefon`): the Mac registers with the phone as a Bluetooth hands-free device; answer, decline and mute calls, talk through the Mac's speakers or a headset |
+| `phone/`   | Prototype on branch `android-telefon`, on hold: calls from an Android phone via Bluetooth. Call control works, but current macOS does not let third-party apps open the call audio link – details in `phone/STATUS.md` on that branch |
 | `fanhelper/` | Small root helper (LaunchDaemon) that switches the fans between full speed and automatic |
 | `macapp/`  | Shared Cocoa scaffolding (app without a Dock icon) |
 
@@ -62,14 +62,13 @@ On first launch macOS asks for:
 
 - **Accessibility:** controlling windows from the dock, hiding menu bar icons
 - **Screen Recording:** window previews in the dock
-- **Bluetooth and microphone:** only for the phone prototype
 - **Administrator password:** once, when the fan helper is installed
 
 ## Usage
 
 Right-clicking any of the stats in the menu bar opens the settings:
 which values are shown, RAM in % or GB, dock position, mode and theme,
-file manager, keyboard shortcut to show and hide the dock, and “Link Phone…”.
+file manager and the keyboard shortcut to show and hide the dock.
 
 ## Contributing
 
