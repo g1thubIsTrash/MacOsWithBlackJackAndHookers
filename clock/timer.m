@@ -1,0 +1,562 @@
+// Timers and alarms that also go off while the Mac sleeps.
+//
+// - One wall-clock dispatch timer for the next deadline (keeps counting during sleep).
+// - Wake event: the root helper (helper.h, protocol 2) schedules a wake kWakeLead seconds
+//   before every deadline. After waking, the app turns the display on (user activity) and
+//   keeps the Mac awake until the deadline.
+// - Without the helper (or with the old one) only idle sleep is prevented while something
+//   is pending; a closed lid or manual sleep would delay the timer.
+// - Ringing: sound every 1.5 s + a window on top of everything, for at most 10 minutes.
+// - Cheap when idle: no timer runs when nothing is pending; the menu bar countdown ticks
+//   once per second only while a timer runs.
+#import <Cocoa/Cocoa.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOKit/IOMessage.h>
+#import "clockinternal.h"
+#import "../helper/helper.h"
+
+static const NSTimeInterval kWakeLead = 2;   // wake this many seconds before the deadline
+static const NSTimeInterval kRingMax = 600;  // ringing stops by itself after 10 minutes
+static NSString *const kItemsKey = @"clock.timers";
+
+typedef NS_ENUM(NSInteger, TMKind) { TMTimer, TMAlarm };
+
+@interface TMItem : NSObject
+@property(copy) NSString *ident, *label;
+@property(strong) NSDate *fire;
+@property TMKind kind;
+@property NSTimeInterval duration; // timer: total length
+@end
+@implementation TMItem
+@end
+
+@interface TMController : NSObject <NSWindowDelegate>
+@end
+
+static TMController *tm;
+
+static NSString *formatRemaining(NSTimeInterval s) {
+    long t = (long)ceil(MAX(s, 0));
+    if (t >= 3600) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", t / 3600, t / 60 % 60, t % 60];
+    return [NSString stringWithFormat:@"%ld:%02ld", t / 60, t % 60];
+}
+
+static NSString *formatDuration(NSTimeInterval s) {
+    long t = (long)round(s);
+    if (t % 3600 == 0) return [NSString stringWithFormat:@"%ld h", t / 3600];
+    if (t % 60 == 0 && t < 3600) return [NSString stringWithFormat:@"%ld min", t / 60];
+    return formatRemaining(s);
+}
+
+@implementation TMController {
+    NSMutableArray<TMItem *> *_items; // sorted by fire date
+    dispatch_source_t _deadline;
+    NSTimer *_tick;           // 1 s: countdown in the menu bar / open menu
+    int _helperFd;
+    int _helperVersion;       // -1 = not checked yet
+    IOPMAssertionID _noIdleSleep, _awake;
+    io_connect_t _rootPort;
+    IONotificationPortRef _notifyPort;
+    io_object_t _notifier;
+    // ringing
+    NSPanel *_ringPanel;
+    NSTextField *_ringText;
+    NSMutableArray<TMItem *> *_ringing;
+    NSTimer *_ringTimer;
+    NSDate *_ringSince;
+    // open menu
+    NSMutableArray<NSTextField *> *_menuLabels;
+    NSArray<TMItem *> *_menuItems;
+    NSPanel *_editPanel;
+    NSDatePicker *_editPicker;
+    NSTextField *_editLabel;
+    TMKind _editKind;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _helperFd = -1;
+        _helperVersion = -1;
+        _items = [NSMutableArray array];
+        _ringing = [NSMutableArray array];
+        for (NSDictionary *d in [NSUserDefaults.standardUserDefaults arrayForKey:kItemsKey]) {
+            TMItem *it = [TMItem new];
+            it.ident = d[@"id"];
+            it.label = d[@"label"] ?: @"";
+            it.fire = d[@"fire"];
+            it.kind = [d[@"kind"] integerValue];
+            it.duration = [d[@"duration"] doubleValue];
+            if (it.ident && it.fire) [_items addObject:it];
+        }
+        [self registerPower];
+        [self changed]; // missed while the app wasn't running: rings right away
+    }
+    return self;
+}
+
+// ---------- Model ----------
+
+- (void)add:(TMItem *)it {
+    it.ident = NSUUID.UUID.UUIDString;
+    [_items addObject:it];
+    [self changed];
+}
+
+- (void)removeIdent:(NSString *)ident {
+    [_items filterUsingPredicate:[NSPredicate predicateWithFormat:@"ident != %@", ident]];
+    [self changed];
+}
+
+- (void)save {
+    NSMutableArray *a = [NSMutableArray array];
+    for (TMItem *it in _items)
+        [a addObject:@{@"id" : it.ident, @"label" : it.label ?: @"", @"fire" : it.fire, @"kind" : @(it.kind), @"duration" : @(it.duration)}];
+    [NSUserDefaults.standardUserDefaults setObject:a forKey:kItemsKey];
+}
+
+// Something was added, removed or went off: save, reschedule, update the display.
+- (void)changed {
+    [_items sortUsingComparator:^NSComparisonResult(TMItem *a, TMItem *b) { return [a.fire compare:b.fire]; }];
+    // Due ones ring now.
+    NSDate *now = NSDate.date;
+    NSMutableArray *due = [NSMutableArray array];
+    for (TMItem *it in _items)
+        if ([it.fire compare:[now dateByAddingTimeInterval:0.05]] != NSOrderedDescending) [due addObject:it];
+    if (due.count) {
+        [_items removeObjectsInArray:due];
+        [self ring:due];
+    }
+    [self save];
+    [self schedule];
+    [self scheduleWakes];
+    [self updateTick];
+    clock_bar_changed();
+}
+
+- (void)schedule {
+    if (_deadline) dispatch_source_cancel(_deadline);
+    _deadline = nil;
+    TMItem *next = _items.firstObject;
+    if (!next) return;
+    // Wall-clock timer: counts on during sleep and fires right after waking if it was due.
+    struct timespec ts;
+    NSTimeInterval t = next.fire.timeIntervalSince1970;
+    ts.tv_sec = (time_t)t;
+    ts.tv_nsec = (long)((t - floor(t)) * 1e9);
+    _deadline = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, DISPATCH_TIMER_STRICT, dispatch_get_main_queue());
+    dispatch_source_set_timer(_deadline, dispatch_walltime(&ts, 0), DISPATCH_TIME_FOREVER, 0);
+    __weak TMController *weakSelf = self;
+    dispatch_source_set_event_handler(_deadline, ^{ [weakSelf changed]; });
+    dispatch_resume(_deadline);
+}
+
+// 1 s tick only while a timer counts down (menu bar) or the menu is open.
+- (void)updateTick {
+    BOOL timerRuns = NO;
+    for (TMItem *it in _items) timerRuns |= it.kind == TMTimer;
+    BOOL need = timerRuns || _menuLabels.count;
+    if (need && !_tick) {
+        _tick = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { [tm tick]; }];
+        _tick.tolerance = 0.05;
+        // Fire just after the full second of the next deadline, so 0:01 → 0:00 matches the bell.
+        [NSRunLoop.mainRunLoop addTimer:_tick forMode:NSRunLoopCommonModes];
+    } else if (!need && _tick) {
+        [_tick invalidate];
+        _tick = nil;
+    }
+}
+
+- (void)tick {
+    clock_bar_changed();
+    [self updateMenuLabels];
+}
+
+- (NSString *)barText {
+    for (TMItem *it in _items)
+        if (it.kind == TMTimer) return formatRemaining(it.fire.timeIntervalSinceNow);
+    return nil;
+}
+
+// ---------- Wake from sleep ----------
+
+- (int)helperVersion {
+    if (_helperVersion < 0) _helperVersion = helper_version();
+    return _helperVersion;
+}
+
+- (void)scheduleWakes {
+    BOOL wakes = [self helperVersion] >= HELPER_VERSION;
+    if (wakes) {
+        // Few items: simply replace all wake events of this connection.
+        NSMutableString *cmd = [NSMutableString stringWithString:@"clear\n"];
+        for (TMItem *it in _items)
+            [cmd appendFormat:@"wake %.0f\n", floor(it.fire.timeIntervalSince1970 - kWakeLead)];
+        if (!helper_send(&_helperFd, cmd.UTF8String)) {
+            _helperVersion = -1; // helper gone – check again next time
+            wakes = NO;
+        }
+        if (!_items.count) helper_close(&_helperFd);
+    }
+    // Fallback without wake events: at least no idle sleep while something is pending.
+    BOOL needAssertion = !wakes && _items.count;
+    if (needAssertion && !_noIdleSleep) {
+        IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
+                                    CFSTR("Timer/alarm pending (wake helper not installed)"), &_noIdleSleep);
+    } else if (!needAssertion && _noIdleSleep) {
+        IOPMAssertionRelease(_noIdleSleep);
+        _noIdleSleep = 0;
+    }
+}
+
+static void powerCallback(void *ref, io_service_t service, natural_t type, void *arg) {
+    TMController *c = (__bridge TMController *)ref;
+    [c power:type arg:arg];
+}
+
+- (void)registerPower {
+    _rootPort = IORegisterForSystemPower((__bridge void *)self, &_notifyPort, powerCallback, &_notifier);
+    if (_rootPort) CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(_notifyPort), kCFRunLoopCommonModes);
+}
+
+- (void)power:(natural_t)type arg:(void *)arg {
+    switch (type) {
+    case kIOMessageCanSystemSleep:
+    case kIOMessageSystemWillSleep:
+        IOAllowPowerChange(_rootPort, (long)arg); // never delay sleep
+        break;
+    case kIOMessageSystemHasPoweredOn: {
+        // Woken (possibly only a “dark wake” from our wake event): if a deadline is close,
+        // turn the display on and stay awake until it rings.
+        TMItem *next = _items.firstObject;
+        NSTimeInterval left = next ? next.fire.timeIntervalSinceNow : 1e9;
+        NSLog(@"[Timer] powered on, next deadline in %.2f s", left);
+        if (left < 60) [self stayAwake:YES];
+        [self changed]; // anything overdue rings now
+        break;
+    }
+    }
+}
+
+- (void)stayAwake:(BOOL)on {
+    if (on) {
+        IOPMAssertionID activity = 0;
+        IOPMAssertionDeclareUserActivity(CFSTR("Timer/alarm"), kIOPMUserActiveLocal, &activity); // display on
+        if (!_awake)
+            IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
+                                        CFSTR("Timer/alarm ringing"), &_awake);
+    } else if (_awake) {
+        IOPMAssertionRelease(_awake);
+        _awake = 0;
+    }
+}
+
+// ---------- Ringing ----------
+
+- (void)ring:(NSArray<TMItem *> *)items {
+    for (TMItem *it in items) NSLog(@"[Timer] ring %@ late by %.3f s", it.label, -it.fire.timeIntervalSinceNow);
+    [_ringing addObjectsFromArray:items];
+    [self stayAwake:YES];
+    [self showRingPanel];
+    if (!_ringTimer) {
+        _ringSince = NSDate.date;
+        [self playSound];
+        _ringTimer = [NSTimer timerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
+          if (-[self->_ringSince timeIntervalSinceNow] > kRingMax) [self stopRinging];
+          else [self playSound];
+        }];
+        [NSRunLoop.mainRunLoop addTimer:_ringTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
+- (void)playSound {
+    NSSound *s = [NSSound soundNamed:@"Glass"];
+    [s stop];
+    [s play];
+}
+
+- (void)showRingPanel {
+    if (!_ringPanel) {
+        _ringPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 360, 140)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                          NSWindowStyleMaskNonactivatingPanel
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+        _ringPanel.title = @"Timer & Alarm";
+        _ringPanel.level = NSScreenSaverWindowLevel; // also above full-screen apps
+        _ringPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        _ringPanel.releasedWhenClosed = NO;
+        _ringPanel.hidesOnDeactivate = NO; // the app is never active in the background
+        _ringPanel.delegate = self;
+        NSView *v = _ringPanel.contentView;
+        _ringText = [NSTextField wrappingLabelWithString:@""];
+        _ringText.font = [NSFont systemFontOfSize:20 weight:NSFontWeightSemibold];
+        _ringText.alignment = NSTextAlignmentCenter;
+        _ringText.frame = NSMakeRect(16, 60, 328, 64);
+        [v addSubview:_ringText];
+        NSButton *stop = [NSButton buttonWithTitle:@"Stop" target:self action:@selector(stopRinging)];
+        stop.frame = NSMakeRect(360 - 16 - 120, 16, 120, 32);
+        [v addSubview:stop];
+        NSButton *snooze = [NSButton buttonWithTitle:@"Snooze 5 min" target:self action:@selector(snooze)];
+        snooze.frame = NSMakeRect(16, 16, 130, 32);
+        [v addSubview:snooze];
+    }
+    NSMutableArray *lines = [NSMutableArray array];
+    for (TMItem *it in _ringing) {
+        NSString *what = it.kind == TMTimer ? [NSString stringWithFormat:@"⏱ Timer %@", formatDuration(it.duration)]
+                                            : [NSString stringWithFormat:@"⏰ Alarm %@", [self clockTime:it.fire]];
+        [lines addObject:it.label.length ? [NSString stringWithFormat:@"%@ – %@", what, it.label] : what];
+    }
+    _ringText.stringValue = [lines componentsJoinedByString:@"\n"];
+    NSScreen *screen = NSScreen.mainScreen;
+    NSRect sf = screen.visibleFrame;
+    [_ringPanel setFrameOrigin:NSMakePoint(NSMidX(sf) - 180, NSMidY(sf))];
+    // Never steal the focus: typing in another app must not stop the alarm by accident.
+    [_ringPanel orderFrontRegardless];
+}
+
+- (void)stopRinging {
+    [_ringTimer invalidate];
+    _ringTimer = nil;
+    [[NSSound soundNamed:@"Glass"] stop];
+    [_ringing removeAllObjects];
+    _ringPanel.delegate = nil;
+    [_ringPanel orderOut:nil];
+    _ringPanel.delegate = self;
+    [self stayAwake:NO];
+}
+
+- (void)snooze {
+    for (TMItem *r in _ringing) {
+        TMItem *it = [TMItem new];
+        it.kind = r.kind;
+        it.label = r.label;
+        it.duration = 300;
+        it.fire = [NSDate dateWithTimeIntervalSinceNow:300];
+        if (it.kind == TMAlarm) it.kind = TMTimer; // snoozed alarm counts down like a timer
+        [self add:it];
+    }
+    [self stopRinging];
+}
+
+- (void)windowWillClose:(NSNotification *)n {
+    if (n.object == _ringPanel) [self stopRinging];
+    if (n.object == _editPanel) _editPanel = nil;
+}
+
+- (NSString *)clockTime:(NSDate *)d {
+    static NSDateFormatter *f;
+    if (!f) {
+        f = [NSDateFormatter new];
+        f.dateFormat = @"HH:mm";
+    }
+    f.timeZone = NSTimeZone.localTimeZone;
+    return [f stringFromDate:d];
+}
+
+// ---------- Menu ----------
+
+- (void)addMenuItems:(NSMenu *)menu {
+    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Timer & Alarm"]];
+    // Quick timers
+    NSArray *mins = @[ @1, @5, @10, @15, @30, @60 ];
+    NSMutableArray *labels = [NSMutableArray array];
+    for (NSNumber *m in mins) [labels addObject:m.intValue == 60 ? @"1 h" : [NSString stringWithFormat:@"%@′", m]];
+    NSSegmentedControl *quick = [NSSegmentedControl segmentedControlWithLabels:labels
+                                                                  trackingMode:NSSegmentSwitchTrackingMomentary
+                                                                        target:self
+                                                                        action:@selector(quickTimer:)];
+    quick.controlSize = NSControlSizeSmall;
+    quick.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    [quick sizeToFit];
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 266, 30)];
+    quick.frame = NSMakeRect(14, 4, 266 - 28, quick.frame.size.height);
+    for (NSInteger i = 0; i < quick.segmentCount; i++) [quick setWidth:(266 - 28 - 8) / quick.segmentCount forSegment:i];
+    quick.toolTip = @"Start a timer";
+    [row addSubview:quick];
+    [menu addItem:clock_view_item(row)];
+
+    NSMenuItem *custom = [[NSMenuItem alloc] initWithTitle:@"Custom Timer…" action:@selector(customTimer) keyEquivalent:@""];
+    custom.target = self;
+    [menu addItem:custom];
+    NSMenuItem *alarm = [[NSMenuItem alloc] initWithTitle:@"New Alarm…" action:@selector(newAlarm) keyEquivalent:@""];
+    alarm.target = self;
+    [menu addItem:alarm];
+
+    // Running timers and alarms
+    _menuLabels = [NSMutableArray array];
+    _menuItems = [_items copy];
+    for (TMItem *it in _menuItems) [menu addItem:[self rowFor:it]];
+
+    if ([self helperVersion] < HELPER_VERSION) {
+        NSMenuItem *inst = [[NSMenuItem alloc] initWithTitle:@"⚠︎ Install Wake Helper…" action:@selector(installHelper) keyEquivalent:@""];
+        inst.target = self;
+        inst.toolTip = @"Without the helper, timers can't wake the Mac from sleep (closed lid, manual sleep). "
+                       @"Installing asks for your password once.";
+        [menu addItem:inst];
+    }
+    [self updateTick];
+}
+
+- (NSMenuItem *)rowFor:(TMItem *)it {
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 266, 24)];
+    NSTextField *l = [NSTextField labelWithString:@""];
+    l.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
+    l.frame = NSMakeRect(14, 3, 266 - 14 - 34, 18);
+    l.lineBreakMode = NSLineBreakByTruncatingTail;
+    l.identifier = it.ident;
+    [row addSubview:l];
+    [_menuLabels addObject:l];
+    NSButton *x = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:@"Cancel"]
+                                     target:self
+                                     action:@selector(cancelItem:)];
+    x.bordered = NO;
+    x.contentTintColor = NSColor.secondaryLabelColor;
+    x.identifier = it.ident;
+    x.frame = NSMakeRect(266 - 14 - 18, 3, 18, 18);
+    x.toolTip = @"Cancel";
+    [row addSubview:x];
+    [self updateLabel:l item:it];
+    return clock_view_item(row);
+}
+
+- (void)updateLabel:(NSTextField *)l item:(TMItem *)it {
+    NSString *s = it.kind == TMTimer
+                      ? [NSString stringWithFormat:@"⏱ %@  (%@)", formatRemaining(it.fire.timeIntervalSinceNow), formatDuration(it.duration)]
+                      : [NSString stringWithFormat:@"⏰ %@", [self clockTime:it.fire]];
+    if (it.label.length) s = [s stringByAppendingFormat:@"  %@", it.label];
+    l.stringValue = s;
+}
+
+- (void)updateMenuLabels {
+    for (NSTextField *l in _menuLabels) {
+        TMItem *it = nil;
+        for (TMItem *i in _items)
+            if ([i.ident isEqualToString:l.identifier]) it = i;
+        if (it) [self updateLabel:l item:it];
+        else {
+            l.stringValue = @"done";
+            l.textColor = NSColor.tertiaryLabelColor;
+        }
+    }
+}
+
+- (void)menuClosed {
+    _menuLabels = nil;
+    _menuItems = nil;
+    [self updateTick];
+}
+
+- (void)quickTimer:(NSSegmentedControl *)sender {
+    NSArray *mins = @[ @1, @5, @10, @15, @30, @60 ];
+    [self startTimer:[mins[sender.selectedSegment] doubleValue] * 60 label:@""];
+    [sender.enclosingMenuItem.menu cancelTracking];
+}
+
+- (void)startTimer:(NSTimeInterval)secs label:(NSString *)label {
+    TMItem *it = [TMItem new];
+    it.kind = TMTimer;
+    it.duration = secs;
+    it.label = label;
+    it.fire = [NSDate dateWithTimeIntervalSinceNow:secs];
+    [self add:it];
+}
+
+- (void)cancelItem:(NSButton *)sender {
+    [self removeIdent:sender.identifier];
+    [self updateMenuLabels];
+}
+
+- (void)installHelper {
+    helper_install(@"Timers and alarms need a small helper service to wake the Mac from sleep (also used for fan control).",
+                   ^(BOOL ok) {
+                     self->_helperVersion = -1;
+                     [self changed];
+                   });
+}
+
+// Dialog for a custom timer (duration) or an alarm (time of day).
+- (void)customTimer { [self editPanel:TMTimer]; }
+- (void)newAlarm { [self editPanel:TMAlarm]; }
+
+- (void)editPanel:(TMKind)kind {
+    [_editPanel close];
+    _editKind = kind;
+    _editPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 300, 140)
+                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
+    _editPanel.title = kind == TMTimer ? @"Custom Timer" : @"New Alarm";
+    _editPanel.releasedWhenClosed = NO;
+    _editPanel.hidesOnDeactivate = NO; // the app is never active in the background
+    _editPanel.delegate = self;
+    NSView *v = _editPanel.contentView;
+    NSTextField *l1 = [NSTextField labelWithString:kind == TMTimer ? @"Duration:" : @"Time:"];
+    l1.alignment = NSTextAlignmentRight;
+    l1.frame = NSMakeRect(10, 96, 80, 22);
+    [v addSubview:l1];
+    _editPicker = [[NSDatePicker alloc] initWithFrame:NSMakeRect(98, 96, 120, 22)];
+    _editPicker.datePickerStyle = NSDatePickerStyleTextFieldAndStepper;
+    _editPicker.locale = [NSLocale localeWithLocaleIdentifier:@"en_GB"]; // 24 h
+    if (kind == TMTimer) {
+        // A duration as a time of day in UTC: 00:25:00 = 25 minutes.
+        _editPicker.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        _editPicker.datePickerElements = NSDatePickerElementFlagHourMinuteSecond;
+        _editPicker.dateValue = [NSDate dateWithTimeIntervalSince1970:25 * 60];
+    } else {
+        _editPicker.datePickerElements = NSDatePickerElementFlagHourMinute;
+        NSDate *def = [NSUserDefaults.standardUserDefaults objectForKey:@"clock.lastAlarm"];
+        _editPicker.dateValue = def ?: [NSCalendar.currentCalendar dateBySettingHour:7 minute:0 second:0 ofDate:NSDate.date options:0];
+    }
+    [v addSubview:_editPicker];
+    NSTextField *l2 = [NSTextField labelWithString:@"Label:"];
+    l2.alignment = NSTextAlignmentRight;
+    l2.frame = NSMakeRect(10, 62, 80, 22);
+    [v addSubview:l2];
+    _editLabel = [NSTextField textFieldWithString:@""];
+    _editLabel.placeholderString = @"optional";
+    _editLabel.frame = NSMakeRect(98, 62, 186, 22);
+    [v addSubview:_editLabel];
+    NSButton *ok = [NSButton buttonWithTitle:@"Start" target:self action:@selector(editDone)];
+    ok.keyEquivalent = @"\r";
+    ok.frame = NSMakeRect(300 - 16 - 90, 12, 90, 30);
+    [v addSubview:ok];
+    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:_editPanel action:@selector(performClose:)];
+    cancel.keyEquivalent = @"\033";
+    cancel.frame = NSMakeRect(300 - 16 - 90 - 94, 12, 90, 30);
+    [v addSubview:cancel];
+    [_editPanel center];
+    [NSApp activateIgnoringOtherApps:YES];
+    [_editPanel makeKeyAndOrderFront:nil];
+    [_editPanel makeFirstResponder:_editPicker];
+}
+
+- (void)editDone {
+    NSString *label = _editLabel.stringValue;
+    if (_editKind == TMTimer) {
+        NSTimeInterval secs = fmod(_editPicker.dateValue.timeIntervalSince1970, 86400);
+        if (secs < 1) {
+            NSBeep();
+            return;
+        }
+        [self startTimer:secs label:label];
+    } else {
+        NSCalendar *c = NSCalendar.currentCalendar;
+        NSDateComponents *hm = [c components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:_editPicker.dateValue];
+        NSDate *fire = [c dateBySettingHour:hm.hour minute:hm.minute second:0 ofDate:NSDate.date options:0];
+        if ([fire compare:NSDate.date] != NSOrderedDescending)
+            fire = [c nextDateAfterDate:NSDate.date matchingHour:hm.hour minute:hm.minute second:0 options:NSCalendarMatchNextTime];
+        [NSUserDefaults.standardUserDefaults setObject:_editPicker.dateValue forKey:@"clock.lastAlarm"];
+        TMItem *it = [TMItem new];
+        it.kind = TMAlarm;
+        it.label = label;
+        it.fire = fire;
+        [self add:it];
+    }
+    [_editPanel close];
+}
+@end
+
+void timer_init(void) { tm = [TMController new]; }
+void timer_add_menu_items(NSMenu *menu) { [tm addMenuItems:menu]; }
+void timer_menu_closed(void) { [tm menuClosed]; }
+NSString *timer_bar_text(void) { return [tm barText]; }

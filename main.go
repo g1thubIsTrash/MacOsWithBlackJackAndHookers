@@ -1,14 +1,16 @@
 // MacOsWithBlackjackAndHookers – lightweight macOS background app made of independent components:
 //
-//   - topbar:      system stats in the menu bar + show/hide icons (like SaneBar)
-//   - dock:        custom Dock on every display with window previews (like DockDoor)
+//   - topbar: system stats in the menu bar + show/hide icons (like SaneBar) – always loaded
+//   - dock:   custom Dock on every display with window previews (like DockDoor) – module
+//   - clock:  weekday/date with calendar (CalDAV), timers and alarms – modules
 //
-// A component can be disabled by removing its Start line.
+// Modules are turned on/off in Settings → Advanced Settings (takes effect after a restart).
 package main
 
 import (
 	"runtime"
 
+	"topBarExtention/clock"
 	"topBarExtention/dock"
 	"topBarExtention/macapp"
 	"topBarExtention/topbar"
@@ -21,6 +23,7 @@ func init() {
 
 func main() {
 	macapp.Init()
+	clock.Start() // first: the date sits rightmost, next to the macOS clock
 	topbar.Start()
 	dock.Start()
 	macapp.Run()

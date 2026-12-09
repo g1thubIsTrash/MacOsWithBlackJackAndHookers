@@ -16,6 +16,8 @@
 #include "metrics.h"
 #import "procs.h"
 #import "fan.h"
+#import "../macapp/modules.h"
+#include "_cgo_export.h"
 
 static const CGFloat kCollapsedLength = 10000;
 static const CGFloat kHeight = 22;
@@ -279,6 +281,7 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     }
     _shown = shown;
     [self updateBar:_values];
+    topbarResume(); // the measurement loop waits while nothing is shown
 }
 
 static BOOL isRightClick(void) {
@@ -330,9 +333,53 @@ static BOOL isRightClick(void) {
 }
 
 - (NSMenu *)settingsMenu {
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
+    [self addStatsSettings:menu];
+    if (module_enabled(kModuleDockKey)) [self addDockSettings:menu];
+    NSMenuItem *adv = [[NSMenuItem alloc] initWithTitle:@"Advanced Settings" action:nil keyEquivalent:@""];
+    adv.submenu = [self advancedMenu];
+    [menu addItem:adv];
+
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+    quit.target = NSApp;
+    [menu addItem:quit];
+    return menu;
+}
+
+// Modules: optional components, turned on/off for the next launch. The menu bar stats and
+// hiding of icons are the core of the app and always loaded.
+- (NSMenu *)advancedMenu {
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Modules"]];
+    NSString *keys[3] = {kModuleDockKey, kModuleCalendarKey, kModuleTimerKey};
+    NSString *names[3] = {@"Dock", @"Calendar", @"Timer & Alarm"};
+    NSString *tips[3] = {@"Custom dock / Linux taskbar instead of the macOS Dock",
+                         @"Weekday and date in the menu bar, calendar with CalDAV (Nextcloud …)",
+                         @"Timers and alarms that wake the Mac from sleep"};
+    for (int i = 0; i < 3; i++) {
+        NSSwitch *sw = [self switchFor:keys[i] action:@selector(moduleSwitched:) tag:i]; // stored setting
+        sw.identifier = keys[i];
+        [menu addItem:[self controlRow:names[i] control:sw tooltip:[tips[i] stringByAppendingString:@" · Takes effect after a restart"]]];
+    }
+    [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *acc = [[NSMenuItem alloc] initWithTitle:@"Calendar Account…" action:@selector(calendarAccount:) keyEquivalent:@""];
+    acc.target = self;
+    acc.enabled = module_enabled(kModuleCalendarKey);
+    [menu addItem:acc];
+    return menu;
+}
+
+- (void)moduleSwitched:(NSSwitch *)sender {
+    module_set_enabled(sender.identifier, sender.state == NSControlStateValueOn);
+}
+
+- (void)calendarAccount:(id)sender { clock_show_account_dialog(); }
+
+- (void)addStatsSettings:(NSMenu *)menu {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Menu Bar"]];
     [menu addItem:[self controlRow:@"Live"
                            control:[self switchFor:kLiveModeKey action:@selector(liveSwitched:) tag:0]
@@ -348,8 +395,11 @@ static BOOL isRightClick(void) {
     [menu addItem:[self controlRow:@"RAM in"
                            control:[self segments:@[ @"%", @"GB" ] selected:[d boolForKey:kRamGBKey] ? 1 : 0 action:@selector(ramUnitChosen:)]
                            tooltip:@"RAM display in the menu bar: percentage or gigabytes used"]];
-
     [menu addItem:NSMenuItem.separatorItem];
+}
+
+- (void)addDockSettings:(NSMenu *)menu {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Dock"]];
     NSArray *positions = @[ @"bottom", @"left", @"right" ];
     NSUInteger posIndex = [positions indexOfObject:[d stringForKey:kDockPositionKey] ?: @"bottom"];
@@ -371,12 +421,7 @@ static BOOL isRightClick(void) {
                            tooltip:@"Default: plain · Terminal: green phosphor monitor"]];
     [menu addItem:[self fileManagerItem]];
     [menu addItem:[self shortcutItem]];
-
     [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
-    quit.target = NSApp;
-    [menu addItem:quit];
-    return menu;
 }
 
 // Menu row: label on the left, control on the right, explanation as tooltip.
@@ -977,6 +1022,8 @@ int mb_live_mode(void) { return [NSUserDefaults.standardUserDefaults boolForKey:
 int mb_ram_gb(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kRamGBKey] ? 1 : 0; }
 
 int mb_menu_open(void) { return gStatsMenuOpen; }
+
+NSMenu *mb_settings_menu(void) { return [controller settingsMenu]; }
 
 int mb_shown(void) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;

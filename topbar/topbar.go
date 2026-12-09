@@ -17,6 +17,8 @@ import (
 	"math"
 	"time"
 	"unsafe"
+
+	_ "topBarExtention/helper" // links the helper client used by fan.m
 )
 
 const (
@@ -45,12 +47,25 @@ func refreshLoop() {
 		}
 		what := C.mb_shown()
 		if what == 0 {
-			continue // all displays hidden: measure nothing
+			<-resume                    // all displays hidden: sleep until one is shown again
+			C.tb_read(&m, C.mb_shown()) // fresh baseline for the CPU delta
+			continue
 		}
 		C.tb_read(&m, what)
 		// While the RAM or energy menu is open, show raw values like live mode,
 		// so the menu bar matches the numbers in the menu.
 		publish(m, what, live || C.mb_menu_open() != 0)
+	}
+}
+
+// resume wakes the measurement loop after displays were shown again (topbarResume).
+var resume = make(chan struct{}, 1)
+
+//export topbarResume
+func topbarResume() {
+	select {
+	case resume <- struct{}{}:
+	default: // already signalled
 	}
 }
 

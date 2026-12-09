@@ -21,6 +21,7 @@
 #import <Carbon/Carbon.h>
 #import "dockinternal.h"
 #include "dock.h"
+#import "../macapp/modules.h"
 #include <signal.h>
 
 extern bool CoreDockGetAutoHideEnabled(void); // private, but stable
@@ -567,6 +568,10 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 @implementation DKClockView {
     NSTimer *_timer;
     NSDateFormatter *_time, *_date;
+}
+// Click: calendar and timer menu (clock module), like the date in the menu bar.
+- (void)mouseDown:(NSEvent *)e {
+    if (module_enabled(kModuleCalendarKey) || module_enabled(kModuleTimerKey)) clock_popup_menu(self);
 }
 - (void)viewDidMoveToWindow {
     [_timer invalidate];
@@ -1753,6 +1758,7 @@ NSRect dock_popup_frame(NSRect anchor, NSSize size, NSScreen *screen, CGFloat ga
 int dock_popup_side(void) { return gPos == DKPosLeft ? 1 : gPos == DKPosRight ? 2 : 0; }
 
 void dock_start(void) {
+    if (!module_enabled(kModuleDockKey)) return; // module off (setting is read at launch)
     controller = [DKController new];
     [controller start];
 }

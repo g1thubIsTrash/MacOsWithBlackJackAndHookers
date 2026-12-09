@@ -7,7 +7,7 @@ rm -rf "$APP.app"
 mkdir -p "$APP.app/Contents/MacOS" "$APP.app/Contents/Resources"
 CGO_ENABLED=1 go build -ldflags="-s -w" -o "$APP.app/Contents/MacOS/$APP" .
 # Fan helper (runs as root, see fanhelper/fanhelper.c)
-clang -O2 -Wall -framework IOKit -o "$APP.app/Contents/Resources/fanhelper" fanhelper/fanhelper.c
+clang -O2 -Wall -framework IOKit -framework CoreFoundation -o "$APP.app/Contents/Resources/fanhelper" fanhelper/fanhelper.c
 cp fanhelper/install.sh "$APP.app/Contents/Resources/install-fanhelper.sh"
 # The bundle ID stays “local.topbar”: permissions (Accessibility, Screen Recording)
 # and saved menu bar positions are tied to it.

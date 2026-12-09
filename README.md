@@ -3,8 +3,9 @@
 > **Note:** Everything in this repository – code, UI and this README – was vibe-coded with Claude Opus 5.5.
 
 A lightweight macOS background app that bundles several small tools into one process:
-system stats in the menu bar, a custom dock and (as a prototype) phone calls from an Android phone.
-Written in Go with cgo and Objective-C/Cocoa, with no further dependencies.
+system stats in the menu bar, a custom dock, a calendar with CalDAV, timers and alarms, and (as a prototype)
+phone calls from an Android phone.
+Written in Go with cgo and Objective-C/Cocoa. The only Go dependencies are `go-ical` and `rrule-go` for the calendar.
 
 The main goals are low energy use while idle and little memory (under 100 MB).
 As long as no menu is open and the dock is not in use, the app measures and draws only what is necessary.
@@ -13,13 +14,16 @@ As long as no menu is open and the dock is not in use, the app measures and draw
 
 | Folder     | Contents |
 |------------|----------|
-| `topbar/`  | CPU/GPU, RAM and energy in the menu bar, detail menus with processes, battery status, fans at full speed, hiding menu bar icons, settings |
+| `topbar/`  | CPU/GPU, RAM and energy in the menu bar, detail menus with processes, battery status, fans at full speed, hiding menu bar icons, settings – the core, always loaded |
+| `clock/`   | Weekday and date in the menu bar with a month view and events from a CalDAV server (Nextcloud …): create, edit, delete. Timers and alarms that wake the Mac from sleep |
 | `dock/`    | Custom dock or taskbar on every display: pinned and running apps, file manager always first, folders, downloads, window previews, reveal via screen edge or keyboard shortcut |
 | `phone/`   | Prototype on branch `android-telefon`, on hold: calls from an Android phone via Bluetooth. Call control works, but current macOS does not let third-party apps open the call audio link – details in `phone/STATUS.md` on that branch |
-| `fanhelper/` | Small root helper (LaunchDaemon) that switches the fans between full speed and automatic |
-| `macapp/`  | Shared Cocoa scaffolding (app without a Dock icon) |
+| `fanhelper/` | Small root helper (LaunchDaemon): fans at full speed or automatic, wake events for timers and alarms |
+| `helper/`  | Connection to the root helper, shared by `topbar` (fans) and `clock` (wake events) |
+| `macapp/`  | Shared Cocoa scaffolding (app without a Dock icon), module settings |
 
-The components are independent of each other. To disable one, remove its `Start()` line in `main.go`.
+Dock, calendar and timer/alarm are modules: turn them on or off under Settings → Advanced Settings.
+The change takes effect after a restart (the app offers it).
 
 ## Download
 
@@ -62,13 +66,24 @@ On first launch macOS asks for:
 
 - **Accessibility:** controlling windows from the dock, hiding menu bar icons
 - **Screen Recording:** window previews in the dock
-- **Administrator password:** once, when the fan helper is installed
+- **Administrator password:** once, when the helper is installed (fan control, or waking the Mac for timers)
+- **Keychain:** the CalDAV app password is stored there
 
 ## Usage
 
-Right-clicking any of the stats in the menu bar opens the settings:
+Right-clicking any of the stats in the menu bar (or the date) opens the settings:
 which values are shown, RAM in % or GB, dock position, mode and theme,
-file manager and the keyboard shortcut to show and hide the dock.
+file manager and the keyboard shortcut to show and hide the dock, and under Advanced Settings the modules
+and the calendar account.
+
+**Calendar:** macOS keeps showing the time; set System Settings → Control Center → Clock Options to
+date “Never” and turn off the weekday, the app shows weekday and date instead. Click the date for the
+month view and events, below them timers and alarms. Set up the account via “Set Up Calendar Account…”:
+server address (e.g. `https://cloud.example.com`), user name and an app password.
+Recurring events are shown, but changed only on the server.
+
+**Timers and alarms** keep counting while the Mac sleeps. With the helper installed (“Install Wake Helper…”
+in the menu), the Mac wakes up shortly before the deadline and rings on time.
 
 ## Contributing
 
