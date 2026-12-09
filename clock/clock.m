@@ -9,7 +9,6 @@
 // events are asked from the Go store only while the menu is open.
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
-#import <Security/Security.h>
 #include <stdlib.h>
 #include "clock.h"
 #import "clockinternal.h"
@@ -23,30 +22,9 @@ static const CGFloat kMonthW = 294, kHeaderH = 30, kWeekdayH = 18, kCellH = 30;
 
 // ---------- Keychain ----------
 
-static NSDictionary *keychainQuery(NSString *user) {
-    return @{
-        (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService : kKeychainService,
-        (__bridge id)kSecAttrAccount : user ?: @"",
-    };
-}
-
-static NSString *keychainPassword(NSString *user) {
-    NSMutableDictionary *q = [keychainQuery(user) mutableCopy];
-    q[(__bridge id)kSecReturnData] = @YES;
-    CFTypeRef data = NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &data) != errSecSuccess || !data) return nil;
-    return [[NSString alloc] initWithData:CFBridgingRelease(data) encoding:NSUTF8StringEncoding];
-}
-
-static void keychainSetPassword(NSString *user, NSString *pass) {
-    NSDictionary *q = keychainQuery(user);
-    SecItemDelete((__bridge CFDictionaryRef)q);
-    if (!pass.length) return;
-    NSMutableDictionary *add = [q mutableCopy];
-    add[(__bridge id)kSecValueData] = [pass dataUsingEncoding:NSUTF8StringEncoding];
-    add[(__bridge id)kSecAttrLabel] = @"MacOsWithBlackjackAndHookers – CalDAV";
-    SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+static NSString *keychainPassword(NSString *account) { return mb_keychain_get(kKeychainService, account); }
+static void keychainSetPassword(NSString *account, NSString *pass) {
+    mb_keychain_set(kKeychainService, account, pass, @"MacOsWithBlackjackAndHookers – CalDAV");
 }
 
 // ---------- Helpers ----------

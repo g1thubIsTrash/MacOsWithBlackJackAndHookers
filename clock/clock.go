@@ -12,7 +12,7 @@ package clock
 
 /*
 #cgo CFLAGS: -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa -framework IOKit -framework Security -framework QuartzCore
+#cgo LDFLAGS: -framework Cocoa -framework IOKit -framework QuartzCore
 #include <stdlib.h>
 #include "clock.h"
 */

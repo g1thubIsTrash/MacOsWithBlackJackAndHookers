@@ -3,7 +3,6 @@
 // (Markdown checkboxes), edited like in Google Keep. Saving happens shortly after typing; files,
 // folders and the WebDAV sync are in Go (store.go). Several servers can be set up, one is active.
 #import <Cocoa/Cocoa.h>
-#import <Security/Security.h>
 #import "notes.h"
 #import "../macapp/modules.h"
 #import "_cgo_export.h"
@@ -16,30 +15,9 @@ static NSPasteboardType const kNotePathType = @"local.topbar.notes.path";
 
 // ---------- Keychain (account = account id) ----------
 
-static NSDictionary *keychainQuery(NSString *account) {
-    return @{
-        (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
-        (__bridge id)kSecAttrService : kKeychainService,
-        (__bridge id)kSecAttrAccount : account ?: @"",
-    };
-}
-
-static NSString *keychainPassword(NSString *account) {
-    NSMutableDictionary *q = [keychainQuery(account) mutableCopy];
-    q[(__bridge id)kSecReturnData] = @YES;
-    CFTypeRef data = NULL;
-    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &data) != errSecSuccess || !data) return nil;
-    return [[NSString alloc] initWithData:CFBridgingRelease(data) encoding:NSUTF8StringEncoding];
-}
-
+static NSString *keychainPassword(NSString *account) { return mb_keychain_get(kKeychainService, account); }
 static void keychainSetPassword(NSString *account, NSString *pass) {
-    NSDictionary *q = keychainQuery(account);
-    SecItemDelete((__bridge CFDictionaryRef)q);
-    if (!pass.length) return;
-    NSMutableDictionary *add = [q mutableCopy];
-    add[(__bridge id)kSecValueData] = [pass dataUsingEncoding:NSUTF8StringEncoding];
-    add[(__bridge id)kSecAttrLabel] = @"MacOsWithBlackjackAndHookers – Notes (WebDAV)";
-    SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+    mb_keychain_set(kKeychainService, account, pass, @"MacOsWithBlackjackAndHookers – Notes (WebDAV)");
 }
 
 // Takes a malloc'd C string from Go.

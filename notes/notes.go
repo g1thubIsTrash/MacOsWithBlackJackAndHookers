@@ -7,7 +7,7 @@ package notes
 
 /*
 #cgo CFLAGS: -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa -framework Security
+#cgo LDFLAGS: -framework Cocoa
 #include <stdlib.h>
 #include "notes.h"
 */

@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #include "macapp.h"
 #import "modules.h"
+#import <Security/Security.h>
 
 static NSDictionary<NSString *, NSNumber *> *atLaunch; // module settings as read at launch
 
@@ -41,4 +42,32 @@ void module_set_enabled(NSString *key, BOOL on) {
       [NSApp activateIgnoringOtherApps:YES];
       if ([a runModal] == NSAlertFirstButtonReturn) relaunch();
     });
+}
+
+// ---------- Keychain ----------
+
+static NSDictionary *keychainQuery(NSString *service, NSString *account) {
+    return @{
+        (__bridge id)kSecClass : (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService : service,
+        (__bridge id)kSecAttrAccount : account ?: @"",
+    };
+}
+
+NSString *mb_keychain_get(NSString *service, NSString *account) {
+    NSMutableDictionary *q = [keychainQuery(service, account) mutableCopy];
+    q[(__bridge id)kSecReturnData] = @YES;
+    CFTypeRef data = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &data) != errSecSuccess || !data) return nil;
+    return [[NSString alloc] initWithData:CFBridgingRelease(data) encoding:NSUTF8StringEncoding];
+}
+
+void mb_keychain_set(NSString *service, NSString *account, NSString *pass, NSString *label) {
+    NSDictionary *q = keychainQuery(service, account);
+    SecItemDelete((__bridge CFDictionaryRef)q);
+    if (!pass.length) return;
+    NSMutableDictionary *add = [q mutableCopy];
+    add[(__bridge id)kSecValueData] = [pass dataUsingEncoding:NSUTF8StringEncoding];
+    add[(__bridge id)kSecAttrLabel] = label;
+    SecItemAdd((__bridge CFDictionaryRef)add, NULL);
 }

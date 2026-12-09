@@ -3,7 +3,7 @@ package macapp
 
 /*
 #cgo CFLAGS: -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa
+#cgo LDFLAGS: -framework Cocoa -framework Security
 #include "macapp.h"
 */
 import "C"

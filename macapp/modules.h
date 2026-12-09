@@ -16,13 +16,19 @@ void module_set_enabled(NSString *key, BOOL on);
 
 // Settings menu (topbar/menubar.m) – also opened by right-clicking the date (clock).
 NSMenu *mb_settings_menu(void);
-// Clock module (clock/clock.m)
-// Advanced Settings window (topbar/menubar.m): section() adds a heading, row() a
+
+// Advanced Settings window (topbar/menubar.m): section() starts a page, row() adds a
 // "label – control" row (tip = tooltip and small explanation below).
 typedef void (^SettingsSection)(NSString *title);
+typedef void (^SettingsRow)(NSString *title, NSView *control, NSString *tip);
 // Post after a module dialog changed something shown in the window (account, subscriptions).
 static NSString *const kAdvancedSettingsChanged = @"local.topbar.advancedSettingsChanged";
-typedef void (^SettingsRow)(NSString *title, NSView *control, NSString *tip);
+
+// Passwords in the login keychain (macapp.m): generic password, service + account.
+NSString *mb_keychain_get(NSString *service, NSString *account);
+// pass nil/"" deletes; label is shown in Keychain Access.
+void mb_keychain_set(NSString *service, NSString *account, NSString *pass, NSString *label);
+
 // Adds the settings of the loaded clock modules (calendar, timer).
 void clock_add_settings(SettingsSection section, SettingsRow row);
 void clock_popup_menu(NSView *view);    // calendar/timer menu below a view (clock in the Linux taskbar)
