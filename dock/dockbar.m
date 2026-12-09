@@ -29,7 +29,7 @@ extern bool CoreDockGetAutoHideEnabled(void); // private, but stable
 static const CGFloat kIcon = 48, kItemPad = 4, kPadV = 7, kSepW = 11, kMargin = 4;
 // Taskbar (“Linux” mode)
 static const CGFloat kBar = 36, kBarIcon = 20, kTaskMax = 190, kTaskMin = 44, kClockW = 118;
-static const NSTimeInterval kShowDelay = 0.20, kHideDelay = 0.35, kBadgeInterval = 2;
+static const NSTimeInterval kShowDelay = 0.20, kHideDelay = 0.35, kBadgeInterval = 2, kBadgeIntervalAlways = 10;
 static const NSTimeInterval kDoubleTapInterval = 0.4, kMaxTapDuration = 0.3;
 static NSString *const kPinnedAppsKey = @"dock.pinnedApps";
 static NSString *const kPinnedOthersKey = @"dock.pinnedOthers";
@@ -247,8 +247,16 @@ static NSImage *DKStyledIcon(DKItem *it, CGFloat size) {
     if (gTheme != DKThemeTerminal) return it.icon;
     NSString *key = [NSString stringWithFormat:@"%ld-%.0f", (long)gTheme, size];
     if ([it.styledKey isEqualToString:key] && it.styledIcon) return it.styledIcon;
-    NSImage *img;
-    {
+    // Items are recreated on every rebuild: keep the processed icons across rebuilds too.
+    static NSCache<NSString *, NSImage *> *cache;
+    if (!cache) {
+        cache = [NSCache new];
+        cache.countLimit = 200;
+    }
+    NSString *source = it.url.path ?: it.name;
+    NSString *cacheKey = source ? [NSString stringWithFormat:@"%@|%ld|%@", key, (long)it.kind, source] : nil;
+    NSImage *img = cacheKey ? [cache objectForKey:cacheKey] : nil;
+    if (!img) {
         // Monochrome green by luminance, like on a phosphor monitor.
         img = processedIcon(it.icon, size, (NSInteger)(size * 2), ^(unsigned char *p) {
           int a = p[3];
@@ -259,6 +267,7 @@ static NSImage *DKStyledIcon(DKItem *it, CGFloat size) {
           p[1] = (unsigned char)l;
           p[2] = (unsigned char)(l * 0.48);
         });
+        if (img && cacheKey) [cache setObject:img forKey:cacheKey];
     }
     it.styledIcon = img;
     it.styledKey = key;
@@ -367,6 +376,7 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 - (NSMenu *)menuForItem:(DKItem *)item;
 - (NSDragOperation)dragUpdated:(id<NSDraggingInfo>)info in:(DKContentView *)cv;
 - (void)dragExited:(DKContentView *)cv;
+- (void)dragEnded;
 - (BOOL)performDrop:(id<NSDraggingInfo>)info in:(DKContentView *)cv;
 @end
 
@@ -557,12 +567,14 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return [_owner dragUpdated:info in:self]; }
 - (NSDragOperation)draggingUpdated:(id<NSDraggingInfo>)info { return [_owner dragUpdated:info in:self]; }
 - (void)draggingExited:(id<NSDraggingInfo>)info { [_owner dragExited:self]; }
+- (void)draggingEnded:(id<NSDraggingInfo>)info { [_owner dragEnded]; }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)info { return [_owner performDrop:info in:self]; }
 @end
 
 // ---------- Clock on the right of the taskbar ----------
 
 @interface DKClockView : NSView
+- (void)setActive:(BOOL)active; // minute timer only while the taskbar is visible
 @end
 
 @implementation DKClockView {
@@ -574,14 +586,25 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
     if (module_enabled(kModuleCalendarKey) || module_enabled(kModuleTimerKey)) clock_popup_menu(self);
 }
 - (void)viewDidMoveToWindow {
-    [_timer invalidate];
-    _timer = nil;
-    if (!self.window) return;
+    if (!self.window) {
+        [self setActive:NO];
+        return;
+    }
     _time = [NSDateFormatter new];
     _time.dateFormat = @"HH:mm";
     _date = [NSDateFormatter new];
     _date.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
     _date.dateFormat = @"EEE, MMM d";
+    [self setActive:self.window.isVisible && self.window.alphaValue > 0.5]; // dock currently shown
+}
+- (void)setActive:(BOOL)active {
+    if (!active || !self.window) {
+        [_timer invalidate];
+        _timer = nil;
+        return;
+    }
+    if (_timer) return;
+    self.needsDisplay = YES; // time may have changed while hidden
     // Redraw on the full minute, then every minute.
     NSDate *now = [NSDate date];
     NSTimeInterval toNext = 60 - fmod(now.timeIntervalSinceReferenceDate, 60);
@@ -632,21 +655,29 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 
 @interface DKController ()
 - (void)edgeReached;
+- (void)edgeMoved;
 @end
 
 @implementation DKEdgeView
 - (instancetype)initWithOwner:(DKController *)owner {
     self = [super initWithFrame:NSZeroRect];
     _owner = owner;
+    // Moved: entered alone fires only on the transition into the 1 pt strip. If that event was
+    // lost (or swallowed while the dock was suppressed), any movement along the edge re-checks –
+    // only costs something while the mouse is inside the strip.
     [self addTrackingArea:[[NSTrackingArea alloc]
                               initWithRect:NSZeroRect
-                                   options:NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect
+                                   options:NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways |
+                                           NSTrackingInVisibleRect
                                      owner:self
                                   userInfo:nil]];
     [self registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
     return self;
 }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (void)mouseEntered:(NSEvent *)e { [_owner edgeReached]; }
+- (void)mouseMoved:(NSEvent *)e { [_owner edgeMoved]; }
+- (void)mouseDown:(NSEvent *)e { [_owner edgeReached]; }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info {
     [_owner edgeReached];
     return NSDragOperationNone;
@@ -672,6 +703,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     BOOL _alwaysVisible;
     BOOL _suppressed; // after a selection: don't show again until the mouse has left the dock
     NSTimer *_suppressTimer; // checks the mouse position while suppressed
+    BOOL _dirty; // apps launched/quit while hidden: rebuild before the dock shows again
     // Dragging
     DKItem *_dragItem;
     DKDropAction _dropAction;
@@ -708,8 +740,8 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [self refreshBadges];
 
     NSNotificationCenter *wc = NSWorkspace.sharedWorkspace.notificationCenter;
-    [wc addObserver:self selector:@selector(rebuild) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
-    [wc addObserver:self selector:@selector(rebuild) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
+    [wc addObserver:self selector:@selector(appsChanged) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
+    [wc addObserver:self selector:@selector(appsChanged) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
     [wc addObserver:self selector:@selector(activeAppChanged) name:NSWorkspaceDidActivateApplicationNotification object:nil];
     // After sleep or a Space switch the edge windows may lose their place in front – put them back.
     [wc addObserver:self selector:@selector(layoutWindows) name:NSWorkspaceDidWakeNotification object:nil];
@@ -753,7 +785,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
                                                               handler:^(NSEvent *e) {
                                                                 [self updateVisibility];
                                                               }];
-        _moveMonitorLocal = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved
+        _moveMonitorLocal = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged
                                                                   handler:^NSEvent *(NSEvent *e) {
                                                                     [self updateVisibility];
                                                                     return e;
@@ -765,9 +797,41 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     }
 }
 
+- (BOOL)anyShown {
+    for (DKDockWindow *w in _windows)
+        if (w.shown) return YES;
+    return NO;
+}
+
+// Mouse at the screen edge: entered the strip, moved along it, clicked it, or a Finder drag
+// arrived. Self-healing: state that may have got stuck (interrupted drag, lost hide/suppress
+// timer, stale layout) is cleared here, so the edge works again on the next mouse event there.
 - (void)edgeReached {
+    if (!(NSEvent.pressedMouseButtons & 1)) { // no button down → no drag can be in progress
+        _dragItem = nil;
+        _holdWindow = nil;
+    }
+    if (_dirty) {
+        [self rebuild]; // calls updateVisibility
+        return;
+    }
     [self updateVisibility];
-    [self updateMouseMonitor];
+}
+
+// Movement inside the edge strip. Only relevant while no dock is visible – then the
+// move monitors take over.
+- (void)edgeMoved {
+    if (![self anyShown]) [self edgeReached];
+}
+
+// App launched or quit: the dock only changes visibly while it is shown – otherwise just
+// remember it and rebuild when the mouse reaches the edge (no work for background launches).
+- (void)appsChanged {
+    if (_alwaysVisible || [self anyShown] || _holdWindow) {
+        [self rebuild];
+    } else {
+        _dirty = YES;
+    }
 }
 
 // ---------- Content ----------
@@ -860,6 +924,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 }
 
 - (void)rebuild {
+    _dirty = NO;
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSWorkspace *ws = NSWorkspace.sharedWorkspace;
@@ -978,20 +1043,22 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 }
 
 // Timer only while at least one dock is visible; update immediately when shown.
+// In always-on mode the dock is visible all day: poll less often there.
 - (void)updateBadgeTimer {
-    BOOL anyShown = NO;
-    for (DKDockWindow *w in _windows) anyShown |= w.shown;
+    BOOL anyShown = [self anyShown];
+    NSTimeInterval interval = _alwaysVisible ? kBadgeIntervalAlways : kBadgeInterval;
+    if (_badgeTimer && (!anyShown || _badgeTimer.timeInterval != interval)) {
+        [_badgeTimer invalidate];
+        _badgeTimer = nil;
+    }
     if (anyShown && !_badgeTimer) {
         [self refreshBadges];
-        _badgeTimer = [NSTimer scheduledTimerWithTimeInterval:kBadgeInterval
+        _badgeTimer = [NSTimer scheduledTimerWithTimeInterval:interval
                                                        target:self
                                                      selector:@selector(refreshBadges)
                                                      userInfo:nil
                                                       repeats:YES];
-        _badgeTimer.tolerance = 0.5;
-    } else if (!anyShown && _badgeTimer) {
-        [_badgeTimer invalidate];
-        _badgeTimer = nil;
+        _badgeTimer.tolerance = interval / 4;
     }
 }
 
@@ -1035,6 +1102,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
     edge.hasShadow = NO;
     edge.hidesOnDeactivate = NO;
     edge.ignoresMouseEvents = NO; // otherwise events would fall through the transparent window
+    edge.acceptsMouseMovedEvents = YES; // movement along the strip (self-healing, see DKEdgeView)
     edge.collectionBehavior = w.collectionBehavior;
     edge.contentView = [[DKEdgeView alloc] initWithOwner:self];
     w.edge = edge;
@@ -1216,14 +1284,17 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 
 - (void)setWindow:(DKDockWindow *)w shown:(BOOL)shown {
     if (w.shown == shown) {
-        // Repair: marked as shown but no longer on screen (e.g. after sleep or a Space switch).
-        if (shown && !w.isVisible) {
+        // Repair: marked as shown but no longer on screen (e.g. after sleep or a Space switch)
+        // or left transparent by an interrupted fade.
+        if (shown && (!w.isVisible || w.alphaValue < 0.01)) {
             [w orderFrontRegardless];
             w.alphaValue = 1;
         }
         return;
     }
     w.shown = shown;
+    for (NSView *v in w.contentView.subviews)
+        if ([v isKindOfClass:DKClockView.class]) [(DKClockView *)v setActive:shown];
     if (shown) [self refreshWindowApps];
     [self updateBadgeTimer];
     [self updateMouseMonitor];
@@ -1238,7 +1309,11 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
           w.animator.alphaValue = shown ? 1 : 0;
         }
         completionHandler:^{
-          if (!w.shown) [w orderOut:nil];
+          if (w.shown) return;
+          [w orderOut:nil];
+          // Hidden again: make sure the trigger strip is in front of anything that was
+          // ordered in at the same level meanwhile (cheap, once per hide).
+          [w.edge orderFrontRegardless];
         }];
 }
 
@@ -1263,8 +1338,11 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
     // Lift the suppression once the mouse has left the docks. Not via the mouse monitors alone:
     // they see nothing while this app is active (clock menu, a dialog) – the dock then stayed
     // locked at the edge until the shortcut. Runs only while suppressed.
+    // Common modes: also while a menu (menu bar item, context menu) is tracking. On lifting,
+    // re-evaluate visibility – a mouse already resting in the edge strip gets no new
+    // "entered" event and would otherwise find the dock dead.
     [_suppressTimer invalidate];
-    _suppressTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+    _suppressTimer = [NSTimer timerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
       if (!self->_suppressed) {
           [t invalidate];
           return;
@@ -1274,9 +1352,10 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
           if (NSPointInRect(p, w.frame)) return;
       [t invalidate];
       self->_suppressed = NO;
-      [self updateMouseMonitor];
+      [self updateVisibility];
     }];
     _suppressTimer.tolerance = 0.1;
+    [NSRunLoop.mainRunLoop addTimer:_suppressTimer forMode:NSRunLoopCommonModes];
 }
 
 - (void)toggleAlwaysVisible {
@@ -1288,7 +1367,9 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
         downloads_hide();
     }
     [NSUserDefaults.standardUserDefaults setBool:_alwaysVisible forKey:kAlwaysVisibleKey];
+    if (_dirty) [self rebuild]; // calls updateVisibility
     [self updateVisibility];
+    [self updateBadgeTimer]; // interval depends on the mode
 }
 
 // ---------- Shortcut for “always show” ----------
@@ -1709,6 +1790,16 @@ static BOOL inputWithin(NSTimeInterval seconds) {
         return NSDragOperationLink;
     }
     return NSDragOperationNone;
+}
+
+// Any drag over the dock has ended (dropped, cancelled with Esc, dropped elsewhere).
+// draggingExited: is not guaranteed in every case – a leftover _holdWindow would keep the dock
+// pinned (and drop feedback visible).
+- (void)dragEnded {
+    if (_dragItem) return; // own drag: draggingSession:endedAtPoint: cleans up
+    _holdWindow = nil;
+    for (DKDockWindow *w in _windows) [self clearDropFeedback:(DKContentView *)w.contentView];
+    [self updateVisibility];
 }
 
 - (void)dragExited:(DKContentView *)cv {

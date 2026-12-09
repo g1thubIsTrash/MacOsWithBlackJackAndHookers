@@ -5,6 +5,8 @@
 //   via NSProgress (as in Finder); otherwise they're recognized by .crdownload/.part/.download
 // - “Open in …” button opens the folder in the chosen file manager
 #import "dockinternal.h"
+#include <fcntl.h>
+#include <unistd.h>
 
 static const CGFloat kW = 320, kRowH = 44, kHeaderH = 36, kPad = 8;
 static const NSUInteger kMaxRows = 5;
@@ -155,6 +157,7 @@ static BOOL isPartialDownload(NSURL *url) {
     NSMutableDictionary<NSString *, NSProgress *> *_progress;
     id _clickMonitor; // click in another app → close; only while the list is open
     id _subscription;
+    dispatch_source_t _watch; // changes in the Downloads folder, only while the list is open
     NSByteCountFormatter *_bytes;
     NSRelativeDateTimeFormatter *_dates;
 }
@@ -230,10 +233,35 @@ static BOOL isPartialDownload(NSURL *url) {
                                                                }];
     if (_panel.isVisible) return;
     _signature = nil;
+    [self startWatching];
     [self refresh];
-    _refreshTimer = [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
-      [self refresh];
-    }];
+}
+
+// Folder changes (new/removed/renamed entries) via the kernel instead of polling.
+// The 1 s timer only runs while a download is in progress (progress bar, size).
+- (void)startWatching {
+    if (_watch) return;
+    int fd = open(_dir.fileSystemRepresentation, O_EVTONLY);
+    if (fd < 0) return;
+    _watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_VNODE, (uintptr_t)fd,
+                                    DISPATCH_VNODE_WRITE | DISPATCH_VNODE_DELETE | DISPATCH_VNODE_RENAME | DISPATCH_VNODE_EXTEND,
+                                    dispatch_get_main_queue());
+    __weak DLController *weakSelf = self;
+    dispatch_source_set_event_handler(_watch, ^{
+      DLController *s = weakSelf;
+      if (s && s->_panel.isVisible) [s refresh];
+    });
+    dispatch_source_set_cancel_handler(_watch, ^{
+      close(fd);
+    });
+    dispatch_resume(_watch);
+}
+
+- (void)stopWatching {
+    if (_watch) dispatch_source_cancel(_watch);
+    _watch = nil;
+    [_refreshTimer invalidate];
+    _refreshTimer = nil;
 }
 
 // The newest items, sorted by “date added”.
@@ -282,10 +310,26 @@ static BOOL isPartialDownload(NSURL *url) {
         _signature = signature;
         [self buildRows:entries error:error];
     }
-    for (DLRow *row in _rows)
-        [row updateWithProgress:[self progressFor:row.url]
-                        partial:isPartialDownload(row.url)
-                       subtitle:[self subtitleFor:row.url]];
+    BOOL running = NO;
+    for (DLRow *row in _rows) {
+        NSProgress *progress = [self progressFor:row.url];
+        BOOL partial = isPartialDownload(row.url);
+        running |= progress != nil || partial;
+        [row updateWithProgress:progress partial:partial subtitle:[self subtitleFor:row.url]];
+    }
+    // Poll only while something is downloading (progress, growing size); also as a fallback
+    // when the folder could not be watched.
+    BOOL poll = _panel.isVisible && (running || !_watch);
+    if (poll && !_refreshTimer) {
+        _refreshTimer = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) {
+          [self refresh];
+        }];
+        _refreshTimer.tolerance = 0.2;
+        [NSRunLoop.mainRunLoop addTimer:_refreshTimer forMode:NSRunLoopCommonModes];
+    } else if (!poll && _refreshTimer) {
+        [_refreshTimer invalidate];
+        _refreshTimer = nil;
+    }
 }
 
 - (void)buildRows:(NSArray<NSURL *> *)entries error:(NSError *)error {
@@ -368,8 +412,7 @@ static BOOL isPartialDownload(NSURL *url) {
 
 - (void)hide {
     [self cancelHide];
-    [_refreshTimer invalidate];
-    _refreshTimer = nil;
+    [self stopWatching];
     if (_clickMonitor) [NSEvent removeMonitor:_clickMonitor];
     _clickMonitor = nil;
     BOOL wasVisible = _panel.isVisible;
