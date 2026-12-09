@@ -250,6 +250,8 @@ static NSString *const kShownMonthKey = @"calendar.shownMonth";   // first shown
 
 - (BOOL)isFlipped { return YES; }
 
+- (void)viewDidMoveToWindow { [self updatePulse]; }
+
 - (void)setTwoMonths:(BOOL)two {
     _twoMonths = two;
     [self setFrameSize:NSMakeSize(kMonthW * (two ? 2 : 1), NSHeight(self.frame))];
@@ -351,19 +353,19 @@ static BOOL atMidnight(NSDate *d) { return [dayStart(d) isEqualToDate:d]; }
 - (void)updatePulse {
     NSDate *now = [cal() dateFromComponents:[cal() components:NSCalendarUnitYear | NSCalendarUnitMonth fromDate:NSDate.date]];
     BOOL shown = [now isEqualToDate:_month] || (_twoMonths && [now isEqualToDate:[self monthOf:1]]);
-    if (shown) {
-        for (CALayer *l in _rings) [l removeFromSuperlayer];
-        _rings = nil;
-        return;
-    }
-    if (!_rings) {
+    // Always start fresh: animations added before the view was in the (menu) window are lost.
+    for (CALayer *l in _rings) [l removeFromSuperlayer];
+    _rings = nil;
+    if (shown || !self.window) return;
+    {
         NSMutableArray *rings = [NSMutableArray array];
         for (int i = 0; i < 2; i++) {
             CAShapeLayer *ring = [CAShapeLayer layer];
             const CGFloat R = 9; // the arrows start ~16 pt from the center
             ring.bounds = CGRectMake(0, 0, 2 * R, 2 * R);
-            ring.path = CGPathCreateWithEllipseInRect(CGRectInset(ring.bounds, 0.75, 0.75), NULL);
-            CFAutorelease(ring.path);
+            CGPathRef path = CGPathCreateWithEllipseInRect(CGRectInset(ring.bounds, 0.75, 0.75), NULL);
+            ring.path = path; // the layer keeps its own copy
+            CGPathRelease(path);
             ring.fillColor = NULL;
             ring.strokeColor = NSColor.controlAccentColor.CGColor;
             ring.lineWidth = 1.6;
@@ -400,8 +402,8 @@ static BOOL atMidnight(NSDate *d) { return [dayStart(d) isEqualToDate:d]; }
 // Number slightly left of the cell center, markers in the column to its right.
 static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
 
-// bars = NO: dots and squares (behind the number); bars = YES: multi-day bars, drawn over the
-// number so it looks struck through – on the start/end day from/to the number's left edge.
+// bars = NO: dots and squares; bars = YES: multi-day bars – on the start day from the number's
+// left edge. Both are drawn behind the number.
 - (void)drawMarks:(NSArray<CKMark *> *)marks cell:(NSRect)r dim:(BOOL)dim bars:(BOOL)bars numLeft:(CGFloat)numLeft {
     CGFloat x0 = NSMidX(r) - kNumShift + 12, x1 = NSMaxX(r) - 1; // right of the today circle
     NSUInteger n = marks.count;
@@ -412,7 +414,7 @@ static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
         CKMark *k = marks[j];
         BOOL isBar = k.kind >= CKMarkBarStart;
         if (isBar != bars) continue;
-        [(dim ? [k.color colorWithAlphaComponent:0.4] : isBar ? [k.color colorWithAlphaComponent:0.85] : k.color) setFill];
+        [(dim ? [k.color colorWithAlphaComponent:0.4] : k.color) setFill];
         CGFloat x = x0 + j * step, y = NSMinY(r) + kMarkTop + k.y * range;
         NSRect m = NSMakeRect(x, y, kMarkSize, kMarkSize);
         switch (k.kind) {
@@ -457,19 +459,21 @@ static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
             BOOL isToday = [day isEqualToDate:today], isSel = [day isEqualToDate:_selected];
             BOOL inMonth = [c component:NSCalendarUnitMonth fromDate:day] == month;
             NSArray<CKMark *> *marks = _marks[p][@(i)];
-            [self drawMarks:marks cell:r dim:!inMonth bars:NO numLeft:0];
             CGFloat cx = NSMidX(r) - kNumShift;
             NSRect circle = NSMakeRect(cx - 11, NSMinY(r) + 4, 22, 22);
-            if (isToday || isSel) {
-                [(isToday ? NSColor.controlAccentColor : [NSColor.labelColor colorWithAlphaComponent:0.12]) setFill];
-                [[NSBezierPath bezierPathWithOvalInRect:circle] fill];
-            }
             NSColor *fg = isToday ? NSColor.whiteColor : inMonth ? NSColor.labelColor : NSColor.tertiaryLabelColor;
             NSString *s = [NSString stringWithFormat:@"%ld", (long)[c component:NSCalendarUnitDay fromDate:day]];
             NSDictionary *a = @{NSFontAttributeName : isToday || isSel ? dfb : df, NSForegroundColorAttributeName : fg};
             NSSize sz = [s sizeWithAttributes:a];
-            [s drawAtPoint:NSMakePoint(cx - sz.width / 2, NSMidY(circle) - sz.height / 2) withAttributes:a];
+            // Marks behind the circle and the number; multi-day bars start at the number's left edge
+            // (the first day is visibly “in” the bar).
             [self drawMarks:marks cell:r dim:!inMonth bars:YES numLeft:cx - sz.width / 2];
+            [self drawMarks:marks cell:r dim:!inMonth bars:NO numLeft:0];
+            if (isToday || isSel) {
+                [(isToday ? NSColor.controlAccentColor : [NSColor.labelColor colorWithAlphaComponent:0.12]) setFill];
+                [[NSBezierPath bezierPathWithOvalInRect:circle] fill];
+            }
+            [s drawAtPoint:NSMakePoint(cx - sz.width / 2, NSMidY(circle) - sz.height / 2) withAttributes:a];
         }
     }
     if (_twoMonths) { // thin divider between the months
