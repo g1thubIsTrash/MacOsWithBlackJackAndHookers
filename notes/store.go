@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -16,15 +18,20 @@ import (
 	"unicode/utf8"
 )
 
-// Notes are plain Markdown files in one folder (~/Library/Application Support/local.topbar/notes),
-// the file name is the title. With a WebDAV folder configured, they are synced both ways –
-// the same layout as the Nextcloud Notes app, so notes show up there too.
+// Notes are plain Markdown files in folders, one tree per account:
+// ~/Library/Application Support/local.topbar/notes/<account id>/ ("local" = only on this Mac).
+// The file name is the title. With a WebDAV folder configured, the tree is synced both ways –
+// the same layout as the Nextcloud Notes app (subfolders = categories).
+//
+// Paths between Go and the UI are relative to the account folder, with "/" ("Work/Plan.md").
 
-type noteInfo struct {
-	File    string `json:"file"`
-	Title   string `json:"title"`
-	Mod     int64  `json:"mod"` // Unix seconds
-	Preview string `json:"preview"`
+type node struct {
+	Type     string  `json:"type"` // "folder" | "note"
+	Path     string  `json:"path"`
+	Name     string  `json:"name"`
+	Mod      int64   `json:"mod,omitempty"` // Unix seconds
+	Preview  string  `json:"preview,omitempty"`
+	Children []*node `json:"children,omitempty"`
 }
 
 type fileState struct {
@@ -33,33 +40,33 @@ type fileState struct {
 }
 
 type syncState struct {
-	URL   string               `json:"url"` // folder the state belongs to
-	Files map[string]fileState `json:"files"`
+	URL     string               `json:"url"` // server folder the state belongs to
+	Files   map[string]fileState `json:"files"`
+	Folders map[string]bool      `json:"folders"` // existed on both sides at the last sync
 }
 
+const stateFile = ".sync.json"
+
 type store struct {
-	mu       sync.Mutex // local files and state
-	dir      string
-	statePth string
-	state    syncState
-	dav      *dav
-	status   string
-	trigger  chan struct{}
-	cancel   context.CancelFunc
+	mu      sync.Mutex // local files and state
+	base    string     // all accounts
+	dir     string     // current account
+	state   syncState
+	dav     *dav
+	status  string
+	trigger chan struct{}
+	cancel  context.CancelFunc
 }
 
 var st = newStore()
 
 func newStore() *store {
-	base, err := os.UserConfigDir()
+	cfg, err := os.UserConfigDir()
 	if err != nil {
-		base = os.TempDir()
+		cfg = os.TempDir()
 	}
-	s := &store{
-		dir:      filepath.Join(base, "local.topbar", "notes"),
-		statePth: filepath.Join(base, "local.topbar", "notes-sync.json"),
-	}
-	os.MkdirAll(s.dir, 0o700)
+	s := &store{base: filepath.Join(cfg, "local.topbar", "notes")}
+	s.dir = filepath.Join(s.base, "local")
 	return s
 }
 
@@ -71,73 +78,165 @@ func isNoteFile(name string) bool {
 	return ext == ".md" || ext == ".txt"
 }
 
+// validRel: a clean relative path without hidden parts.
+func validRel(rel string) bool {
+	if rel == "" || path.Clean(rel) != rel || strings.HasPrefix(rel, "/") {
+		return false
+	}
+	for _, p := range strings.Split(rel, "/") {
+		if p == "" || p == ".." || strings.HasPrefix(p, ".") {
+			return false
+		}
+	}
+	return true
+}
+
 func hashOf(b []byte) string {
 	h := sha1.Sum(b)
 	return hex.EncodeToString(h[:])
 }
 
-func (s *store) path(file string) (string, error) {
-	if file == "" || file != filepath.Base(file) || !isNoteFile(file) {
-		return "", fmt.Errorf("invalid note name %q", file)
+func (s *store) abs(rel string) string { return filepath.Join(s.dir, filepath.FromSlash(rel)) }
+
+func (s *store) notePath(rel string) (string, error) {
+	if !validRel(rel) || !isNoteFile(path.Base(rel)) {
+		return "", fmt.Errorf("invalid note %q", rel)
 	}
-	return filepath.Join(s.dir, file), nil
+	return s.abs(rel), nil
+}
+
+// folder "" = root.
+func (s *store) folderPath(rel string) (string, error) {
+	if rel == "" {
+		return s.dir, nil
+	}
+	if !validRel(rel) {
+		return "", fmt.Errorf("invalid folder %q", rel)
+	}
+	return s.abs(rel), nil
+}
+
+// migrate moves notes of the old single-folder layout (files directly in base) into an account.
+func migrate(id string) {
+	cfg, _ := os.UserConfigDir()
+	os.Remove(filepath.Join(cfg, "local.topbar", "notes-sync.json"))
+	dst := filepath.Join(st.base, id)
+	os.MkdirAll(dst, 0o700)
+	entries, _ := os.ReadDir(st.base)
+	for _, e := range entries {
+		if !e.IsDir() && isNoteFile(e.Name()) {
+			os.Rename(filepath.Join(st.base, e.Name()), filepath.Join(dst, e.Name()))
+		}
+	}
+}
+
+// removeAccount deletes the local copy of an account (not the current one).
+func (s *store) removeAccount(id string) {
+	if id == "" || id == "local" || strings.ContainsAny(id, "/.") {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := filepath.Join(s.base, id)
+	if p != s.dir {
+		os.RemoveAll(p)
+	}
 }
 
 // ---------- Local ----------
 
-func (s *store) list() []noteInfo {
+var checkLine = regexp.MustCompile(`^\s*[-*] \[([ xX])\]( |$)`)
+
+// preview: checklists "3/5 done", otherwise the text after the title line on one line.
+func preview(b []byte) string {
+	for !utf8.Valid(b) && len(b) > 0 {
+		b = b[:len(b)-1]
+	}
+	lines := strings.Split(string(b), "\n")
+	if len(lines) > 0 {
+		lines = lines[1:]
+	}
+	done, total, other := 0, 0, false
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		if m := checkLine.FindStringSubmatch(l); m != nil {
+			total++
+			if m[1] != " " {
+				done++
+			}
+		} else {
+			other = true
+		}
+	}
+	if total > 0 && !other {
+		return fmt.Sprintf("%d/%d done", done, total)
+	}
+	text := strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
+	if utf8.RuneCountInString(text) > 120 {
+		text = string([]rune(text)[:120])
+	}
+	return text
+}
+
+func readHead(p string, n int) []byte {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	b := make([]byte, n)
+	k, _ := f.Read(b)
+	return b[:k]
+}
+
+// tree: folders first (by name), then notes (newest first).
+func (s *store) tree() []*node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	entries, _ := os.ReadDir(s.dir)
-	out := make([]noteInfo, 0, len(entries))
+	return s.walk("")
+}
+
+func (s *store) walk(rel string) []*node {
+	dir, _ := s.folderPath(rel)
+	entries, _ := os.ReadDir(dir)
+	var folders, notes []*node
 	for _, e := range entries {
-		if e.IsDir() || !isNoteFile(e.Name()) {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		p := name
+		if rel != "" {
+			p = rel + "/" + name
+		}
+		if e.IsDir() {
+			folders = append(folders, &node{Type: "folder", Path: p, Name: name, Children: s.walk(p)})
+			continue
+		}
+		if !isNoteFile(name) {
 			continue
 		}
 		fi, err := e.Info()
 		if err != nil {
 			continue
 		}
-		n := noteInfo{File: e.Name(), Title: strings.TrimSuffix(e.Name(), filepath.Ext(e.Name())), Mod: fi.ModTime().Unix()}
-		if b, err := readHead(filepath.Join(s.dir, e.Name()), 300); err == nil {
-			n.Preview = preview(b)
-		}
-		out = append(out, n)
+		notes = append(notes, &node{Type: "note", Path: p, Name: strings.TrimSuffix(name, filepath.Ext(name)),
+			Mod: fi.ModTime().Unix(), Preview: preview(readHead(filepath.Join(dir, name), 16<<10))})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Mod != out[j].Mod {
-			return out[i].Mod > out[j].Mod
+	sort.Slice(folders, func(i, j int) bool { return strings.ToLower(folders[i].Name) < strings.ToLower(folders[j].Name) })
+	sort.Slice(notes, func(i, j int) bool {
+		if notes[i].Mod != notes[j].Mod {
+			return notes[i].Mod > notes[j].Mod
 		}
-		return out[i].File < out[j].File
+		return notes[i].Path < notes[j].Path
 	})
-	return out
+	return append(folders, notes...)
 }
 
-func readHead(p string, n int) ([]byte, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	b := make([]byte, n)
-	k, _ := f.Read(b)
-	return b[:k], nil
-}
-
-// preview: the text after the title line, on one line.
-func preview(b []byte) string {
-	for !utf8.Valid(b) && len(b) > 0 {
-		b = b[:len(b)-1] // cut in the middle of a character
-	}
-	lines := strings.Split(string(b), "\n")
-	if len(lines) > 0 {
-		lines = lines[1:]
-	}
-	return strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
-}
-
-func (s *store) read(file string) (string, error) {
-	p, err := s.path(file)
+func (s *store) read(rel string) (string, error) {
+	p, err := s.notePath(rel)
 	if err != nil {
 		return "", err
 	}
@@ -145,28 +244,30 @@ func (s *store) read(file string) (string, error) {
 	return string(b), err
 }
 
-// titleOf: first non-empty line without Markdown heading marks, usable as a file name.
+// cleanName: usable as a file or folder name.
+func cleanName(l string) string {
+	l = strings.Map(func(r rune) rune {
+		switch r {
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
+			return '-'
+		}
+		if r < 32 {
+			return -1
+		}
+		return r
+	}, l)
+	l = strings.TrimLeft(strings.TrimSpace(l), ".")
+	if utf8.RuneCountInString(l) > 60 {
+		l = string([]rune(l)[:60])
+	}
+	return strings.TrimSpace(l)
+}
+
+// titleOf: first non-empty line without Markdown heading or checklist marks.
 func titleOf(text string) string {
 	for _, l := range strings.Split(text, "\n") {
 		l = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l), "#"))
-		if l == "" {
-			continue
-		}
-		l = strings.Map(func(r rune) rune {
-			switch r {
-			case '/', '\\', ':', '*', '?', '"', '<', '>', '|':
-				return '-'
-			}
-			if r < 32 {
-				return -1
-			}
-			return r
-		}, l)
-		l = strings.TrimLeft(l, ".")
-		if utf8.RuneCountInString(l) > 60 {
-			l = string([]rune(l)[:60])
-		}
-		if l = strings.TrimSpace(l); l != "" {
+		if l = cleanName(l); l != "" {
 			return l
 		}
 	}
@@ -174,72 +275,162 @@ func titleOf(text string) string {
 }
 
 func writeAtomic(p string, data []byte) error {
-	tmp := p + ".tmp"
+	tmp := filepath.Join(filepath.Dir(p), ".tmp-"+filepath.Base(p))
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, p)
 }
 
-// uniqueName: name, or "name 2.md" … if taken by another file.
-func (s *store) uniqueName(title, ext, except string) string {
+// uniqueName in folder dir (absolute): name+ext, or "name 2"+ext … if taken by something else.
+func uniqueName(dir, name, ext, except string) string {
 	for i := 1; ; i++ {
-		name := title + ext
+		n := name + ext
 		if i > 1 {
-			name = fmt.Sprintf("%s %d%s", title, i, ext)
+			n = fmt.Sprintf("%s %d%s", name, i, ext)
 		}
-		if strings.EqualFold(name, except) {
-			return name
+		if strings.EqualFold(n, except) {
+			return n
 		}
-		if _, err := os.Stat(filepath.Join(s.dir, name)); errors.Is(err, os.ErrNotExist) {
-			return name
+		if _, err := os.Stat(filepath.Join(dir, n)); errors.Is(err, os.ErrNotExist) {
+			return n
 		}
 	}
 }
 
+func join(folder, name string) string {
+	if folder == "" {
+		return name
+	}
+	return folder + "/" + name
+}
+
+func parent(rel string) string {
+	if d := path.Dir(rel); d != "." {
+		return d
+	}
+	return ""
+}
+
 // write saves the text; the file is renamed when the title (first line) changes.
-// Returns the (possibly new) file name.
-func (s *store) write(file, text string) (string, error) {
+// Returns the (possibly new) path.
+func (s *store) write(rel, text string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	old, err := s.path(file)
+	old, err := s.notePath(rel)
 	if err != nil {
 		return "", err
 	}
-	ext := filepath.Ext(file)
+	folder, file := parent(rel), path.Base(rel)
+	ext := path.Ext(file)
 	name := file
 	if want := titleOf(text); want != strings.TrimSuffix(file, ext) {
-		name = s.uniqueName(want, ext, file)
+		name = uniqueName(filepath.Dir(old), want, ext, file)
 	}
-	if err := writeAtomic(filepath.Join(s.dir, name), []byte(text)); err != nil {
+	if err := writeAtomic(filepath.Join(filepath.Dir(old), name), []byte(text)); err != nil {
 		return "", err
 	}
 	if name != file {
 		os.Remove(old)
 	}
 	s.kick()
-	return name, nil
+	return join(folder, name), nil
 }
 
-func (s *store) create() (string, error) {
+func (s *store) create(folder string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	name := s.uniqueName("New Note", ".md", "")
-	if err := writeAtomic(filepath.Join(s.dir, name), []byte("New Note\n\n")); err != nil {
+	dir, err := s.folderPath(folder)
+	if err != nil {
+		return "", err
+	}
+	os.MkdirAll(dir, 0o700)
+	name := uniqueName(dir, "New Note", ".md", "")
+	if err := writeAtomic(filepath.Join(dir, name), []byte("New Note\n\n")); err != nil {
 		return "", err
 	}
 	s.kick()
-	return name, nil
+	return join(folder, name), nil
 }
 
-func (s *store) remove(file string) error {
-	p, err := s.path(file)
+func (s *store) createFolder(in string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir, err := s.folderPath(in)
 	if err != nil {
-		return err
+		return "", err
+	}
+	name := uniqueName(dir, "New Folder", "", "")
+	if err := os.MkdirAll(filepath.Join(dir, name), 0o700); err != nil {
+		return "", err
+	}
+	s.kick()
+	return join(in, name), nil
+}
+
+// rename a folder (or a note's file name). Returns the new path.
+func (s *store) rename(rel, name string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !validRel(rel) {
+		return "", fmt.Errorf("invalid path %q", rel)
+	}
+	old := s.abs(rel)
+	fi, err := os.Stat(old)
+	if err != nil {
+		return "", err
+	}
+	ext := ""
+	if !fi.IsDir() {
+		ext = path.Ext(rel)
+		name = strings.TrimSuffix(name, ext)
+	}
+	if name = cleanName(name); name == "" {
+		return rel, nil
+	}
+	n := uniqueName(filepath.Dir(old), name, ext, path.Base(rel))
+	if err := os.Rename(old, filepath.Join(filepath.Dir(old), n)); err != nil {
+		return "", err
+	}
+	s.kick()
+	return join(parent(rel), n), nil
+}
+
+// move a note or folder into folder dest ("" = root). Returns the new path.
+func (s *store) move(rel, dest string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !validRel(rel) {
+		return "", fmt.Errorf("invalid path %q", rel)
+	}
+	to, err := s.folderPath(dest)
+	if err != nil {
+		return "", err
+	}
+	if dest == rel || strings.HasPrefix(dest, rel+"/") || parent(rel) == dest {
+		return rel, nil // into itself, or nowhere
+	}
+	base := path.Base(rel)
+	ext := path.Ext(base)
+	if fi, err := os.Stat(s.abs(rel)); err == nil && fi.IsDir() {
+		ext = ""
+	}
+	n := uniqueName(to, strings.TrimSuffix(base, ext), ext, "")
+	if err := os.Rename(s.abs(rel), filepath.Join(to, n)); err != nil {
+		return "", err
+	}
+	s.kick()
+	return join(dest, n), nil
+}
+
+// remove a note, or a folder with everything in it.
+func (s *store) remove(rel string) error {
+	if !validRel(rel) {
+		return fmt.Errorf("invalid path %q", rel)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err = os.Remove(p)
+	err := os.RemoveAll(s.abs(rel))
 	s.kick()
 	return err
 }
@@ -272,14 +463,19 @@ func (s *store) getStatus() string {
 	return s.status
 }
 
-// configure (re)starts syncing; url "" = local only.
-func (s *store) configure(rawURL, user, pass string) {
+// configure switches to account id and (re)starts syncing; url "" = local only.
+func (s *store) configure(id, rawURL, user, pass string) {
+	if id == "" || strings.ContainsAny(id, "/.") {
+		id = "local"
+	}
 	s.mu.Lock()
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
 	}
 	s.dav, s.trigger, s.status = nil, nil, ""
+	s.dir = filepath.Join(s.base, id)
+	os.MkdirAll(s.dir, 0o700)
 	if rawURL == "" {
 		s.mu.Unlock()
 		notify()
@@ -301,11 +497,12 @@ func (s *store) configure(rawURL, user, pass string) {
 	s.mu.Unlock()
 	go s.loop(ctx, d, trigger)
 	s.kick()
+	notify()
 }
 
 func (s *store) loadState() {
 	s.state = syncState{}
-	if b, err := os.ReadFile(s.statePth); err == nil {
+	if b, err := os.ReadFile(filepath.Join(s.dir, stateFile)); err == nil {
 		json.Unmarshal(b, &s.state)
 	}
 	if s.state.URL != s.dav.base.String() { // other server/folder: start over (nothing gets deleted)
@@ -314,11 +511,14 @@ func (s *store) loadState() {
 	if s.state.Files == nil {
 		s.state.Files = map[string]fileState{}
 	}
+	if s.state.Folders == nil {
+		s.state.Folders = map[string]bool{}
+	}
 }
 
 func (s *store) saveState() {
 	if b, err := json.Marshal(s.state); err == nil {
-		writeAtomic(s.statePth, b)
+		writeAtomic(filepath.Join(s.dir, stateFile), b)
 	}
 }
 
@@ -348,84 +548,124 @@ func (s *store) loop(ctx context.Context, d *dav, trigger chan struct{}) {
 }
 
 // localHash: content hash of a local note, "" = doesn't exist.
-func (s *store) localHash(name string) string {
-	b, err := os.ReadFile(filepath.Join(s.dir, name))
+func (s *store) localHash(rel string) string {
+	b, err := os.ReadFile(s.abs(rel))
 	if err != nil {
 		return ""
 	}
 	return hashOf(b)
 }
 
-func (s *store) localNames() map[string]bool {
-	out := map[string]bool{}
-	entries, _ := os.ReadDir(s.dir)
-	for _, e := range entries {
-		if !e.IsDir() && isNoteFile(e.Name()) {
-			out[e.Name()] = true
+// localTree: all note files and folders (relative paths).
+func (s *store) localTree() (files, folders map[string]bool) {
+	files, folders = map[string]bool{}, map[string]bool{}
+	filepath.WalkDir(s.dir, func(p string, e os.DirEntry, err error) error {
+		if err != nil || p == s.dir {
+			return nil
 		}
+		if strings.HasPrefix(e.Name(), ".") {
+			if e.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(s.dir, p)
+		rel = filepath.ToSlash(rel)
+		if e.IsDir() {
+			folders[rel] = true
+		} else if isNoteFile(e.Name()) {
+			files[rel] = true
+		}
+		return nil
+	})
+	return
+}
+
+// syncRun: one sync pass.
+type syncRun struct {
+	s       *store
+	d       *dav
+	ctx     context.Context
+	remote  *listing
+	haveDir map[string]bool // remote folders known to exist (incl. created now)
+	changed bool            // local files changed → refresh the UI
+}
+
+// ensureDir creates the remote folder of rel's parent chain.
+func (r *syncRun) ensureDir(folder string) error {
+	if folder == "" || r.haveDir[folder] {
+		return nil
 	}
-	return out
+	if err := r.ensureDir(parent(folder)); err != nil {
+		return err
+	}
+	if err := r.d.mkcol(r.ctx, folder); err != nil {
+		return err
+	}
+	r.haveDir[folder] = true
+	return nil
 }
 
 // sync compares local files, server files and the state of the last sync:
 // changed on one side → copy to the other; deleted on one side and unchanged on the other → delete;
 // changed on both → the server version is kept as an extra “(conflict)” note.
+// Folders: files first, then folders – a folder is deleted only if nothing new is left in it.
 func (s *store) sync(ctx context.Context, d *dav) error {
 	remote, err := d.list(ctx)
 	if err != nil {
 		return err
 	}
+	r := &syncRun{s: s, d: d, ctx: ctx, remote: remote, haveDir: map[string]bool{}}
+	for f := range remote.folders {
+		r.haveDir[f] = true
+	}
 	s.mu.Lock()
-	names := s.localNames()
-	for n := range remote {
-		names[n] = true
+	files, _ := s.localTree()
+	for n := range remote.files {
+		files[n] = true
 	}
 	for n := range s.state.Files {
-		names[n] = true
+		files[n] = true
 	}
 	s.mu.Unlock()
-	changed := false
 	var errs []error
-	for name := range names {
+	for name := range files {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		c, err := s.syncOne(ctx, d, name, remote)
-		changed = changed || c
-		if err != nil {
+		if err := r.syncFile(name); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
+	}
+	if err := r.syncFolders(); err != nil {
+		errs = append(errs, err)
 	}
 	s.mu.Lock()
 	s.saveState()
 	s.mu.Unlock()
-	if changed {
+	if r.changed {
 		notify()
 	}
 	return errors.Join(errs...)
 }
 
-func (s *store) syncOne(ctx context.Context, d *dav, name string, remote map[string]remoteFile) (bool, error) {
+func (r *syncRun) syncFile(name string) error {
+	s, d, ctx := r.s, r.d, r.ctx
 	s.mu.Lock()
 	lh := s.localHash(name)
 	prev, known := s.state.Files[name]
 	s.mu.Unlock()
-	r, onServer := remote[name]
+	rf, onServer := r.remote.files[name]
 	local := lh != ""
 	localChanged := !known || lh != prev.Hash
-	remoteChanged := !known || r.etag != prev.ETag
+	remoteChanged := !known || rf.etag != prev.ETag
 
 	setState := func(etag, hash string) {
 		s.mu.Lock()
-		if etag == "" { // server sent no etag: take it from the next listing
-			etag = r.etag
+		if etag == "" { // server sent no etag: take it from the listing
+			etag = rf.etag
 		}
 		s.state.Files[name] = fileState{ETag: etag, Hash: hash}
-		s.mu.Unlock()
-	}
-	drop := func() {
-		s.mu.Lock()
-		delete(s.state.Files, name)
 		s.mu.Unlock()
 	}
 	upload := func(ifMatch string) error {
@@ -433,93 +673,215 @@ func (s *store) syncOne(ctx context.Context, d *dav, name string, remote map[str
 		if err != nil {
 			return err
 		}
+		if err := r.ensureDir(parent(name)); err != nil {
+			return err
+		}
 		etag, err := d.put(ctx, name, []byte(data), ifMatch)
 		if err != nil {
 			return err
 		}
 		if etag == "" { // ask again so the next sync doesn't see a remote change
-			if l, err := d.list(ctx); err == nil {
-				etag = l[name].etag
-			}
+			etag = r.etagOf(name)
 		}
+		r.remote.files[name] = remoteFile{etag: etag}
 		setState(etag, hashOf([]byte(data)))
 		return nil
 	}
 	// download writes the server version – unless the note was edited locally meanwhile.
-	download := func(as string) (bool, error) {
+	download := func(as string) error {
 		data, etag, err := d.get(ctx, name)
 		if err != nil {
-			return false, err
+			return err
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if as == name && s.localHash(name) != lh {
-			return false, nil // edited right now: next round
+			return nil // edited right now: next round
 		}
-		if err := writeAtomic(filepath.Join(s.dir, as), data); err != nil {
-			return false, err
+		p := s.abs(as)
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		if err := writeAtomic(p, data); err != nil {
+			return err
 		}
+		r.changed = true
 		if as == name {
 			if etag == "" {
-				etag = r.etag
+				etag = rf.etag
 			}
 			s.state.Files[name] = fileState{ETag: etag, Hash: hashOf(data)}
 		}
-		return true, nil
+		return nil
 	}
 
 	switch {
 	case local && onServer:
 		if !localChanged && !remoteChanged {
-			return false, nil
+			return nil
 		}
 		if !localChanged {
 			return download(name)
 		}
 		if !remoteChanged {
-			return false, upload(prev.ETag)
+			return upload(prev.ETag)
 		}
 		// Both changed (or first sync with a note of the same name on both sides).
 		data, etag, err := d.get(ctx, name)
 		if err != nil {
-			return false, err
+			return err
 		}
 		if hashOf(data) == lh { // same content
 			if etag == "" {
-				etag = r.etag
+				etag = rf.etag
 			}
 			setState(etag, lh)
-			return false, nil
+			return nil
 		}
 		s.mu.Lock()
-		ext := filepath.Ext(name)
-		conflict := s.uniqueName(strings.TrimSuffix(name, ext)+" (conflict "+time.Now().Format("2006-01-02 15-04")+")", ext, "")
-		err = writeAtomic(filepath.Join(s.dir, conflict), data)
+		dir := filepath.Dir(s.abs(name))
+		ext := path.Ext(name)
+		conflict := uniqueName(dir, strings.TrimSuffix(path.Base(name), ext)+" (conflict "+time.Now().Format("2006-01-02 15-04")+")", ext, "")
+		err = writeAtomic(filepath.Join(dir, conflict), data)
 		s.mu.Unlock()
 		if err != nil {
-			return false, err
+			return err
 		}
-		return true, upload(r.etag) // the conflict copy goes up as a new note next round
+		r.changed = true
+		return upload(rf.etag) // the conflict copy goes up as a new note next round
 	case local && !onServer:
 		if known && !localChanged { // deleted on the server
 			s.mu.Lock()
-			os.Remove(filepath.Join(s.dir, name))
+			os.Remove(s.abs(name))
 			delete(s.state.Files, name)
 			s.mu.Unlock()
-			return true, nil
+			r.changed = true
+			return nil
 		}
-		return false, upload("")
+		return upload("")
 	case !local && onServer:
 		if known && !remoteChanged { // deleted here
-			if err := d.remove(ctx, name, r.etag); err != nil {
-				return false, err
+			if err := d.remove(ctx, name, rf.etag); err != nil {
+				return err
 			}
-			drop()
-			return false, nil
+			delete(r.remote.files, name)
+			s.mu.Lock()
+			delete(s.state.Files, name)
+			s.mu.Unlock()
+			return nil
 		}
 		return download(name)
 	default:
-		drop()
-		return false, nil
+		s.mu.Lock()
+		delete(s.state.Files, name)
+		s.mu.Unlock()
+		return nil
 	}
+}
+
+func (r *syncRun) etagOf(name string) string {
+	if l, err := r.d.list(r.ctx); err == nil {
+		return l.files[name].etag
+	}
+	return ""
+}
+
+// under: does anything in set lie inside folder f?
+func under(set map[string]bool, f string) bool {
+	for p := range set {
+		if strings.HasPrefix(p, f+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *syncRun) syncFolders() error {
+	s := r.s
+	s.mu.Lock()
+	_, localDirs := s.localTree()
+	all := map[string]bool{}
+	for f := range localDirs {
+		all[f] = true
+	}
+	for f := range s.state.Folders {
+		all[f] = true
+	}
+	s.mu.Unlock()
+	for f := range r.remote.folders {
+		all[f] = true
+	}
+	for f := range r.haveDir {
+		all[f] = true
+	}
+	// Deepest first: children are gone before their parent is checked.
+	order := make([]string, 0, len(all))
+	for f := range all {
+		order = append(order, f)
+	}
+	sort.Slice(order, func(i, j int) bool {
+		di, dj := strings.Count(order[i], "/"), strings.Count(order[j], "/")
+		if di != dj {
+			return di > dj
+		}
+		return order[i] < order[j]
+	})
+	remoteFiles := map[string]bool{}
+	for f := range r.remote.files {
+		remoteFiles[f] = true
+	}
+	var errs []error
+	for _, f := range order {
+		s.mu.Lock()
+		known := s.state.Folders[f]
+		_, lerr := os.Stat(s.abs(f))
+		s.mu.Unlock()
+		local, remote := lerr == nil, r.haveDir[f]
+		switch {
+		case local && remote:
+			s.mu.Lock()
+			s.state.Folders[f] = true
+			s.mu.Unlock()
+		case local && !remote:
+			if known { // deleted on the server: remove here if nothing new is inside
+				s.mu.Lock()
+				err := os.Remove(s.abs(f)) // fails if not empty
+				s.mu.Unlock()
+				if err == nil {
+					r.changed = true
+					s.mu.Lock()
+					delete(s.state.Folders, f)
+					s.mu.Unlock()
+					continue
+				}
+			}
+			if err := r.ensureDir(f); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			s.mu.Lock()
+			s.state.Folders[f] = true
+			s.mu.Unlock()
+		case !local && remote:
+			if known && !under(remoteFiles, f) && !under(r.haveDir, f) { // deleted here, nothing new on the server
+				if err := r.d.removeFolder(r.ctx, f); err != nil {
+					errs = append(errs, err)
+					continue
+				}
+				delete(r.haveDir, f)
+				s.mu.Lock()
+				delete(s.state.Folders, f)
+				s.mu.Unlock()
+				continue
+			}
+			s.mu.Lock()
+			os.MkdirAll(s.abs(f), 0o700)
+			s.state.Folders[f] = true
+			s.mu.Unlock()
+			r.changed = true
+		default:
+			s.mu.Lock()
+			delete(s.state.Folders, f)
+			s.mu.Unlock()
+		}
+	}
+	return errors.Join(errs...)
 }

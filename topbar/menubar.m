@@ -409,6 +409,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
     }
     [self advNote:@"Turning a module on or off takes effect after a restart."];
 
+    section(@"Menu Bar");
+    row(@"RAM in",
+        [self segments:@[ @"%", @"GB" ] selected:[NSUserDefaults.standardUserDefaults boolForKey:kRamGBKey] ? 1 : 0 action:@selector(ramUnitChosen:)],
+        @"RAM display in the menu bar: percentage or gigabytes used");
+
     if (module_enabled(kModuleDockKey)) {
         section(@"Dock");
         row(@"File manager", [self fileManagerPopup], @"Always first in the dock and opens the folders from the dock");
@@ -498,7 +503,6 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
 
 
 - (void)addStatsSettings:(NSMenu *)menu {
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Menu Bar"]];
     [menu addItem:[self controlRow:@"Live"
                            control:[self switchFor:kLiveModeKey action:@selector(liveSwitched:) tag:0]
@@ -506,14 +510,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
                                    @"difference, or after one minute at the latest – saves energy."]];
     NSString *tips[3] = {@"CPU and GPU usage · Menu: temperatures and fans",
                          @"Memory used · Menu: most memory-hungry apps",
-                         @"Power draw in watts · Menu: battery and most energy-hungry apps"};
+                         @"Power draw in watts · Menu: battery and each app's share of the energy"};
     for (int i = 0; i < 3; i++)
         [menu addItem:[self controlRow:kShowNames[i]
                                control:[self switchFor:kShowKeys[i] action:@selector(showSwitched:) tag:i]
                                tooltip:[tips[i] stringByAppendingString:@" · Off: hidden and not measured"]]];
-    [menu addItem:[self controlRow:@"RAM in"
-                           control:[self segments:@[ @"%", @"GB" ] selected:[d boolForKey:kRamGBKey] ? 1 : 0 action:@selector(ramUnitChosen:)]
-                           tooltip:@"RAM display in the menu bar: percentage or gigabytes used"]];
     [menu addItem:NSMenuItem.separatorItem];
 }
 

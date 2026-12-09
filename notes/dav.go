@@ -110,24 +110,45 @@ type multistatus struct {
 	} `xml:"DAV: response"`
 }
 
-// list returns the note files of the folder (name → etag); creates the folder if missing.
-func (d *dav) list(ctx context.Context) (map[string]remoteFile, error) {
+// listing of the whole tree: relative paths ("a/b.md") → etag, and the folders ("a", "a/c").
+type listing struct {
+	files   map[string]remoteFile
+	folders map[string]bool
+}
+
+func (d *dav) folderURL(rel string) string {
+	if rel == "" {
+		return d.base.String()
+	}
+	return d.fileURL(rel + "/")
+}
+
+// list walks the folder tree with Depth 1 requests (Nextcloud refuses Depth infinity);
+// creates the base folder if missing.
+func (d *dav) list(ctx context.Context) (*listing, error) {
+	l := &listing{files: map[string]remoteFile{}, folders: map[string]bool{}}
+	queue := []string{""}
+	for len(queue) > 0 {
+		rel := queue[0]
+		queue = queue[1:]
+		sub, err := d.listOne(ctx, rel, l)
+		if err != nil {
+			return nil, err
+		}
+		queue = append(queue, sub...)
+	}
+	return l, nil
+}
+
+func (d *dav) listOne(ctx context.Context, rel string, l *listing) ([]string, error) {
 	body := []byte(`<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>`)
-	resp, err := d.do(ctx, "PROPFIND", d.base.String(), map[string]string{"Depth": "1", "Content-Type": "application/xml"}, body)
+	resp, err := d.do(ctx, "PROPFIND", d.folderURL(rel), map[string]string{"Depth": "1", "Content-Type": "application/xml"}, body)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		r, err := d.do(ctx, "MKCOL", d.base.String(), nil, nil)
-		if err != nil {
-			return nil, err
-		}
-		r.Body.Close()
-		if r.StatusCode != http.StatusCreated {
-			return nil, &httpError{r.StatusCode, "creating the folder"}
-		}
-		return map[string]remoteFile{}, nil
+	if resp.StatusCode == http.StatusNotFound && rel == "" {
+		return nil, d.mkcol(ctx, "")
 	}
 	if resp.StatusCode != http.StatusMultiStatus {
 		return nil, &httpError{resp.StatusCode, "listing"}
@@ -136,21 +157,56 @@ func (d *dav) list(ctx context.Context) (map[string]remoteFile, error) {
 	if err := xml.NewDecoder(io.LimitReader(resp.Body, 20<<20)).Decode(&ms); err != nil {
 		return nil, fmt.Errorf("notes: unreadable server answer: %w", err)
 	}
-	out := map[string]remoteFile{}
+	basePath := strings.TrimSuffix(d.base.Path, "/")
+	var sub []string
 	for _, r := range ms.Responses {
-		if r.Prop.Type.Collection != nil {
-			continue
-		}
 		p := r.Href
 		if u, err := url.Parse(r.Href); err == nil {
-			p = u.Path // already unescaped
+			p = u.Path // unescaped
 		}
-		name := path.Base(p)
-		if isNoteFile(name) {
-			out[name] = remoteFile{etag: r.Prop.ETag}
+		p = strings.TrimSuffix(p, "/")
+		if !strings.HasPrefix(p, basePath+"/") {
+			continue // the folder itself
+		}
+		child := strings.TrimPrefix(p, basePath+"/")
+		if child == rel || child == "" || !validRel(child) {
+			continue
+		}
+		if r.Prop.Type.Collection != nil {
+			if !l.folders[child] {
+				l.folders[child] = true
+				sub = append(sub, child)
+			}
+		} else if isNoteFile(path.Base(child)) {
+			l.files[child] = remoteFile{etag: r.Prop.ETag}
 		}
 	}
-	return out, nil
+	return sub, nil
+}
+
+// mkcol creates a folder; an existing one is fine.
+func (d *dav) mkcol(ctx context.Context, rel string) error {
+	r, err := d.do(ctx, "MKCOL", d.folderURL(rel), nil, nil)
+	if err != nil {
+		return err
+	}
+	r.Body.Close()
+	if r.StatusCode == http.StatusCreated || r.StatusCode == http.StatusMethodNotAllowed {
+		return nil
+	}
+	return &httpError{r.StatusCode, "creating a folder"}
+}
+
+func (d *dav) removeFolder(ctx context.Context, rel string) error {
+	resp, err := d.do(ctx, "DELETE", d.folderURL(rel), nil, nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode/100 == 2 {
+		return nil
+	}
+	return &httpError{resp.StatusCode, "deleting a folder"}
 }
 
 func (d *dav) get(ctx context.Context, name string) ([]byte, string, error) {

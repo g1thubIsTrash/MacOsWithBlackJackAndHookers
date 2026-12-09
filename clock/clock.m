@@ -18,7 +18,7 @@
 static NSString *const kURLKey = @"calendar.url";
 static NSString *const kUserKey = @"calendar.user";
 static NSString *const kKeychainService = @"local.topbar.caldav";
-static const CGFloat kMonthW = 266, kHeaderH = 30, kWeekdayH = 18, kCellH = 30;
+static const CGFloat kMonthW = 294, kHeaderH = 30, kWeekdayH = 18, kCellH = 30;
 
 // ---------- Keychain ----------
 
@@ -58,9 +58,42 @@ static NSString *str(const char *s) { return s ? @(s) : @""; }
 
 static NSDateFormatter *formatter(NSString *format) {
     NSDateFormatter *f = [NSDateFormatter new];
-    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US"];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     f.dateFormat = format;
     return f;
+}
+
+// Language and format of the date (menu bar, month view) – Advanced Settings.
+static NSString *const kDateLocaleKey = @"calendar.dateLocale"; // en_US, de_DE or system
+static NSString *const kDateFormatKey = @"calendar.dateFormat"; // date template, e.g. EEEMMMd
+
+static NSLocale *dateLocale(void) {
+    NSString *ident = [NSUserDefaults.standardUserDefaults stringForKey:kDateLocaleKey] ?: @"en_US";
+    return [ident isEqualToString:@"system"] ? NSLocale.currentLocale : [NSLocale localeWithLocaleIdentifier:ident];
+}
+
+static NSDateFormatter *templateFormatter(NSString *tmpl) {
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.locale = dateLocale();
+    [f setLocalizedDateFormatFromTemplate:tmpl];
+    return f;
+}
+
+static NSString *barTemplate(void) { return [NSUserDefaults.standardUserDefaults stringForKey:kDateFormatKey] ?: @"EEEMMMd"; }
+
+// Calendar colors chosen in Advanced Settings: calendar href → "#RRGGBB".
+static NSString *const kCalColorsKey = @"calendar.colors";
+
+static NSColor *hexColor(NSString *h) {
+    unsigned v = 0;
+    if (h.length == 7 && [[NSScanner scannerWithString:[h substringFromIndex:1]] scanHexInt:&v]) return rgb(v);
+    return nil;
+}
+
+static NSString *colorHex(NSColor *c) {
+    NSColor *s = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    return [NSString stringWithFormat:@"#%02X%02X%02X", (int)lround(s.redComponent * 255), (int)lround(s.greenComponent * 255),
+                                      (int)lround(s.blueComponent * 255)];
 }
 
 static NSCalendar *cal(void) { return NSCalendar.currentCalendar; } // week start of the user's region
@@ -88,6 +121,7 @@ NSMenuItem *clock_view_item(NSView *view) {
 @end
 
 static NSArray<CKOcc *> *query(NSDate *from, NSDate *to) {
+    NSDictionary *overrides = [NSUserDefaults.standardUserDefaults dictionaryForKey:kCalColorsKey];
     int n = 0;
     cal_event *e = calQuery((long long)from.timeIntervalSince1970, (long long)to.timeIntervalSince1970, &n);
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:n];
@@ -99,9 +133,10 @@ static NSArray<CKOcc *> *query(NSDate *from, NSDate *to) {
         o.recurring = e[i].recurring;
         o.writable = e[i].writable;
         o.color = rgb(e[i].color);
+        o.calHref = str(e[i].calHref);
+        if (overrides.count) o.color = hexColor(overrides[o.calHref]) ?: o.color;
         o.title = str(e[i].title).length ? str(e[i].title) : @"(No title)";
         o.location = str(e[i].location);
-        o.calHref = str(e[i].calHref);
         o.href = str(e[i].href);
         [out addObject:o];
     }
@@ -157,18 +192,37 @@ static void startCalendar(void) {
 
 @class CKController;
 
+// Marker of an event in a day cell. Vertical position = time of day (06:00 top, 22:00 bottom,
+// all-day in the middle). Single-day: timed = dot, all-day = square. Multi-day: a bar through
+// the cells; its ends are round where the event starts/ends at a clock time, square at day bounds.
+typedef NS_ENUM(NSInteger, CKMarkKind) { CKMarkDot, CKMarkSquare, CKMarkBarStart, CKMarkBarMid, CKMarkBarEnd };
+
+@interface CKMark : NSObject
+@property CKMarkKind kind;
+@property CGFloat y;       // 0…1 within the time range
+@property BOOL roundStart, roundEnd;
+@property(strong) NSColor *color;
+@property NSTimeInterval sort;
+@end
+@implementation CKMark
+@end
+
+static NSString *const kDoubleMonthKey = @"calendar.doubleMonth";
+
 @interface CKMonthView : NSView
-@property(strong) NSDate *month;    // first day of the shown month
+@property(strong) NSDate *month;    // first day of the (left) shown month
 @property(strong) NSDate *selected; // selected day (start)
+@property(nonatomic) BOOL twoMonths;
 @property(copy) void (^onSelect)(NSDate *day);
 @property(copy) void (^onMonth)(NSInteger delta); // 0 = today
+@property(copy) void (^onResize)(void);
 - (void)reload;
 @end
 
 @implementation CKMonthView {
-    NSDate *_gridStart;
-    NSDictionary<NSNumber *, NSArray<NSColor *> *> *_dots; // grid cell → event colors
-    NSButton *_prev, *_next, *_today;
+    NSDate *_gridStart[2];
+    NSDictionary<NSNumber *, NSArray<CKMark *> *> *_marks[2]; // grid cell → markers
+    NSButton *_prev, *_next, *_today, *_expand, *_collapseL, *_collapseR;
 }
 
 - (instancetype)init {
@@ -178,17 +232,33 @@ static void startCalendar(void) {
         _today = [self button:@"circle.fill" action:@selector(thisMonth)];
         _next = [self button:@"chevron.right" action:@selector(nextMonth)];
         _today.toolTip = @"Today";
-        CGFloat x = kMonthW - 14 - 3 * 22;
-        for (NSButton *b in @[ _prev, _today, _next ]) {
-            b.frame = NSMakeRect(x, 4, 22, 22);
-            x += 22;
-            [self addSubview:b];
-        }
+        _expand = [self button:@"rectangle.split.2x1" action:@selector(expand)];
+        _expand.toolTip = @"Show two months";
+        _collapseL = [self button:@"rectangle" action:@selector(collapseLeft)];
+        _collapseR = [self button:@"rectangle" action:@selector(collapseRight)];
+        _collapseL.toolTip = _collapseR.toolTip = @"Show one month";
+        for (NSButton *b in @[ _prev, _today, _next, _expand, _collapseL, _collapseR ]) [self addSubview:b];
+        self.twoMonths = [NSUserDefaults.standardUserDefaults boolForKey:kDoubleMonthKey];
     }
     return self;
 }
 
 - (BOOL)isFlipped { return YES; }
+
+- (void)setTwoMonths:(BOOL)two {
+    _twoMonths = two;
+    [self setFrameSize:NSMakeSize(kMonthW * (two ? 2 : 1), NSHeight(self.frame))];
+    CGFloat right = NSWidth(self.frame), x = right - 14 - 3 * 22;
+    for (NSButton *b in @[ _prev, _today, _next ]) {
+        b.frame = NSMakeRect(x, 4, 22, 22);
+        x += 22;
+    }
+    _expand.hidden = two;
+    _collapseL.hidden = _collapseR.hidden = !two;
+    _expand.frame = _collapseL.frame = NSMakeRect(8, 5, 20, 20);
+    _collapseR.frame = NSMakeRect(kMonthW + 8, 5, 20, 20);
+    self.needsDisplay = YES;
+}
 
 - (NSButton *)button:(NSString *)symbol action:(SEL)action {
     NSImage *img = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
@@ -204,90 +274,160 @@ static void startCalendar(void) {
 - (void)nextMonth { self.onMonth(1); }
 - (void)thisMonth { self.onMonth(0); }
 
-// Loads the event dots of the 6 shown weeks (one query to the store).
+- (void)toggle:(BOOL)two {
+    self.twoMonths = two;
+    [NSUserDefaults.standardUserDefaults setBool:two forKey:kDoubleMonthKey];
+    [self reload];
+    if (self.onResize) self.onResize();
+}
+// Expand: this month moves left, the next one takes its place.
+- (void)expand { [self toggle:YES]; }
+// Collapse keeps the month whose button was clicked.
+- (void)collapseLeft { [self toggle:NO]; }
+- (void)collapseRight {
+    _month = [cal() dateByAddingUnit:NSCalendarUnitMonth value:1 toDate:_month options:0];
+    [self toggle:NO];
+}
+
+- (NSDate *)monthOf:(NSInteger)p {
+    return p ? [cal() dateByAddingUnit:NSCalendarUnitMonth value:p toDate:_month options:0] : _month;
+}
+
+// Position within the shown time range: 06:00 = 0, 22:00 = 1.
+static CGFloat timeY(NSDate *d) {
+    NSDateComponents *c = [cal() components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:d];
+    return MAX(0, MIN(1, (c.hour + c.minute / 60.0 - 6) / 16.0));
+}
+
+static BOOL atMidnight(NSDate *d) { return [dayStart(d) isEqualToDate:d]; }
+
+// Loads the markers of the shown weeks (one query to the store).
 - (void)reload {
     NSCalendar *c = cal();
-    NSInteger weekday = [c component:NSCalendarUnitWeekday fromDate:_month];
-    NSInteger offset = (weekday - c.firstWeekday + 7) % 7;
-    _gridStart = addDays(_month, -offset);
-    NSDate *gridEnd = addDays(_gridStart, 42);
-    NSMutableDictionary<NSNumber *, NSMutableArray *> *dots = [NSMutableDictionary dictionary];
-    for (CKOcc *o in query(_gridStart, gridEnd)) {
-        // Mark every day the event touches (end is exclusive).
-        NSDate *last = [o.end compare:o.start] == NSOrderedDescending ? [o.end dateByAddingTimeInterval:-1] : o.start;
-        NSInteger from = MAX(0, [c components:NSCalendarUnitDay fromDate:_gridStart toDate:dayStart(o.start) options:0].day);
-        NSInteger to = MIN(41, [c components:NSCalendarUnitDay fromDate:_gridStart toDate:dayStart(last) options:0].day);
-        for (NSInteger i = from; i <= to; i++) {
-            NSMutableArray *a = dots[@(i)] ?: (dots[@(i)] = [NSMutableArray array]);
-            if (a.count < 3 && ![a containsObject:o.color]) [a addObject:o.color];
-        }
+    NSInteger panels = _twoMonths ? 2 : 1;
+    for (NSInteger p = 0; p < panels; p++) {
+        NSDate *m = [self monthOf:p];
+        NSInteger weekday = [c component:NSCalendarUnitWeekday fromDate:m];
+        _gridStart[p] = addDays(m, -((weekday - c.firstWeekday + 7) % 7));
     }
-    _dots = dots;
+    NSArray<CKOcc *> *occs = query(_gridStart[0], addDays(_gridStart[panels - 1], 42));
+    for (NSInteger p = 0; p < panels; p++) {
+        NSMutableDictionary<NSNumber *, NSMutableArray *> *marks = [NSMutableDictionary dictionary];
+        for (CKOcc *o in occs) {
+            NSDate *last = [o.end compare:o.start] == NSOrderedDescending ? [o.end dateByAddingTimeInterval:-1] : o.start;
+            NSInteger first = [c components:NSCalendarUnitDay fromDate:_gridStart[p] toDate:dayStart(o.start) options:0].day;
+            NSInteger end = [c components:NSCalendarUnitDay fromDate:_gridStart[p] toDate:dayStart(last) options:0].day;
+            BOOL allDay = o.allDay || (atMidnight(o.start) && atMidnight(o.end) && end > first);
+            CGFloat y = allDay ? 0.5 : timeY(o.start);
+            for (NSInteger i = MAX(0, first); i <= MIN(41, end); i++) {
+                CKMark *k = [CKMark new];
+                k.color = o.color;
+                k.y = y;
+                k.sort = allDay ? -1 : o.start.timeIntervalSince1970;
+                if (first == end) k.kind = allDay ? CKMarkSquare : CKMarkDot;
+                else k.kind = i == first ? CKMarkBarStart : i == end ? CKMarkBarEnd : CKMarkBarMid;
+                k.roundStart = !allDay && !atMidnight(o.start);
+                k.roundEnd = !allDay && !atMidnight(o.end);
+                NSMutableArray *a = marks[@(i)] ?: (marks[@(i)] = [NSMutableArray array]);
+                [a addObject:k];
+            }
+        }
+        for (NSMutableArray *a in marks.allValues)
+            [a sortUsingComparator:^NSComparisonResult(CKMark *x, CKMark *y) { return x.sort < y.sort ? NSOrderedAscending : x.sort > y.sort ? NSOrderedDescending : NSOrderedSame; }];
+        _marks[p] = marks;
+    }
     self.needsDisplay = YES;
 }
 
-- (NSRect)cellRect:(NSInteger)i {
+- (NSRect)cellRect:(NSInteger)i panel:(NSInteger)p {
     CGFloat w = (kMonthW - 28) / 7;
-    return NSMakeRect(14 + (i % 7) * w, kHeaderH + kWeekdayH + (i / 7) * kCellH, w, kCellH);
+    return NSMakeRect(p * kMonthW + 14 + (i % 7) * w, kHeaderH + kWeekdayH + (i / 7) * kCellH, w, kCellH);
+}
+
+// Number slightly left of the cell center, markers in the column to its right.
+static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
+
+- (void)drawMarks:(NSArray<CKMark *> *)marks cell:(NSRect)r dim:(BOOL)dim {
+    CGFloat x0 = NSMidX(r) - kNumShift + 12, x1 = NSMaxX(r) - 1; // right of the today circle
+    NSUInteger n = marks.count;
+    // Few: side by side; many: closer together until they overlap.
+    CGFloat step = n <= 1 ? 0 : MIN(kMarkSize + 1, (x1 - x0 - kMarkSize) / (CGFloat)(n - 1));
+    CGFloat range = kCellH - 2 * kMarkTop - kMarkSize;
+    for (NSUInteger j = 0; j < n; j++) {
+        CKMark *k = marks[j];
+        [(dim ? [k.color colorWithAlphaComponent:0.4] : k.color) setFill];
+        CGFloat x = x0 + j * step, y = NSMinY(r) + kMarkTop + k.y * range;
+        NSRect m = NSMakeRect(x, y, kMarkSize, kMarkSize);
+        switch (k.kind) {
+        case CKMarkDot: [[NSBezierPath bezierPathWithOvalInRect:m] fill]; break;
+        case CKMarkSquare: NSRectFill(NSInsetRect(m, 0.25, 0.25)); break;
+        default: {
+            // Bar through the cell; the start/end day stops at the marker's own slot.
+            CGFloat a = k.kind == CKMarkBarStart ? x : NSMinX(r), b = k.kind == CKMarkBarEnd ? x + kMarkSize : NSMaxX(r);
+            BOOL ra = k.kind == CKMarkBarStart && k.roundStart, rb = k.kind == CKMarkBarEnd && k.roundEnd;
+            NSRect bar = NSMakeRect(a + (ra ? kMarkSize / 2 : 0), y, b - a - (ra ? kMarkSize / 2 : 0) - (rb ? kMarkSize / 2 : 0), kMarkSize);
+            NSRectFillUsingOperation(bar, NSCompositingOperationSourceOver);
+            if (ra) [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(a, y, kMarkSize, kMarkSize)] fill];
+            if (rb) [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(b - kMarkSize, y, kMarkSize, kMarkSize)] fill];
+        }
+        }
+    }
 }
 
 - (void)drawRect:(NSRect)dirty {
     NSCalendar *c = cal();
-    static NSDateFormatter *title;
-    if (!title) title = formatter(@"MMMM yyyy");
-    [[title stringFromDate:_month] drawAtPoint:NSMakePoint(14, 7)
-                                withAttributes:@{
-                                    NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
-                                    NSForegroundColorAttributeName : NSColor.labelColor
-                                }];
-    NSArray *symbols = formatter(@"").veryShortStandaloneWeekdaySymbols;
+    NSDateFormatter *title = templateFormatter(@"MMMMyyyy");
+    NSArray *symbols = templateFormatter(@"E").veryShortStandaloneWeekdaySymbols;
+    NSDictionary *ta = @{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
+                         NSForegroundColorAttributeName : NSColor.labelColor};
     NSDictionary *wa = @{NSFontAttributeName : [NSFont systemFontOfSize:10 weight:NSFontWeightMedium],
                          NSForegroundColorAttributeName : NSColor.secondaryLabelColor};
-    for (NSInteger i = 0; i < 7; i++) {
-        NSString *s = symbols[(c.firstWeekday - 1 + i) % 7];
-        NSRect r = [self cellRect:i];
-        CGFloat sw = [s sizeWithAttributes:wa].width;
-        [s drawAtPoint:NSMakePoint(NSMidX(r) - sw / 2, kHeaderH + 2) withAttributes:wa];
-    }
     NSDate *today = dayStart(NSDate.date);
-    NSInteger month = [c component:NSCalendarUnitMonth fromDate:_month];
     NSFont *df = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
-    for (NSInteger i = 0; i < 42; i++) {
-        NSDate *day = addDays(_gridStart, i);
-        NSRect r = [self cellRect:i];
-        BOOL isToday = [day isEqualToDate:today], isSel = [day isEqualToDate:_selected];
-        BOOL inMonth = [c component:NSCalendarUnitMonth fromDate:day] == month;
-        NSRect circle = NSMakeRect(NSMidX(r) - 12, NSMinY(r) + 1, 24, 22);
-        if (isToday) {
-            [NSColor.controlAccentColor setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:circle xRadius:11 yRadius:11] fill];
-        } else if (isSel) {
-            [[NSColor.labelColor colorWithAlphaComponent:0.12] setFill];
-            [[NSBezierPath bezierPathWithRoundedRect:circle xRadius:11 yRadius:11] fill];
+    NSFont *dfb = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold];
+    for (NSInteger p = 0; p < (_twoMonths ? 2 : 1); p++) {
+        NSDate *m = [self monthOf:p];
+        [[title stringFromDate:m] drawAtPoint:NSMakePoint(p * kMonthW + 32, 7) withAttributes:ta];
+        for (NSInteger i = 0; i < 7; i++) {
+            NSString *s = symbols[(c.firstWeekday - 1 + i) % 7];
+            NSRect r = [self cellRect:i panel:p];
+            CGFloat sw = [s sizeWithAttributes:wa].width;
+            [s drawAtPoint:NSMakePoint(NSMidX(r) - kNumShift - sw / 2, kHeaderH + 2) withAttributes:wa];
         }
-        NSColor *fg = isToday ? NSColor.whiteColor : inMonth ? NSColor.labelColor : NSColor.tertiaryLabelColor;
-        NSString *s = [NSString stringWithFormat:@"%ld", (long)[c component:NSCalendarUnitDay fromDate:day]];
-        NSDictionary *a = @{NSFontAttributeName : isToday || isSel ? [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightSemibold] : df,
-                            NSForegroundColorAttributeName : fg};
-        NSSize sz = [s sizeWithAttributes:a];
-        [s drawAtPoint:NSMakePoint(NSMidX(r) - sz.width / 2, NSMinY(r) + 4) withAttributes:a];
-        NSArray<NSColor *> *colors = _dots[@(i)];
-        CGFloat x = NSMidX(r) - (colors.count * 6 - 2) / 2.0;
-        for (NSColor *col in colors) {
-            [(inMonth ? col : [col colorWithAlphaComponent:0.4]) setFill];
-            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x, NSMinY(r) + 24, 4, 4)] fill];
-            x += 6;
+        NSInteger month = [c component:NSCalendarUnitMonth fromDate:m];
+        for (NSInteger i = 0; i < 42; i++) {
+            NSDate *day = addDays(_gridStart[p], i);
+            NSRect r = [self cellRect:i panel:p];
+            BOOL isToday = [day isEqualToDate:today], isSel = [day isEqualToDate:_selected];
+            BOOL inMonth = [c component:NSCalendarUnitMonth fromDate:day] == month;
+            [self drawMarks:_marks[p][@(i)] cell:r dim:!inMonth]; // bars behind the number
+            CGFloat cx = NSMidX(r) - kNumShift;
+            NSRect circle = NSMakeRect(cx - 11, NSMinY(r) + 4, 22, 22);
+            if (isToday || isSel) {
+                [(isToday ? NSColor.controlAccentColor : [NSColor.labelColor colorWithAlphaComponent:0.12]) setFill];
+                [[NSBezierPath bezierPathWithOvalInRect:circle] fill];
+            }
+            NSColor *fg = isToday ? NSColor.whiteColor : inMonth ? NSColor.labelColor : NSColor.tertiaryLabelColor;
+            NSString *s = [NSString stringWithFormat:@"%ld", (long)[c component:NSCalendarUnitDay fromDate:day]];
+            NSDictionary *a = @{NSFontAttributeName : isToday || isSel ? dfb : df, NSForegroundColorAttributeName : fg};
+            NSSize sz = [s sizeWithAttributes:a];
+            [s drawAtPoint:NSMakePoint(cx - sz.width / 2, NSMidY(circle) - sz.height / 2) withAttributes:a];
         }
+    }
+    if (_twoMonths) { // thin divider between the months
+        [[NSColor.separatorColor colorWithAlphaComponent:0.5] setFill];
+        NSRectFill(NSMakeRect(kMonthW, kHeaderH, 1, NSHeight(self.bounds) - kHeaderH - 6));
     }
 }
 
 - (void)mouseUp:(NSEvent *)e {
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil];
-    for (NSInteger i = 0; i < 42; i++)
-        if (NSPointInRect(p, [self cellRect:i])) {
-            self.onSelect(addDays(_gridStart, i));
-            return;
-        }
+    for (NSInteger panel = 0; panel < (_twoMonths ? 2 : 1); panel++)
+        for (NSInteger i = 0; i < 42; i++)
+            if (NSPointInRect(p, [self cellRect:i panel:panel])) {
+                self.onSelect(addDays(_gridStart[panel], i));
+                return;
+            }
 }
 @end
 
@@ -720,14 +860,14 @@ static CKSubsPanel *openSubsPanel;
     NSMenu *_menu;          // open menu
     CKMonthView *_monthView;
     NSDate *_selected;
+    NSMenuItem *_monthItem;
     NSDateFormatter *_barFormat, *_dayFormat, *_timeFormat;
 }
 
 - (void)start {
     _calendar = module_enabled(kModuleCalendarKey);
     _timer = module_enabled(kModuleTimerKey);
-    _barFormat = formatter(@"EEE, MMM d");
-    _dayFormat = formatter(@"EEEE, MMM d");
+    [self loadFormats];
     _timeFormat = formatter(@"HH:mm");
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _item.autosaveName = @"tbx.date";
@@ -752,6 +892,38 @@ static CKSubsPanel *openSubsPanel;
 }
 
 - (void)didWake { calSync(0); }
+
+- (void)colorChosen:(NSColorWell *)w {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *m = [[d dictionaryForKey:kCalColorsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
+    m[w.identifier] = colorHex(w.color);
+    [d setObject:m forKey:kCalColorsKey];
+    [self changed:nil];
+}
+
+- (void)resetColors {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:kCalColorsKey];
+    [self changed:nil];
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil];
+}
+
+- (void)dateLocaleChosen:(NSPopUpButton *)b {
+    [NSUserDefaults.standardUserDefaults setObject:b.selectedItem.representedObject forKey:kDateLocaleKey];
+    [self loadFormats];
+    [self updateTitle];
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil]; // format examples
+}
+
+- (void)dateFormatChosen:(NSPopUpButton *)b {
+    [NSUserDefaults.standardUserDefaults setObject:b.selectedItem.representedObject forKey:kDateFormatKey];
+    [self loadFormats];
+    [self updateTitle];
+}
+
+- (void)loadFormats {
+    _barFormat = templateFormatter(barTemplate());
+    _dayFormat = templateFormatter(@"EEEEMMMd");
+}
 
 - (void)updateTitle {
     _barFormat.timeZone = _dayFormat.timeZone = _timeFormat.timeZone = NSTimeZone.localTimeZone;
@@ -797,8 +969,10 @@ static CKSubsPanel *openSubsPanel;
         _monthView.month = [cal() dateFromComponents:[cal() components:NSCalendarUnitYear | NSCalendarUnitMonth fromDate:_selected]];
         _monthView.onSelect = ^(NSDate *day) { [weakSelf select:day]; };
         _monthView.onMonth = ^(NSInteger delta) { [weakSelf moveMonth:delta]; };
+        _monthView.onResize = ^{ [weakSelf monthResized]; };
         [_monthView reload];
-        [menu addItem:clock_view_item(_monthView)];
+        _monthItem = clock_view_item(_monthView);
+        [menu addItem:_monthItem];
     }
     [self fillMenu];
     return menu;
@@ -871,12 +1045,20 @@ static CKSubsPanel *openSubsPanel;
     return it;
 }
 
+// Single ↔ double month view: the menu adopts the new width.
+- (void)monthResized {
+    _monthItem.view = nil;
+    _monthItem.view = _monthView;
+    [_menu itemChanged:_monthItem];
+}
+
 - (void)select:(NSDate *)day {
     _selected = day;
     _monthView.selected = day;
     NSDateComponents *m = [cal() components:NSCalendarUnitYear | NSCalendarUnitMonth fromDate:day];
     NSDate *month = [cal() dateFromComponents:m];
-    if (![month isEqualToDate:_monthView.month]) {
+    NSDate *second = [cal() dateByAddingUnit:NSCalendarUnitMonth value:1 toDate:_monthView.month options:0];
+    if (![month isEqualToDate:_monthView.month] && !(_monthView.twoMonths && [month isEqualToDate:second])) {
         _monthView.month = month;
         [_monthView reload];
     }
@@ -981,6 +1163,49 @@ void clock_add_settings(SettingsSection section, SettingsRow row) {
         row(@"Subscriptions",
             settingsButton(n ? [NSString stringWithFormat:@"%lu – Edit…", (unsigned long)n] : @"Add…", @selector(subscriptions)),
             @"Read-only calendars from a URL, e.g. public holidays");
+
+        // Colors per calendar (main account and subscriptions).
+        int cn = 0;
+        cal_info *ci = calCalendars(&cn);
+        NSDictionary *overrides = [NSUserDefaults.standardUserDefaults dictionaryForKey:kCalColorsKey];
+        for (int i = 0; i < cn; i++) {
+            NSString *href = str(ci[i].href), *name = str(ci[i].name);
+            NSColorWell *w = [NSColorWell colorWellWithStyle:NSColorWellStyleMinimal];
+            w.color = hexColor(overrides[href]) ?: rgb(ci[i].color);
+            w.identifier = href;
+            w.target = controller;
+            w.action = @selector(colorChosen:);
+            [w.widthAnchor constraintEqualToConstant:44].active = YES;
+            [w.heightAnchor constraintEqualToConstant:22].active = YES;
+            row(name.length > 22 ? [[name substringToIndex:21] stringByAppendingString:@"…"] : name, w,
+                [NSString stringWithFormat:@"Color of the events of “%@”", name]);
+        }
+        cal_free_infos(ci, cn);
+        if (overrides.count) row(@"", settingsButton(@"Server Colors", @selector(resetColors)), @"Use the colors from the server again");
+
+        section(@"Date");
+        NSPopUpButton *lang = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        NSString *cur = [NSUserDefaults.standardUserDefaults stringForKey:kDateLocaleKey] ?: @"en_US";
+        for (NSArray *l in @[ @[ @"en_US", @"English" ], @[ @"de_DE", @"Deutsch" ], @[ @"system", @"System language" ] ]) {
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:l[1] action:nil keyEquivalent:@""];
+            it.representedObject = l[0];
+            [lang.menu addItem:it];
+            if ([l[0] isEqualToString:cur]) [lang selectItem:it];
+        }
+        lang.target = controller;
+        lang.action = @selector(dateLocaleChosen:);
+        row(@"Language", lang, @"Language of the date in the menu bar and the month view");
+        NSPopUpButton *fmt = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+        NSString *curFmt = barTemplate();
+        for (NSString *t in @[ @"EEEMMMd", @"EEEEMMMMd", @"EEEdMMM", @"EEEdM", @"EEEdMyyyy", @"dMMM", @"dM", @"EEE" ]) {
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[templateFormatter(t) stringFromDate:NSDate.date] action:nil keyEquivalent:@""];
+            it.representedObject = t;
+            [fmt.menu addItem:it];
+            if ([t isEqualToString:curFmt]) [fmt selectItem:it];
+        }
+        fmt.target = controller;
+        fmt.action = @selector(dateFormatChosen:);
+        row(@"Format", fmt, @"How the date looks in the menu bar (order and separators follow the language)");
     }
     if (module_enabled(kModuleTimerKey)) timer_add_settings(section, row);
 }

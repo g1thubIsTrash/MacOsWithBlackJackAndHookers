@@ -73,9 +73,10 @@ On first launch macOS asks for:
 ## Usage
 
 Right-clicking any of the stats in the menu bar (or the date) opens the settings:
-which values are shown, RAM in % or GB, dock position, mode and theme.
-“Advanced Settings…” opens a window with the modules and their settings: dock file manager and shortcut,
-calendar account and subscriptions, wake lead and timer presets, notes sync.
+which values are shown, dock position, mode and theme.
+“Advanced Settings…” opens a window with the modules and their settings: RAM in % or GB, dock file manager
+and shortcut, calendar account, subscriptions and colors, language and format of the date (English, German,
+system), wake lead and timer presets, notes servers.
 
 **Energy menu:** each app's share of the energy all apps use for CPU and GPU (display, Wi-Fi, SSD and
 memory belong to no app), plus the battery charge in Wh.
@@ -85,6 +86,10 @@ date “Never” and turn off the weekday, the app shows weekday and date instea
 month view and events, below them timers and alarms. Set up the account via “Set Up Calendar Account…”:
 server address (e.g. `https://cloud.example.com`), user name and an app password.
 Recurring events are shown, but changed only on the server.
+In the month view, the marks right of each day show its events: dots for events with a time, squares for
+all-day events, placed by time of day (06:00 at the top, 22:00 at the bottom, all-day in the middle).
+Events over several days are drawn as a bar – round ends at a clock time, square ends at day bounds.
+The icon left of the month name shows two months side by side.
 Under Advanced Settings → Subscriptions you can add read-only calendars from a URL (`webcal://` or `.ics`),
 e.g. public holidays (one click for Germany). New events always go to the main account.
 
@@ -94,10 +99,14 @@ and rings on time. With the lid closed, the helper keeps the Mac awake while it 
 macOS goes straight back to sleep without sound). On the lock screen, press the power/Touch ID key
 (display off) or close the lid to stop it without unlocking. The quick timer buttons can be changed under Advanced Settings → Timer presets.
 
-**Notes:** click the note icon in the menu bar. The first line of a note is its title, it saves while you
-type. ⌘N creates a note, the trash icon deletes (click twice). Under Advanced Settings → WebDAV sync you can
-connect a server: for Nextcloud the server address is enough, the notes then live in the “Notes” folder
-and show up in the Nextcloud Notes app. Changed on both sides → both versions are kept.
+**Notes:** click the scroll icon in the menu bar. Left: notes in folders (drag notes and folders to
+move them, double-click a folder to rename it), right: the editor. The first line of a note is its title,
+it saves while you type. `+` creates a note, the folder icon a folder, the trash icon deletes (click twice).
+The checklist button turns a note into a to-do list (like Google Keep): Enter adds an item, checked items
+move to the bottom. Stored as Markdown (`- [ ]` / `- [x]`).
+At the top you switch between “On this Mac” and WebDAV servers (add, edit, remove – also in Advanced
+Settings). For Nextcloud the server address is enough: the notes live in the “Notes” folder and show up in
+the Nextcloud Notes app. Each server keeps its own notes; changed on both sides → both versions are kept.
 
 ## Contributing
 
