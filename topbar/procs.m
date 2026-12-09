@@ -233,6 +233,12 @@ void procs_sample(void) {
 
 BOOL procs_energy_ready(void) { return energyReady; }
 
+double procs_total_watts(void) {
+    double w = 0;
+    for (TBProc *g in groups) w += g.watts;
+    return w;
+}
+
 NSArray<TBProc *> *procs_top(TBProcSort sort, NSUInteger n) {
     NSArray *sorted = [groups sortedArrayUsingComparator:^NSComparisonResult(TBProc *a, TBProc *b) {
       double x = sort == TBProcSortEnergy ? a.watts : a.memoryBytes;

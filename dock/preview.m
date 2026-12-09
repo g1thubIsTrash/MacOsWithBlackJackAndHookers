@@ -307,6 +307,9 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     }
     [_panel setFrame:dock_popup_frame(_anchor, size, _screen, 0) display:YES];
     [_panel orderFrontRegardless];
+    // The content loads asynchronously: if the mouse left the icon in the meantime, no exit
+    // event comes any more – close again unless the mouse is on the icon or the popup.
+    [self scheduleHide];
     _shownPid = app.processIdentifier;
 }
 

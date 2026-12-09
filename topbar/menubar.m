@@ -183,6 +183,8 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     NSTimer *_timer;
     NSDate *_lastSample;
     NSSegmentedControl *_fanSwitch;
+    TBRow *_otherRow, *_systemRow; // energy menu: rest of the apps, rest of the system
+    double _systemW;               // system power of the last measurement (W, < 0 = unknown)
     NSMapTable<NSStatusBarButton *, NSMenu *> *_menus; // detail menu per display
     NSArray<NSString *> *_shown;     // last drawn texts (CPU/GPU, RAM, power)
     NSArray<NSString *> *_values;    // last values from Go
@@ -203,6 +205,7 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     _wattWidth = [self width:@"8.8W" font:_largeFont];
 
     _lines = @[ @"…", @"…" ];
+    _systemW = -1;
     _rows = [NSMapTable strongToStrongObjectsMapTable];
     _menus = [NSMapTable strongToStrongObjectsMapTable];
     _shown = @[ @"", @"", @"" ];
@@ -646,6 +649,18 @@ static NSString *keyName(NSEvent *e) {
             [menu addItem:[self itemWithRow:r]];
             [rows addObject:r];
         }
+        if (kind == TBMenuPower) {
+            // The rest, so the menu adds up to the menu bar value: per-app values only cover
+            // CPU and GPU; display, memory, SSD, fans, Wi-Fi and conversion losses belong to no app.
+            _otherRow = [[TBRow alloc] initApp:NO];
+            _otherRow.label = @"Other apps";
+            _systemRow = [[TBRow alloc] initApp:NO];
+            _systemRow.label = @"System (display, memory, …)";
+            _systemRow.toolTip = @"Power that belongs to no app: display, memory, SSD, fans, Wi-Fi and power conversion";
+            [menu addItem:NSMenuItem.separatorItem];
+            [menu addItem:[self itemWithRow:_otherRow]];
+            [menu addItem:[self itemWithRow:_systemRow]];
+        }
     }
     [_rows setObject:rows forKey:menu];
 
@@ -725,6 +740,15 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
                       : [NSByteCountFormatter stringFromByteCount:(long long)p.memoryBytes
                                                        countStyle:NSByteCountFormatterCountStyleMemory];
         r.needsDisplay = YES;
+    }
+    if (kind == TBMenuPower) {
+        double apps = procs_total_watts(), topSum = 0;
+        for (TBProc *p in top) topSum += p.watts;
+        _otherRow.value = formatWatts(MAX(apps - topSum, 0));
+        _systemRow.value = formatWatts(MAX(_systemW - apps, 0));
+        _otherRow.enclosingMenuItem.hidden = waiting;
+        _systemRow.enclosingMenuItem.hidden = waiting || _systemW < 0;
+        _otherRow.needsDisplay = _systemRow.needsDisplay = YES;
     }
 }
 
@@ -929,6 +953,8 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     item.length = img.size.width + kItemPadding;
 }
 
+- (void)setSystemW:(double)w { _systemW = w; }
+
 - (void)updateLines:(NSArray<NSString *> *)lines {
     _lines = lines;
     if (_openMenu && _openMenu.identifier.integerValue != TBMenuTemps) {
@@ -961,11 +987,12 @@ int mb_shown(void) {
     return what;
 }
 
-void mb_update(const char **bar, const char **lines) {
+void mb_update(const char **bar, const char **lines, double systemW) {
     NSMutableArray *b = [NSMutableArray array], *l = [NSMutableArray array];
     for (int i = 0; i < MB_BAR_COLS; i++) [b addObject:@(bar[i])];
     for (int i = 0; i < MB_MENU_LINES; i++) [l addObject:@(lines[i])];
     dispatch_async(dispatch_get_main_queue(), ^{
+      [controller setSystemW:systemW];
       [controller updateBar:b];
       [controller updateLines:l];
     });

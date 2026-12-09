@@ -100,7 +100,7 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 	for i, s := range lines {
 		cLines[i] = C.CString(s)
 	}
-	C.mb_update(&cBar[0], &cLines[0]) // copies the strings synchronously
+	C.mb_update(&cBar[0], &cLines[0], m.systemW) // copies the strings synchronously
 	for _, p := range cBar {
 		C.free(unsafe.Pointer(p))
 	}

@@ -335,6 +335,9 @@ static BOOL isPartialDownload(NSURL *url) {
     // Place next to the icon (towards the screen center) and keep it on screen.
     [_panel setFrame:dock_popup_frame(_anchor, NSMakeSize(kW, height), _screen, 0) display:YES];
     [_panel orderFrontRegardless];
+    // The content loads asynchronously: if the mouse left the icon in the meantime, no exit
+    // event comes any more – close again unless the mouse is on the icon or the popup.
+    [self scheduleHide];
 }
 
 - (void)openInDorian:(id)sender {

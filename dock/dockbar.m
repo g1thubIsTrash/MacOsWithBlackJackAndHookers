@@ -1,7 +1,11 @@
 // Custom dock on every screen.
 //
-// - Contents: file manager │ pinned, non-running apps │ running apps │ pinned folders.
-//   The file manager (setting, default Dorian) is always leftmost or topmost.
+// - Contents: file manager │ pinned apps (running or not, fixed order) │ running apps that
+//   are not pinned │ pinned folders + System Settings. The file manager (setting, default
+//   Dorian) is always leftmost or topmost and shown as a plain folder. In “Linux” mode the
+//   folder section sits at the far right/bottom.
+// - Every app with a visible window gets an entry – also apps without a Dock icon of their
+//   own (menu bar apps, this app) and programs without a bundle (placeholder icon/name).
 //   On first launch the items are imported from the system Dock.
 // - Dragging: reorder icons, drag out of the dock = remove, drop apps/folders from the
 //   Finder = pin, drag files onto an app = open with it.
@@ -32,6 +36,7 @@ static NSString *const kAlwaysVisibleKey = @"dock.alwaysVisible";
 static NSString *const kSavedSystemDockKey = @"dock.savedSystemDock";
 static NSString *const kDragType = @"local.topbar.dockitem";
 static NSString *const kFinderID = @"com.apple.finder";
+static NSString *const kSettingsID = @"com.apple.systempreferences";
 // Settings (set in the menu bar's right-click menu, see topbar/menubar.m).
 static NSString *const kPositionKey = @"dock.position"; // bottom | left | right
 static NSString *const kModeKey = @"dock.mode";          // dock | linux
@@ -159,7 +164,9 @@ typedef NS_ENUM(NSInteger, DKKind) { DKKindApp, DKKindFolder, DKKindSeparator };
 @property(strong) NSImage *icon;
 @property(strong) NSRunningApplication *app; // nil = not running
 @property BOOL pinned;
-@property BOOL fixed; // file manager: always first, not movable
+@property BOOL fixed; // file manager, System Settings: fixed place, not movable
+@property BOOL windowOnly; // listed only because of a visible window (no Dock icon of its own): not pinnable
+@property BOOL tail;  // folder section (and its separator): in “Linux” mode at the far end
 @property(copy) NSString *badge;
 @property(strong) NSImage *styledIcon; // icon in the theme's style (Terminal), cached
 @property(copy) NSString *styledKey;
@@ -488,7 +495,7 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
     _dragStarted = NO;
 }
 - (void)mouseDragged:(NSEvent *)e {
-    if (_dragStarted || _item.kind == DKKindSeparator || _item.fixed) return;
+    if (_dragStarted || _item.kind == DKKindSeparator || _item.fixed || _item.windowOnly || !_item.url) return;
     if (hypot(e.locationInWindow.x - _downAt.x, e.locationInWindow.y - _downAt.y) < 4) return;
     _dragStarted = YES;
     [_owner beginDragOf:self event:e];
@@ -648,8 +655,9 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 @implementation DKController {
     NSMutableArray<DKDockWindow *> *_windows;
     NSArray<DKItem *> *_items;
-    NSMutableArray<NSString *> *_appOrder; // order of apps in the dock (pinned + running)
-    NSSet<NSString *> *_wasRunning;         // running apps at the last rebuild (detects newly launched ones)
+    NSMutableArray<NSString *> *_appOrder; // order of apps in the dock: pinned, then running ones
+    NSMutableArray<NSString *> *_runOrder; // running, unpinned apps in launch order
+    NSSet<NSNumber *> *_windowPids;         // apps without a Dock icon that currently show a window
     NSDictionary<NSString *, NSString *> *_badges;
     NSTimer *_hoverTimer, *_badgeTimer;
     dispatch_queue_t _badgeQueue;
@@ -697,6 +705,10 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     [wc addObserver:self selector:@selector(rebuild) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
     [wc addObserver:self selector:@selector(rebuild) name:NSWorkspaceDidTerminateApplicationNotification object:nil];
     [wc addObserver:self selector:@selector(activeAppChanged) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+    // After sleep or a Space switch the edge windows may lose their place in front – put them back.
+    [wc addObserver:self selector:@selector(layoutWindows) name:NSWorkspaceDidWakeNotification object:nil];
+    [wc addObserver:self selector:@selector(layoutWindows) name:NSWorkspaceScreensDidWakeNotification object:nil];
+    [wc addObserver:self selector:@selector(layoutWindows) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self
            selector:@selector(layoutWindows)
@@ -780,13 +792,48 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 - (DKItem *)appItem:(NSString *)path app:(NSRunningApplication *)app pinned:(BOOL)pinned {
     DKItem *it = [DKItem new];
     it.kind = DKKindApp;
-    it.url = [NSURL fileURLWithPath:path];
+    it.url = [path hasPrefix:@"/"] ? [NSURL fileURLWithPath:path] : nil; // "pid:123" = no file
     it.app = app;
     it.pinned = pinned;
-    it.badge = _badges[path];
-    it.icon = app.icon ?: [NSWorkspace.sharedWorkspace iconForFile:path];
-    it.name = app.localizedName ?: [NSFileManager.defaultManager displayNameAtPath:path].stringByDeletingPathExtension;
+    it.badge = it.url ? _badges[path] : nil;
+    // Never empty: fall back to a generic app icon and the process name or PID.
+    it.icon = app.icon ?: (it.url ? [NSWorkspace.sharedWorkspace iconForFile:path] : nil)
+                           ?: [NSWorkspace.sharedWorkspace iconForFile:@"/System/Library/CoreServices/CoreTypes.bundle"];
+    it.icon = it.icon ?: [NSImage imageNamed:NSImageNameApplicationIcon];
+    NSString *name = app.localizedName;
+    if (!name.length && it.url) name = [NSFileManager.defaultManager displayNameAtPath:path].stringByDeletingPathExtension;
+    if (!name.length && app) name = [NSString stringWithFormat:@"PID %d", app.processIdentifier];
+    it.name = name ?: @"?";
     return it;
+}
+
+// Apps without a Dock icon of their own (menu bar apps, agents, this app) that currently show
+// a normal window. Checked on activation, launch/quit and when a dock appears – no polling.
+static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps) {
+    NSMutableSet<NSNumber *> *candidates = [NSMutableSet set];
+    for (NSRunningApplication *ra in apps)
+        if (ra.activationPolicy != NSApplicationActivationPolicyRegular || !ra.bundleURL)
+            [candidates addObject:@(ra.processIdentifier)];
+    NSMutableSet<NSNumber *> *found = [NSMutableSet set];
+    if (!candidates.count) return found;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    for (NSDictionary *w in (__bridge NSArray *)list) {
+        NSNumber *pid = w[(id)kCGWindowOwnerPID];
+        if (![candidates containsObject:pid] || [w[(id)kCGWindowLayer] intValue] != 0) continue; // normal windows only
+        if ([w[(id)kCGWindowAlpha] doubleValue] <= 0) continue;
+        CGRect r;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
+        if (r.size.width < 80 || r.size.height < 60) continue; // tiny helper windows
+        [found addObject:pid];
+    }
+    if (list) CFRelease(list);
+    return found;
+}
+
+// Re-check the windows of apps without a Dock icon; rebuild only if something changed.
+- (void)refreshWindowApps {
+    NSSet *pids = pidsWithWindows(NSWorkspace.sharedWorkspace.runningApplications);
+    if (![pids isEqualToSet:_windowPids ?: [NSSet set]]) [self rebuild];
 }
 
 - (NSSet<NSString *> *)pinnedApps {
@@ -809,71 +856,81 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 - (void)rebuild {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSFileManager *fm = NSFileManager.defaultManager;
-    // The file manager has its fixed place at the front and doesn't appear in the other sections.
+    NSWorkspace *ws = NSWorkspace.sharedWorkspace;
+    // File manager and System Settings have fixed places and don't appear in the other sections.
     NSString *fmPath = dock_file_manager_path();
-    NSMutableArray<NSString *> *pinnedList = [[d stringArrayForKey:kPinnedAppsKey] ?: @[] mutableCopy];
-    [pinnedList removeObject:fmPath];
+    NSString *setPath = [ws URLForApplicationWithBundleIdentifier:kSettingsID].path.stringByStandardizingPath;
+    NSMutableArray<NSString *> *pinnedList = [NSMutableArray array];
+    for (NSString *p in [d stringArrayForKey:kPinnedAppsKey] ?: @[])
+        if (![p isEqualToString:fmPath] && ![p isEqualToString:setPath] && [fm fileExistsAtPath:p] && ![pinnedList containsObject:p])
+            [pinnedList addObject:p];
     NSSet<NSString *> *pinned = [NSSet setWithArray:pinnedList];
 
+    NSArray<NSRunningApplication *> *apps = ws.runningApplications;
+    _windowPids = pidsWithWindows(apps);
     NSMutableDictionary<NSString *, NSRunningApplication *> *running = [NSMutableDictionary dictionary];
     NSMutableArray<NSString *> *runningPaths = [NSMutableArray array];
-    NSRunningApplication *fmApp = nil;
-    for (NSRunningApplication *ra in NSWorkspace.sharedWorkspace.runningApplications) {
-        if (ra.activationPolicy != NSApplicationActivationPolicyRegular || !ra.bundleURL) continue;
-        NSString *path = ra.bundleURL.path.stringByStandardizingPath;
-        if ([path isEqualToString:fmPath]) fmApp = fmApp ?: ra;
-        if ([path isEqualToString:fmPath] || [ra.bundleIdentifier isEqualToString:kFinderID]) continue; // no Finder in the dock
+    NSMutableSet<NSString *> *windowOnly = [NSMutableSet set];
+    NSRunningApplication *fmApp = nil, *setApp = nil;
+    for (NSRunningApplication *ra in apps) {
+        BOOL regular = ra.activationPolicy == NSApplicationActivationPolicyRegular && ra.bundleURL;
+        BOOL hasWindow = [_windowPids containsObject:@(ra.processIdentifier)];
+        if (!regular && !hasWindow) continue;
+        NSString *path = (ra.bundleURL ?: ra.executableURL).path.stringByStandardizingPath
+                             ?: [NSString stringWithFormat:@"pid:%d", ra.processIdentifier];
+        if ([path isEqualToString:fmPath]) { fmApp = fmApp ?: ra; continue; }
+        if ([path isEqualToString:setPath]) { setApp = setApp ?: ra; continue; }
+        if ([ra.bundleIdentifier isEqualToString:kFinderID]) continue; // no Finder in the dock
+        if (running[path]) continue;
         running[path] = ra;
         [runningPaths addObject:path];
+        if (!regular) [windowOnly addObject:path];
     }
 
-    // Update the order: drop quit, unpinned apps; append new ones on the right.
-    if (!_appOrder) _appOrder = [pinnedList mutableCopy];
-    [_appOrder removeObject:fmPath];
-    for (NSString *p in [_appOrder copy])
-        if ((![pinned containsObject:p] && !running[p]) || ![fm fileExistsAtPath:p]) [_appOrder removeObject:p];
-    for (NSString *p in pinnedList)
-        if (![_appOrder containsObject:p] && [fm fileExistsAtPath:p]) [_appOrder addObject:p];
+    // Running, unpinned apps keep their launch order; newly launched ones go to the end.
+    if (!_runOrder) _runOrder = [NSMutableArray array];
+    for (NSString *p in [_runOrder copy])
+        if (!running[p] || [pinned containsObject:p]) [_runOrder removeObject:p];
     for (NSString *p in runningPaths)
-        if (![_appOrder containsObject:p]) [_appOrder addObject:p];
-
-    // Sections: pinned, non-running apps │ running apps │ folders.
-    // _appOrder follows this order so dragging/inserting hits the right positions.
-    // A just-launched app goes to the end of the running ones.
-    NSMutableArray<NSString *> *idle = [NSMutableArray array], *active = [NSMutableArray array], *started = [NSMutableArray array];
-    for (NSString *p in _appOrder) {
-        if (!running[p]) [idle addObject:p];
-        else if (_wasRunning && ![_wasRunning containsObject:p]) [started addObject:p];
-        else [active addObject:p];
-    }
-    [active addObjectsFromArray:started];
-    _appOrder = [[idle arrayByAddingObjectsFromArray:active] mutableCopy];
-    _wasRunning = [NSSet setWithArray:active];
+        if (![pinned containsObject:p] && ![_runOrder containsObject:p]) [_runOrder addObject:p];
+    // Same order as the item views, so dragging/inserting hits the right positions.
+    _appOrder = [[pinnedList arrayByAddingObjectsFromArray:_runOrder] mutableCopy];
 
     NSMutableArray<NSArray<DKItem *> *> *groups = [NSMutableArray array];
-    if ([fm fileExistsAtPath:fmPath]) {
+    if ([fm fileExistsAtPath:fmPath]) { // 1. file manager, always shown as a plain folder
         DKItem *it = [self appItem:fmPath app:fmApp pinned:YES];
         it.fixed = YES;
+        it.icon = [[NSImage imageNamed:NSImageNameFolder] copy];
         [groups addObject:@[ it ]];
     }
-    NSMutableArray<DKItem *> *group = [NSMutableArray array];
-    for (NSString *p in idle) [group addObject:[self appItem:p app:nil pinned:YES]];
+    NSMutableArray<DKItem *> *group = [NSMutableArray array]; // 2. pinned apps
+    for (NSString *p in pinnedList) [group addObject:[self appItem:p app:running[p] pinned:YES]];
     [groups addObject:group];
-    group = [NSMutableArray array];
-    for (NSString *p in active) [group addObject:[self appItem:p app:running[p] pinned:[pinned containsObject:p]]];
+    group = [NSMutableArray array]; // 3. running, not pinned
+    for (NSString *p in _runOrder) {
+        DKItem *it = [self appItem:p app:running[p] pinned:NO];
+        it.windowOnly = [windowOnly containsObject:p];
+        [group addObject:it];
+    }
     [groups addObject:group];
 
-    NSMutableArray<DKItem *> *folders = [NSMutableArray array];
+    NSMutableArray<DKItem *> *folders = [NSMutableArray array]; // 4. folders + System Settings
     for (NSString *p in [self folders]) {
         if (![fm fileExistsAtPath:p]) continue;
         DKItem *it = [DKItem new];
         it.kind = DKKindFolder;
         it.url = [NSURL fileURLWithPath:p];
         it.pinned = YES;
-        it.icon = [NSWorkspace.sharedWorkspace iconForFile:p];
+        it.icon = [ws iconForFile:p];
         it.name = [fm displayNameAtPath:p];
         [folders addObject:it];
     }
+    if (setPath) {
+        DKItem *it = [self appItem:setPath app:setApp pinned:YES];
+        it.fixed = YES;
+        [folders addObject:it];
+    }
+    for (DKItem *it in folders) it.tail = YES;
     [groups addObject:folders];
 
     // Join sections with separators, skip empty sections.
@@ -883,6 +940,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
         if (items.count) {
             DKItem *sep = [DKItem new];
             sep.kind = DKKindSeparator;
+            sep.tail = g.firstObject.tail;
             [items addObject:sep];
         }
         [items addObjectsFromArray:g];
@@ -1061,7 +1119,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     NSUInteger tasks = 0;
     for (DKItem *it in _items) {
         DKItemView *v = [[DKItemView alloc] initWithItem:it iconSize:kBarIcon owner:self];
-        v.wide = !vertical && it.kind == DKKindApp && it.app;
+        v.wide = !vertical && it.kind == DKKindApp && it.app && !it.pinned; // pinned apps stay icons
         if (v.wide) tasks++;
         else fixed += it.kind == DKKindSeparator ? kSepW : kBar;
         [views addObject:v];
@@ -1069,9 +1127,14 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     CGFloat avail = len - 8 - (vertical ? 0 : kClockW) - fixed;
     CGFloat taskW = tasks ? floor(MAX(kTaskMin, MIN(kTaskMax, avail / tasks))) : 0;
 
-    CGFloat pos = 4;
+    // Folder section at the far end (right before the clock, or at the bottom).
+    CGFloat tailLen = 0;
+    for (DKItemView *v in views)
+        if (v.item.tail) tailLen += v.item.kind == DKKindSeparator ? kSepW : kBar;
+    CGFloat pos = 4, tailStart = len - 4 - (vertical ? 0 : kClockW) - tailLen;
     for (DKItemView *v in views) {
         CGFloat along = v.wide ? taskW : v.item.kind == DKKindSeparator ? kSepW : kBar;
+        if (v.item.tail && pos < tailStart) pos = tailStart;
         if (vertical) {
             pos += along;
             v.frame = NSMakeRect(0, len - pos, kBar, along);
@@ -1092,6 +1155,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 
 // Taskbar: highlight the active app.
 - (void)activeAppChanged {
+    [self refreshWindowApps]; // a menu bar app may have opened a window
     if (!gLinux) return;
     for (DKDockWindow *w in _windows)
         for (DKItemView *v in [(DKContentView *)w.contentView itemViews]) v.needsDisplay = YES;
@@ -1143,8 +1207,16 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 }
 
 - (void)setWindow:(DKDockWindow *)w shown:(BOOL)shown {
-    if (w.shown == shown) return;
+    if (w.shown == shown) {
+        // Repair: marked as shown but no longer on screen (e.g. after sleep or a Space switch).
+        if (shown && !w.isVisible) {
+            [w orderFrontRegardless];
+            w.alphaValue = 1;
+        }
+        return;
+    }
     w.shown = shown;
+    if (shown) [self refreshWindowApps];
     [self updateBadgeTimer];
     [self updateMouseMonitor];
     if (shown) {
@@ -1184,7 +1256,12 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 
 - (void)toggleAlwaysVisible {
     _suppressed = NO;
+    if (!_dragItem) _holdWindow = nil; // leftover from an interrupted drag would keep the dock shown
     _alwaysVisible = !_alwaysVisible;
+    if (!_alwaysVisible) { // hide means hide: also close a preview/list that holds the dock open
+        preview_hide();
+        downloads_hide();
+    }
     [NSUserDefaults.standardUserDefaults setBool:_alwaysVisible forKey:kAlwaysVisibleKey];
     [self updateVisibility];
 }
@@ -1341,7 +1418,9 @@ static BOOL inputWithin(NSTimeInterval seconds) {
 
 - (void)itemClicked:(DKItemView *)v {
     DKItem *it = v.item;
-    if (it.kind == DKKindApp) {
+    if (it.kind == DKKindApp && (it.windowOnly || !it.url)) {
+        [it.app activateWithOptions:NSApplicationActivateAllWindows]; // no Dock icon: just bring its windows forward
+    } else if (it.kind == DKKindApp) {
         // Launches the app or brings it to the front (opens a window if none is open).
         NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
         cfg.activates = YES;
@@ -1372,7 +1451,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     __weak DKController *weakSelf = self;
     NSMenu *m = [NSMenu new];
     NSString *fmName = [NSFileManager.defaultManager displayNameAtPath:dock_file_manager_path()].stringByDeletingPathExtension;
-    if (it.kind == DKKindApp && !it.fixed) {
+    if (it.kind == DKKindApp && !it.fixed && !it.windowOnly && it.url) {
         [self addTo:m
               title:it.pinned ? @"Remove from Dock" : @"Keep in Dock"
              action:^{
@@ -1438,12 +1517,20 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     NSMutableArray *list = it.kind == DKKindApp ? _appOrder : [self folders];
     NSInteger from = [list indexOfObject:path];
     if (from == NSNotFound) return;
+    NSMutableSet *pinned = [[self pinnedApps] mutableCopy];
+    NSInteger pinnedCount = 0; // pinned apps come first in _appOrder
+    for (NSString *p in _appOrder) pinnedCount += [pinned containsObject:p];
     [list removeObjectAtIndex:from];
     if (from < index) index--;
-    [list insertObject:path atIndex:MIN(MAX(index, 0), (NSInteger)list.count)];
-    if (it.kind == DKKindApp)
-        [self savePinned:[self pinnedApps]];
-    else
+    index = MIN(MAX(index, 0), (NSInteger)list.count);
+    [list insertObject:path atIndex:index];
+    if (it.kind == DKKindApp) {
+        // Dropped into the pinned section → pinned; a running app dropped behind it → unpinned.
+        if (it.pinned) pinnedCount--;
+        if (index <= pinnedCount) [pinned addObject:path];
+        else if (it.app) [pinned removeObject:path];
+        [self savePinned:pinned];
+    } else
         [NSUserDefaults.standardUserDefaults setObject:list forKey:kPinnedOthersKey];
     [self rebuild];
 }
