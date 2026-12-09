@@ -161,8 +161,8 @@ func batteryLine(m C.tb_metrics) string {
 		return "No battery"
 	}
 	s := fmt.Sprintf("Battery: %d%%", int(m.batteryPct))
-	if m.batteryWh >= 0 && m.batteryFullWh > 0 {
-		s += fmt.Sprintf(" (%.1f of %.0f Wh)", float64(m.batteryWh), float64(m.batteryFullWh))
+	if m.batteryWh >= 0 {
+		s += fmt.Sprintf(" (%.1f Wh)", float64(m.batteryWh))
 	}
 	switch {
 	case m.charging != 0:

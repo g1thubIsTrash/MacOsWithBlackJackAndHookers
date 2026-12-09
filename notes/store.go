@@ -145,9 +145,12 @@ func (s *store) removeAccount(id string) {
 
 // ---------- Local ----------
 
-var checkLine = regexp.MustCompile(`^\s*[-*] \[([ xX])\]( |$)`)
+var (
+	checkLine = regexp.MustCompile(`^\s*[-*] \[([ xX])\]( |$)`)
+	listLine  = regexp.MustCompile(`^\s*[-*] `)
+)
 
-// preview: checklists "3/5 done", otherwise the text after the title line on one line.
+// preview: to-do lists "3/5 done", lists "4 items", otherwise the text after the title line.
 func preview(b []byte) string {
 	for !utf8.Valid(b) && len(b) > 0 {
 		b = b[:len(b)-1]
@@ -156,22 +159,31 @@ func preview(b []byte) string {
 	if len(lines) > 0 {
 		lines = lines[1:]
 	}
-	done, total, other := 0, 0, false
+	done, todos, items, other := 0, 0, 0, false
 	for _, l := range lines {
 		if strings.TrimSpace(l) == "" {
 			continue
 		}
 		if m := checkLine.FindStringSubmatch(l); m != nil {
-			total++
+			todos++
 			if m[1] != " " {
 				done++
 			}
+		} else if listLine.MatchString(l + " ") {
+			items++
 		} else {
 			other = true
 		}
 	}
-	if total > 0 && !other {
-		return fmt.Sprintf("%d/%d done", done, total)
+	switch {
+	case other:
+	case todos > 0 && items == 0:
+		return fmt.Sprintf("%d/%d done", done, todos)
+	case items > 0 && todos == 0:
+		if items == 1 {
+			return "1 item"
+		}
+		return fmt.Sprintf("%d items", items)
 	}
 	text := strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
 	if utf8.RuneCountInString(text) > 120 {
@@ -191,7 +203,7 @@ func readHead(p string, n int) []byte {
 	return b[:k]
 }
 
-// tree: folders first (by name), then notes (newest first).
+// tree: folders first, then notes, each alphabetical (the UI applies a custom order on top).
 func (s *store) tree() []*node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -226,12 +238,7 @@ func (s *store) walk(rel string) []*node {
 			Mod: fi.ModTime().Unix(), Preview: preview(readHead(filepath.Join(dir, name), 16<<10))})
 	}
 	sort.Slice(folders, func(i, j int) bool { return strings.ToLower(folders[i].Name) < strings.ToLower(folders[j].Name) })
-	sort.Slice(notes, func(i, j int) bool {
-		if notes[i].Mod != notes[j].Mod {
-			return notes[i].Mod > notes[j].Mod
-		}
-		return notes[i].Path < notes[j].Path
-	})
+	sort.Slice(notes, func(i, j int) bool { return strings.ToLower(notes[i].Name) < strings.ToLower(notes[j].Name) })
 	return append(folders, notes...)
 }
 

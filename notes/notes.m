@@ -106,73 +106,135 @@ static void configureSync(void) {
     notesConfigure((char *)cs(aid), (char *)cs(url), (char *)cs(a[@"user"]), (char *)cs(pass));
 }
 
-// ---------- Checklists (Markdown “- [ ] item” / “- [x] item”) ----------
+// ---------- Lists (Markdown “- [ ] item”, “- [x] item”, “- item”; two spaces per level) ----------
+
+typedef NS_ENUM(NSInteger, NTMode) { NTModeText, NTModeTodo, NTModeList };
 
 @interface NTItem : NSObject
 @property(copy) NSString *text;
 @property BOOL done;
+@property NSInteger level;
 @end
 @implementation NTItem
 @end
 
-static NSRegularExpression *checkRE(void) {
+static const NSInteger kMaxLevel = 5;
+
+static NSRegularExpression *todoRE(void) {
     static NSRegularExpression *re;
-    if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"^\\s*[-*] \\[([ xX])\\](?: |$)(.*)$" options:0 error:nil];
+    if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"^([ \\t]*)[-*] \\[([ xX])\\](?: |$)(.*)$" options:0 error:nil];
     return re;
 }
 
-// Parses a checklist note: title = first line, every non-empty line after it a checkbox line.
-// NO if it's a text note.
-static BOOL parseChecklist(NSString *text, NSString **title, NSMutableArray<NTItem *> *items) {
+static NSRegularExpression *bulletRE(void) {
+    static NSRegularExpression *re;
+    if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"^([ \\t]*)[-*•](?: |$)(.*)$" options:0 error:nil];
+    return re;
+}
+
+static NSInteger levelOf(NSString *indent) {
+    NSInteger w = 0;
+    for (NSUInteger i = 0; i < indent.length; i++) w += [indent characterAtIndex:i] == '\t' ? 2 : 1;
+    return MIN(w / 2, kMaxLevel);
+}
+
+// Levels must grow by at most one from item to item.
+static void normalizeLevels(NSArray<NTItem *> *items) {
+    NSInteger prev = -1;
+    for (NTItem *it in items) {
+        it.level = MAX(0, MIN(it.level, prev + 1));
+        prev = it.level;
+    }
+}
+
+// Mode of a note: to-do list or list if every non-empty line after the title is such a line.
+static NTMode parseNote(NSString *text, NSString **title, NSMutableArray<NTItem *> *items) {
     NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+    if (title) *title = lines.firstObject ?: @"";
+    NSUInteger todos = 0, bullets = 0;
+    NSMutableArray<NTItem *> *out = [NSMutableArray array];
     for (NSUInteger i = 1; i < lines.count; i++) {
         NSString *l = lines[i];
         if (![l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) continue;
-        NSTextCheckingResult *m = [checkRE() firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
-        if (!m) return NO;
+        NSRange all = NSMakeRange(0, l.length);
         NTItem *it = [NTItem new];
-        it.done = ![[l substringWithRange:[m rangeAtIndex:1]] isEqualToString:@" "];
-        it.text = [l substringWithRange:[m rangeAtIndex:2]];
-        [items addObject:it];
+        NSTextCheckingResult *m = [todoRE() firstMatchInString:l options:0 range:all];
+        if (m) {
+            todos++;
+            it.level = levelOf([l substringWithRange:[m rangeAtIndex:1]]);
+            it.done = ![[l substringWithRange:[m rangeAtIndex:2]] isEqualToString:@" "];
+            it.text = [l substringWithRange:[m rangeAtIndex:3]];
+        } else if ((m = [bulletRE() firstMatchInString:l options:0 range:all])) {
+            bullets++;
+            it.level = levelOf([l substringWithRange:[m rangeAtIndex:1]]);
+            it.text = [l substringWithRange:[m rangeAtIndex:2]];
+        } else {
+            return NTModeText;
+        }
+        [out addObject:it];
     }
-    if (title) *title = lines.firstObject ?: @"";
-    return items.count > 0;
+    if (!out.count || (todos && bullets)) return NTModeText;
+    normalizeLevels(out);
+    [items addObjectsFromArray:out];
+    return todos ? NTModeTodo : NTModeList;
 }
 
-static NSString *serializeChecklist(NSString *title, NSArray<NTItem *> *items) {
-    NSMutableString *s = [NSMutableString stringWithFormat:@"%@\n", title];
-    for (NTItem *it in items) [s appendFormat:@"- [%@] %@\n", it.done ? @"x" : @" ", it.text];
+static NSString *serializeList(NSString *title, NSArray<NTItem *> *items, NTMode mode) {
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@\n", title ?: @""];
+    for (NTItem *it in items) {
+        for (NSInteger k = 0; k < it.level; k++) [s appendString:@"  "];
+        if (mode == NTModeTodo) [s appendFormat:@"- [%@] %@\n", it.done ? @"x" : @" ", it.text ?: @""];
+        else [s appendFormat:@"- %@\n", it.text ?: @""];
+    }
     return s;
 }
 
-// Body lines of a text note become unchecked items (bullets removed).
-static NSString *textToChecklist(NSString *text) {
-    NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-    NSMutableArray *items = [NSMutableArray array];
-    for (NSUInteger i = 1; i < lines.count; i++) {
-        NSString *l = [lines[i] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-        if (!l.length) continue;
-        for (NSString *p in @[ @"- ", @"* ", @"• " ])
-            if ([l hasPrefix:p]) l = [l substringFromIndex:p.length];
-        NTItem *it = [NTItem new];
-        it.text = l;
-        [items addObject:it];
-    }
-    if (!items.count) [items addObject:[NTItem new]];
-    for (NTItem *it in items) if (!it.text) it.text = @"";
-    return serializeChecklist(lines.firstObject ?: @"", items);
-}
-
-static NSString *checklistToText(NSString *text) {
+// Converts a note to another mode; lines keep their indentation as levels.
+static NSString *convertNote(NSString *text, NTMode to) {
     NSString *title;
     NSMutableArray<NTItem *> *items = [NSMutableArray array];
-    if (!parseChecklist(text, &title, items)) return text;
-    NSMutableString *s = [NSMutableString stringWithFormat:@"%@\n", title];
-    for (NTItem *it in items) [s appendFormat:@"%@\n", it.text];
-    return s;
+    NTMode from = parseNote(text, &title, items);
+    if (from == to) return text;
+    if (from == NTModeText) {
+        NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
+        for (NSUInteger i = 1; i < lines.count; i++) {
+            NSString *l = lines[i];
+            NSString *body = [l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            if (!body.length) continue;
+            NTItem *it = [NTItem new];
+            it.level = levelOf([l substringToIndex:[l rangeOfString:body].location]);
+            NSRange all = NSMakeRange(0, l.length);
+            NSTextCheckingResult *m = [todoRE() firstMatchInString:l options:0 range:all];
+            if (m) {
+                it.done = ![[l substringWithRange:[m rangeAtIndex:2]] isEqualToString:@" "];
+                body = [l substringWithRange:[m rangeAtIndex:3]];
+            } else if ((m = [bulletRE() firstMatchInString:l options:0 range:all])) {
+                body = [l substringWithRange:[m rangeAtIndex:2]];
+            }
+            it.text = body;
+            [items addObject:it];
+        }
+        normalizeLevels(items);
+    }
+    if (to == NTModeText) {
+        NSMutableString *s = [NSMutableString stringWithFormat:@"%@\n", title];
+        for (NTItem *it in items) {
+            for (NSInteger k = 0; k < it.level; k++) [s appendString:@"  "];
+            [s appendFormat:@"%@\n", it.text];
+        }
+        return s;
+    }
+    if (!items.count) {
+        NTItem *it = [NTItem new];
+        it.text = @"";
+        [items addObject:it];
+    }
+    if (to == NTModeList)
+        for (NTItem *it in items) it.done = NO;
+    return serializeList(title, items, to);
 }
 
-// ---------- Checklist editor ----------
+// ---------- List editor ----------
 
 @interface NTFlipped : NSView
 @end
@@ -180,18 +242,44 @@ static NSString *checklistToText(NSString *text) {
 - (BOOL)isFlipped { return YES; }
 @end
 
-@interface NTChecklistView : NSView <NSTextFieldDelegate>
+// Drag handle of a list row: reports the drag to the editor (no pasteboard needed).
+@interface NTHandle : NSImageView
+@property NSInteger index;
+@property(copy) void (^dragged)(NTHandle *h, NSEvent *e, BOOL done);
+@end
+@implementation NTHandle
+- (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (void)mouseDown:(NSEvent *)e {
+    [NSCursor.closedHandCursor push];
+    while (YES) {
+        NSEvent *ev = [self.window nextEventMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp];
+        BOOL up = ev.type == NSEventTypeLeftMouseUp;
+        if (_dragged) _dragged(self, ev, up);
+        if (up) break;
+    }
+    [NSCursor pop];
+}
+@end
+
+@interface NTListView : NSView <NSTextFieldDelegate>
 @property(copy) void (^onChange)(void);
-- (void)setNoteText:(NSString *)text;
+@property(readonly) NTMode mode;
+- (void)setNoteText:(NSString *)text mode:(NTMode)mode;
 - (NSString *)noteText;
 - (void)focusTitle;
 @end
 
-@implementation NTChecklistView {
+static const NSInteger kTitleTag = -1, kAddTag = -2;
+
+@implementation NTListView {
     NSStackView *_stack;
     NSString *_title;
     NSMutableArray<NTItem *> *_items;
-    NSMutableDictionary<NSNumber *, NSTextField *> *_fields; // item index → field (-1 = title)
+    NSMutableDictionary<NSNumber *, NSTextField *> *_fields; // item index → field (title, add row)
+    NSMutableDictionary<NSNumber *, NSView *> *_rows;        // item index → row
+    NSMutableArray<NSNumber *> *_visible;                    // tags of the fields in display order
+    NSBox *_dropLine;                                        // insertion mark while dragging
     BOOL _showChecked;
 }
 
@@ -199,6 +287,8 @@ static NSString *checklistToText(NSString *text) {
     self = [super initWithFrame:f];
     _items = [NSMutableArray array];
     _fields = [NSMutableDictionary dictionary];
+    _rows = [NSMutableDictionary dictionary];
+    _visible = [NSMutableArray array];
     _showChecked = YES;
     NSScrollView *sv = [[NSScrollView alloc] initWithFrame:self.bounds];
     sv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
@@ -218,23 +308,39 @@ static NSString *checklistToText(NSString *text) {
         [doc.topAnchor constraintEqualToAnchor:sv.contentView.topAnchor],
         [doc.leadingAnchor constraintEqualToAnchor:sv.contentView.leadingAnchor],
         [_stack.topAnchor constraintEqualToAnchor:doc.topAnchor constant:12],
-        [_stack.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor constant:12],
+        [_stack.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor constant:8],
         [_stack.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor constant:-12],
         [_stack.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor constant:-12],
     ]];
     [self addSubview:sv];
+    _dropLine = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, 10, 2)];
+    _dropLine.boxType = NSBoxCustom;
+    _dropLine.borderWidth = 0;
+    _dropLine.fillColor = NSColor.controlAccentColor;
+    _dropLine.hidden = YES;
+    [doc addSubview:_dropLine];
     return self;
 }
 
-- (void)setNoteText:(NSString *)text {
+- (void)setNoteText:(NSString *)text mode:(NTMode)mode {
     NSString *title = @"";
     [_items removeAllObjects];
-    parseChecklist(text, &title, _items);
+    parseNote(text, &title, _items);
     _title = title;
+    _mode = mode;
     [self rebuild];
 }
 
-- (NSString *)noteText { return serializeChecklist(_title ?: @"", _items); }
+- (NSString *)noteText { return serializeList(_title, _items, _mode); }
+
+// End of the subtree of item i (exclusive).
+- (NSUInteger)subtreeEnd:(NSUInteger)i {
+    NSUInteger e = i + 1;
+    while (e < _items.count && _items[e].level > _items[i].level) e++;
+    return e;
+}
+
+- (BOOL)shownOpen:(NTItem *)it { return _mode == NTModeList || !it.done; }
 
 - (NSTextField *)field:(NSString *)value tag:(NSInteger)tag font:(NSFont *)font {
     NSTextField *f = [NSTextField textFieldWithString:value ?: @""];
@@ -249,7 +355,10 @@ static NSString *checklistToText(NSString *text) {
     f.usesSingleLineMode = NO;
     f.cell.wraps = YES;
     f.cell.scrollable = NO;
+    [f setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [f setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
     _fields[@(tag)] = f;
+    [_visible addObject:@(tag)];
     return f;
 }
 
@@ -260,11 +369,28 @@ static NSString *checklistToText(NSString *text) {
 
 - (NSView *)rowFor:(NSUInteger)i {
     NTItem *it = _items[i];
-    NSButton *cb = [NSButton checkboxWithTitle:@"" target:self action:@selector(toggle:)];
-    cb.tag = (NSInteger)i;
-    cb.state = it.done ? NSControlStateValueOn : NSControlStateValueOff;
+    NTHandle *h = [NTHandle new];
+    h.image = [NSImage imageWithSystemSymbolName:@"line.3.horizontal" accessibilityDescription:@"Move"];
+    h.contentTintColor = NSColor.tertiaryLabelColor;
+    h.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:9 weight:NSFontWeightRegular];
+    h.toolTip = @"Drag to move · ⌥⌘↑ ⌥⌘↓";
+    h.index = (NSInteger)i;
+    __weak NTListView *weakSelf = self;
+    h.dragged = ^(NTHandle *hh, NSEvent *e, BOOL done) { [weakSelf drag:hh event:e done:done]; };
+    [h.widthAnchor constraintEqualToConstant:12].active = YES;
+    NSView *mark;
+    if (_mode == NTModeTodo) {
+        NSButton *cb = [NSButton checkboxWithTitle:@"" target:self action:@selector(toggle:)];
+        cb.tag = (NSInteger)i;
+        cb.state = it.done ? NSControlStateValueOn : NSControlStateValueOff;
+        mark = cb;
+    } else {
+        NSTextField *dot = [NSTextField labelWithString:it.level % 2 ? @"◦" : @"•"];
+        dot.textColor = NSColor.secondaryLabelColor;
+        mark = dot;
+    }
     NSTextField *f = [self field:it.text tag:(NSInteger)i font:[NSFont systemFontOfSize:13]];
-    if (it.done) {
+    if (_mode == NTModeTodo && it.done) {
         f.textColor = NSColor.tertiaryLabelColor;
         f.attributedStringValue = [[NSAttributedString alloc]
             initWithString:it.text ?: @""
@@ -273,30 +399,37 @@ static NSString *checklistToText(NSString *text) {
                              NSFontAttributeName : [NSFont systemFontOfSize:13]}];
     }
     f.placeholderString = @"List item";
-    [f setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [f setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
-    NSStackView *row = [NSStackView stackViewWithViews:@[ cb, f ]];
+    NSView *indent = [NSView new];
+    [indent.widthAnchor constraintEqualToConstant:it.level * 20].active = YES;
+    NSStackView *row = [NSStackView stackViewWithViews:@[ h, indent, mark, f ]];
     row.alignment = NSLayoutAttributeFirstBaseline;
     row.spacing = 4;
+    [row setCustomSpacing:0 afterView:indent];
+    _rows[@(i)] = row;
     return row;
 }
 
 - (void)rebuild {
     for (NSView *v in _stack.arrangedSubviews.copy) [v removeFromSuperview];
     [_fields removeAllObjects];
-    NSTextField *title = [self field:_title tag:-1 font:[NSFont boldSystemFontOfSize:16]];
+    [_rows removeAllObjects];
+    [_visible removeAllObjects];
+    NSTextField *title = [self field:_title tag:kTitleTag font:[NSFont boldSystemFontOfSize:16]];
     title.placeholderString = @"Title";
     [self addFull:title];
     [_stack setCustomSpacing:10 afterView:title];
     NSUInteger checked = 0;
     for (NSUInteger i = 0; i < _items.count; i++) {
-        if (_items[i].done) checked++;
-        else [self addFull:[self rowFor:i]];
+        if ([self shownOpen:_items[i]]) [self addFull:[self rowFor:i]];
+        else checked++;
     }
-    NSButton *add = [NSButton buttonWithTitle:@"+ List item" target:self action:@selector(addItem)];
-    add.bordered = NO;
-    add.contentTintColor = NSColor.secondaryLabelColor;
-    [_stack addArrangedSubview:add];
+    NSTextField *add = [self field:@"" tag:kAddTag font:[NSFont systemFontOfSize:13]];
+    add.placeholderString = @"+ List item";
+    NSView *pad = [NSView new];
+    [pad.widthAnchor constraintEqualToConstant:_mode == NTModeTodo ? 36 : 28].active = YES;
+    NSStackView *addRow = [NSStackView stackViewWithViews:@[ pad, add ]];
+    addRow.alignment = NSLayoutAttributeFirstBaseline;
+    [self addFull:addRow];
     if (!checked) return;
     NSBox *line = [NSBox new];
     line.boxType = NSBoxSeparator;
@@ -310,7 +443,7 @@ static NSString *checklistToText(NSString *text) {
     [_stack addArrangedSubview:disc];
     if (_showChecked)
         for (NSUInteger i = 0; i < _items.count; i++)
-            if (_items[i].done) [self addFull:[self rowFor:i]];
+            if (![self shownOpen:_items[i]]) [self addFull:[self rowFor:i]];
 }
 
 - (void)changed {
@@ -318,46 +451,62 @@ static NSString *checklistToText(NSString *text) {
 }
 
 // Focus a field (after a rebuild: next run loop turn, the old field editor is gone by then).
-- (void)focus:(NSInteger)tag {
+// caret < 0 = end.
+- (void)focus:(NSInteger)tag caret:(NSInteger)caret {
     dispatch_async(dispatch_get_main_queue(), ^{
       NSTextField *f = self->_fields[@(tag)];
       if (!f || !f.window) return;
       [f.window makeFirstResponder:f];
-      f.currentEditor.selectedRange = NSMakeRange(f.stringValue.length, 0);
+      NSUInteger len = f.stringValue.length;
+      f.currentEditor.selectedRange = NSMakeRange(caret < 0 ? len : MIN((NSUInteger)caret, len), 0);
     });
 }
 
 - (void)focusTitle {
     dispatch_async(dispatch_get_main_queue(), ^{
-      NSTextField *f = self->_fields[@(-1)];
+      NSTextField *f = self->_fields[@(kTitleTag)];
       [f.window makeFirstResponder:f];
       [f selectText:nil];
     });
 }
 
-- (void)restructure:(NSInteger)focusTag {
+- (void)restructure:(NSInteger)focusTag caret:(NSInteger)caret {
+    normalizeLevels(_items);
     dispatch_async(dispatch_get_main_queue(), ^{
       [self rebuild];
-      [self focus:focusTag];
+      [self focus:focusTag caret:caret];
     });
     [self changed];
 }
 
+// Checking an item checks its sub-items; unchecking also unchecks the items above it.
 - (void)toggle:(NSButton *)cb {
-    if (cb.tag < 0 || cb.tag >= (NSInteger)_items.count) return;
-    _items[cb.tag].done = cb.state == NSControlStateValueOn;
+    NSUInteger i = (NSUInteger)cb.tag;
+    if (i >= _items.count) return;
+    BOOL done = cb.state == NSControlStateValueOn;
+    NSUInteger end = [self subtreeEnd:i];
+    for (NSUInteger k = i; k < end; k++) _items[k].done = done;
+    if (!done) {
+        NSInteger lvl = _items[i].level;
+        for (NSInteger k = (NSInteger)i - 1; k >= 0 && lvl > 0; k--)
+            if (_items[k].level < lvl) {
+                _items[k].done = NO;
+                lvl = _items[k].level;
+            }
+    }
     dispatch_async(dispatch_get_main_queue(), ^{ [self rebuild]; });
     [self changed];
 }
 
-- (void)addItem {
+// New item at the end of the open items.
+- (NSUInteger)appendOpen:(NSString *)text {
     NTItem *it = [NTItem new];
-    it.text = @"";
-    // after the last open item, so it shows at the end of the open list
+    it.text = text;
     NSUInteger at = _items.count;
-    while (at > 0 && _items[at - 1].done) at--;
+    if (_mode == NTModeTodo)
+        while (at > 0 && _items[at - 1].done) at--;
     [_items insertObject:it atIndex:at];
-    [self restructure:(NSInteger)at];
+    return at;
 }
 
 - (void)toggleChecked {
@@ -367,40 +516,157 @@ static NSString *checklistToText(NSString *text) {
 
 - (void)controlTextDidChange:(NSNotification *)n {
     NSTextField *f = n.object;
-    if (f.tag == -1) _title = f.stringValue;
-    else if (f.tag < (NSInteger)_items.count) _items[f.tag].text = f.stringValue;
+    if (f.tag == kTitleTag) _title = f.stringValue;
+    else if (f.tag == kAddTag) { // typing into “+ List item” creates the item
+        NSUInteger at = [self appendOpen:f.stringValue];
+        [self restructure:(NSInteger)at caret:-1];
+        return;
+    } else if (f.tag < (NSInteger)_items.count) _items[f.tag].text = f.stringValue;
     [self changed];
 }
 
-// Previous open item before index i (in display order), -1 = title.
-- (NSInteger)previousOpen:(NSInteger)i {
-    for (NSInteger k = i - 1; k >= 0; k--)
-        if (!_items[k].done) return k;
-    return -1;
+// ---------- Moving and indenting ----------
+
+// Moves the block [from, end) so it starts at model index `to` (an index outside the block).
+- (NSUInteger)moveBlock:(NSUInteger)from end:(NSUInteger)end to:(NSUInteger)to {
+    NSArray *block = [_items subarrayWithRange:NSMakeRange(from, end - from)];
+    [_items removeObjectsInRange:NSMakeRange(from, end - from)];
+    if (to > from) to -= end - from;
+    [_items insertObjects:block atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(to, block.count)]];
+    return to;
+}
+
+// Swaps item i (with its sub-items) with the previous/next sibling.
+- (void)moveItem:(NSInteger)i by:(NSInteger)dir caret:(NSInteger)caret {
+    NSUInteger end = [self subtreeEnd:(NSUInteger)i];
+    NSInteger lvl = _items[i].level;
+    if (dir < 0) {
+        NSInteger j = i - 1;
+        while (j >= 0 && _items[j].level > lvl) j--;
+        if (j < 0 || _items[j].level != lvl) return;
+        NSUInteger at = [self moveBlock:(NSUInteger)i end:end to:(NSUInteger)j];
+        [self restructure:(NSInteger)at caret:caret];
+    } else {
+        if (end >= _items.count || _items[end].level != lvl) return;
+        NSUInteger end2 = [self subtreeEnd:end];
+        NSUInteger at = [self moveBlock:(NSUInteger)i end:end to:end2];
+        [self restructure:(NSInteger)at caret:caret];
+    }
+}
+
+- (void)indent:(NSInteger)i by:(NSInteger)d caret:(NSInteger)caret {
+    NSUInteger end = [self subtreeEnd:(NSUInteger)i];
+    NSInteger lvl = _items[i].level;
+    if (d > 0 && (i == 0 || lvl > _items[i - 1].level || lvl >= kMaxLevel)) return; // needs an item above to go under
+    if (d < 0 && lvl == 0) return;
+    for (NSUInteger k = (NSUInteger)i; k < end; k++) _items[k].level += d;
+    [self restructure:i caret:caret];
+}
+
+// Drag via the handle: insertion line between rows, drop moves the item with its sub-items.
+- (void)drag:(NTHandle *)h event:(NSEvent *)e done:(BOOL)done {
+    NSUInteger i = (NSUInteger)h.index;
+    if (i >= _items.count) return;
+    NSView *doc = _stack.superview;
+    NSPoint p = [doc convertPoint:e.locationInWindow fromView:nil];
+    // rows of the same section (open or checked), in display order
+    BOOL open = [self shownOpen:_items[i]];
+    NSMutableArray<NSNumber *> *order = [NSMutableArray array];
+    for (NSUInteger k = 0; k < _items.count; k++)
+        if (_rows[@(k)] && [self shownOpen:_items[k]] == open) [order addObject:@(k)];
+    NSUInteger end = [self subtreeEnd:i];
+    // target: before the first row whose middle is below the mouse
+    NSInteger target = -1; // model index to insert before, -1 = after the last row of the section
+    CGFloat lineY = 0;
+    for (NSNumber *k in order) {
+        NSRect r = [doc convertRect:_rows[k].bounds fromView:_rows[k]];
+        lineY = NSMaxY(r);
+        if (p.y < NSMidY(r)) {
+            target = k.integerValue;
+            lineY = NSMinY(r);
+            break;
+        }
+    }
+    if (!done) {
+        _dropLine.frame = NSMakeRect(NSMinX(_stack.frame), lineY - 1, NSWidth(_stack.frame), 2);
+        _dropLine.hidden = NO;
+        return;
+    }
+    _dropLine.hidden = YES;
+    if (target >= (NSInteger)i && target <= (NSInteger)end) return; // onto itself
+    NSUInteger to = target < 0 ? [self subtreeEnd:[order.lastObject unsignedIntegerValue]] : (NSUInteger)target;
+    if (to >= i && to <= end) return;
+    NSInteger newLevel = target >= 0 ? _items[target].level : 0;
+    NSInteger delta = newLevel - _items[i].level;
+    for (NSUInteger k = i; k < end; k++) _items[k].level += delta;
+    NSUInteger at = [self moveBlock:i end:end to:to];
+    [self restructure:(NSInteger)at caret:-1];
+}
+
+// Neighbouring field in display order (title, items, “+ List item”, checked items).
+- (NSInteger)neighbour:(NSInteger)tag dir:(NSInteger)dir {
+    NSUInteger idx = [_visible indexOfObject:@(tag)];
+    if (idx == NSNotFound) return NSNotFound;
+    NSInteger n = (NSInteger)idx + dir;
+    return n >= 0 && n < (NSInteger)_visible.count ? _visible[n].integerValue : NSNotFound;
 }
 
 - (BOOL)control:(NSControl *)c textView:(NSTextView *)tv doCommandBySelector:(SEL)sel {
     NSInteger tag = c.tag;
-    if (sel == @selector(insertNewline:)) { // Enter: new item below
-        NTItem *it = [NTItem new];
-        it.text = @"";
-        NSUInteger at = tag < 0 ? 0 : (NSUInteger)tag + 1;
-        if (tag >= 0) it.done = NO;
-        if (tag < 0) { // from the title: to the first open item, or a new one
-            for (NSUInteger k = 0; k < _items.count; k++)
-                if (!_items[k].done) {
-                    [self focus:(NSInteger)k];
-                    return YES;
-                }
-        }
-        [_items insertObject:it atIndex:MIN(at, _items.count)];
-        [self restructure:(NSInteger)MIN(at, _items.count - 1)];
+    NSInteger caret = (NSInteger)tv.selectedRange.location;
+    BOOL item = tag >= 0 && tag < (NSInteger)_items.count;
+    NSEvent *ev = NSApp.currentEvent;
+    NSEventModifierFlags mods = ev.type == NSEventTypeKeyDown ? ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask : 0;
+    BOOL optCmd = (mods & NSEventModifierFlagOption) && (mods & NSEventModifierFlagCommand);
+    if (item && optCmd && (ev.keyCode == 126 || ev.keyCode == 125)) { // ⌥⌘↑ ⌥⌘↓: move
+        [self moveItem:tag by:ev.keyCode == 126 ? -1 : 1 caret:caret];
         return YES;
     }
-    if (sel == @selector(deleteBackward:) && tag >= 0 && tag < (NSInteger)_items.count && tv.string.length == 0) {
-        NSInteger prev = [self previousOpen:tag];
+    if (sel == @selector(moveUp:) || sel == @selector(moveDown:)) {
+        NSInteger n = [self neighbour:tag dir:sel == @selector(moveUp:) ? -1 : 1];
+        if (n != NSNotFound) [self focus:n caret:caret];
+        return YES;
+    }
+    if (sel == @selector(insertTab:) && item) {
+        [self indent:tag by:1 caret:caret];
+        return YES;
+    }
+    if (sel == @selector(insertBacktab:) && item) {
+        [self indent:tag by:-1 caret:caret];
+        return YES;
+    }
+    if (sel == @selector(insertNewline:)) { // Enter: new item below
+        if (tag == kTitleTag) {
+            NSInteger n = [self neighbour:tag dir:1];
+            if (n == kAddTag || n == NSNotFound) { // no items yet: start the first one
+                NSUInteger at = [self appendOpen:@""];
+                [self restructure:(NSInteger)at caret:0];
+            } else {
+                [self focus:n caret:-1];
+            }
+            return YES;
+        }
+        if (!item) return YES;
+        NSUInteger at = (NSUInteger)tag + 1;
+        if (_mode == NTModeTodo && _items[tag].done) { // from a checked item: a new open one at the end
+            at = [self appendOpen:@""];
+        } else {
+            NTItem *it = [NTItem new];
+            it.text = @"";
+            // first child if the item has children, otherwise a sibling
+            it.level = at < _items.count && _items[at].level > _items[tag].level ? _items[at].level : _items[tag].level;
+            [_items insertObject:it atIndex:at];
+        }
+        [self restructure:(NSInteger)at caret:0];
+        return YES;
+    }
+    if (sel == @selector(deleteBackward:) && item && tv.string.length == 0) {
+        NSInteger prev = [self neighbour:tag dir:-1];
+        NSUInteger end = [self subtreeEnd:(NSUInteger)tag];
+        for (NSUInteger k = (NSUInteger)tag + 1; k < end; k++) _items[k].level--; // children move up a level
         [_items removeObjectAtIndex:(NSUInteger)tag];
-        [self restructure:prev];
+        if (prev != NSNotFound && prev > tag) prev--;
+        [self restructure:prev == NSNotFound ? kTitleTag : prev caret:-1];
         return YES;
     }
     return NO;
@@ -422,7 +688,7 @@ static NTController *controller;
     NSOutlineView *_outline;
     NSScrollView *_textScroll;
     NSTextView *_text;
-    NTChecklistView *_check;
+    NTListView *_list;
     NSButton *_modeButton;
     NSTextField *_status;
     NSButton *_delete;
@@ -430,7 +696,8 @@ static NTController *controller;
     NSMutableSet<NSString *> *_expanded; // folder paths, per account
     BOOL _restoring;                     // expanding programmatically
     NSString *_current;                  // path of the open note
-    BOOL _checklist;                     // current note is shown as a checklist
+    NTMode _mode;                        // how the open note is shown
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *_order; // folder → custom order of names
     NSTimer *_saveTimer;                 // pending save after typing
     NSTimer *_disarm;                    // “delete” confirmation runs out
     NSDateFormatter *_time, *_date;
@@ -539,11 +806,11 @@ static NTController *controller;
     [root addSubview:line];
 
     NSRect editor = NSMakeRect(L + 1, 0, W - L - 1, H - top);
-    _modeButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"checklist" accessibilityDescription:@"Checklist"]
+    _modeButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"text.alignleft" accessibilityDescription:@"Mode"]
                                      target:self
-                                     action:@selector(toggleMode)];
+                                     action:@selector(showModeMenu:)];
     _modeButton.bordered = NO;
-    _modeButton.toolTip = @"Switch between text and checklist";
+    _modeButton.toolTip = @"Text, to-do list or list";
     _modeButton.frame = NSMakeRect(W - 34, H - top + 6, 24, 22);
     [root addSubview:_modeButton];
 
@@ -563,11 +830,11 @@ static NTController *controller;
     _textScroll.documentView = _text;
     [root addSubview:_textScroll];
 
-    _check = [[NTChecklistView alloc] initWithFrame:editor];
-    _check.hidden = YES;
+    _list = [[NTListView alloc] initWithFrame:editor];
+    _list.hidden = YES;
     __weak NTController *weakSelf = self;
-    _check.onChange = ^{ [weakSelf scheduleSave]; };
-    [root addSubview:_check];
+    _list.onChange = ^{ [weakSelf scheduleSave]; };
+    [root addSubview:_list];
 
     NSViewController *vc = [NSViewController new];
     vc.view = root;
@@ -590,7 +857,7 @@ static NTController *controller;
     }
     [NSApp activateIgnoringOtherApps:YES];
     [_popover showRelativeToRect:_item.button.bounds ofView:_item.button preferredEdge:NSRectEdgeMinY];
-    if (!_checklist) [_popover.contentViewController.view.window makeFirstResponder:_text];
+    if (_mode == NTModeText) [_popover.contentViewController.view.window makeFirstResponder:_text];
 }
 
 - (void)popoverDidClose:(NSNotification *)n { [self saveNow]; }
@@ -729,6 +996,7 @@ static NTController *controller;
     [list removeObject:acc];
     [NSUserDefaults.standardUserDefaults setObject:list forKey:kAccountsKey];
     [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"notes.expanded." stringByAppendingString:aid]];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:[@"notes.order." stringByAppendingString:aid]];
     keychainSetPassword(aid, nil);
     notesRemoveAccount((char *)cs(aid));
     [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil];
@@ -738,13 +1006,44 @@ static NTController *controller;
 
 - (NSString *)expandedKey { return [@"notes.expanded." stringByAppendingString:activeID()]; }
 
+- (NSString *)orderKey { return [@"notes.order." stringByAppendingString:activeID()]; }
+
+// Per-account view state: expanded folders and the custom order (only on this Mac, not synced).
 - (void)loadExpanded {
-    NSArray *a = [NSUserDefaults.standardUserDefaults arrayForKey:[self expandedKey]];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSArray *a = [d arrayForKey:[self expandedKey]];
     _expanded = [NSMutableSet setWithArray:[a isKindOfClass:NSArray.class] ? a : @[]];
+    NSDictionary *o = [d dictionaryForKey:[self orderKey]];
+    _order = [NSMutableDictionary dictionaryWithDictionary:[o isKindOfClass:NSDictionary.class] ? o : @{}];
 }
 
 - (void)saveExpanded {
     [NSUserDefaults.standardUserDefaults setObject:_expanded.allObjects forKey:[self expandedKey]];
+}
+
+- (void)saveOrder { [NSUserDefaults.standardUserDefaults setObject:_order forKey:[self orderKey]]; }
+
+static NSString *parentOf(NSString *p) { return p.stringByDeletingLastPathComponent; }
+
+// Children in the custom order: stored names first (in that order), the rest after them in
+// the store's order (folders, then notes, alphabetical).
+- (NSArray<NSDictionary *> *)ordered:(NSArray<NSDictionary *> *)nodes folder:(NSString *)folder {
+    NSArray<NSString *> *stored = _order[folder];
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:nodes.count];
+    for (NSDictionary *n in nodes) {
+        NSMutableDictionary *m = [n mutableCopy];
+        if ([n[@"type"] isEqualToString:@"folder"]) m[@"children"] = [self ordered:n[@"children"] ?: @[] folder:n[@"path"]];
+        [out addObject:m];
+    }
+    if (!stored.count) return out;
+    NSMutableDictionary<NSString *, NSNumber *> *rank = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < stored.count; i++) rank[stored[i]] = @(i);
+    NSMutableArray *known = [NSMutableArray array], *rest = [NSMutableArray array];
+    for (NSDictionary *n in out) [(rank[[n[@"path"] lastPathComponent]] ? known : rest) addObject:n];
+    [known sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+      return [rank[[a[@"path"] lastPathComponent]] compare:rank[[b[@"path"] lastPathComponent]]];
+    }];
+    return [known arrayByAddingObjectsFromArray:rest];
 }
 
 - (NSDictionary *)firstNote:(NSArray<NSDictionary *> *)nodes {
@@ -778,7 +1077,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 - (void)reloadTree {
     NSData *json = [take(notesTree()) dataUsingEncoding:NSUTF8StringEncoding];
     NSArray *a = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
-    _tree = [a isKindOfClass:NSArray.class] ? a : @[];
+    _tree = [self ordered:[a isKindOfClass:NSArray.class] ? a : @[] folder:@""];
     if (_current && ![self find:_current in:_tree]) _current = nil;
     _restoring = YES;
     [_outline reloadData];
@@ -923,6 +1222,22 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
             [_expanded addObject:[to stringByAppendingString:[e substringFromIndex:from.length]]];
         }
     [self saveExpanded];
+    // custom order: same folder → keep the place under the new name, else drop it there
+    NSString *fromParent = parentOf(from), *toParent = parentOf(to);
+    NSMutableArray *list = [_order[fromParent] mutableCopy];
+    NSUInteger i = [list indexOfObject:from.lastPathComponent];
+    if (i != NSNotFound) {
+        if ([fromParent isEqualToString:toParent]) list[i] = to.lastPathComponent;
+        else [list removeObjectAtIndex:i];
+        _order[fromParent] = list;
+    }
+    for (NSString *k in _order.allKeys) // order lists of the moved folder and its subfolders
+        if ([k isEqualToString:from] || [k hasPrefix:pre]) {
+            NSArray *v = _order[k];
+            [_order removeObjectForKey:k];
+            _order[[to stringByAppendingString:[k substringFromIndex:from.length]]] = v;
+        }
+    [self saveOrder];
 }
 
 // Folder renamed in place.
@@ -958,22 +1273,45 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     NSString *src = [info.draggingPasteboard stringForType:kNotePathType];
     if (!src) return NSDragOperationNone;
     NSDictionary *target = item;
-    while (target && !isFolder(target)) target = [ov parentForItem:target];
+    if (index == NSOutlineViewDropOnItemIndex) // onto a note → into its folder
+        while (target && !isFolder(target)) target = [ov parentForItem:target];
     NSString *dest = target ? target[@"path"] : @"";
     if ([dest isEqualToString:src] || [dest hasPrefix:[src stringByAppendingString:@"/"]]) return NSDragOperationNone;
-    if ([[src stringByDeletingLastPathComponent] isEqualToString:dest]) return NSDragOperationNone; // already there
-    [ov setDropItem:target dropChildIndex:NSOutlineViewDropOnItemIndex];
+    if (index == NSOutlineViewDropOnItemIndex) {
+        if ([parentOf(src) isEqualToString:dest]) return NSDragOperationNone; // already there
+        [ov setDropItem:target dropChildIndex:NSOutlineViewDropOnItemIndex];
+    }
     return NSDragOperationMove;
 }
 
+// Drop onto a folder = move into it; drop between items = move there and/or reorder.
 - (BOOL)outlineView:(NSOutlineView *)ov acceptDrop:(id<NSDraggingInfo>)info item:(NSDictionary *)item childIndex:(NSInteger)index {
     NSString *src = [info.draggingPasteboard stringForType:kNotePathType];
     if (!src) return NO;
     [self saveNow];
     NSString *dest = item ? item[@"path"] : @"";
-    NSString *to = take(notesMove((char *)cs(src), (char *)cs(dest)));
-    if (!to) return NO;
-    [self movedPath:src to:to];
+    NSArray<NSDictionary *> *siblings = item ? item[@"children"] : _tree; // as shown, before the move
+    NSString *to = src;
+    if (![parentOf(src) isEqualToString:dest]) {
+        to = take(notesMove((char *)cs(src), (char *)cs(dest)));
+        if (!to) return NO;
+        [self movedPath:src to:to];
+    }
+    if (index != NSOutlineViewDropOnItemIndex) {
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        NSInteger at = index;
+        for (NSUInteger i = 0; i < siblings.count; i++) {
+            NSString *p = siblings[i][@"path"];
+            if ([p isEqualToString:src]) {
+                if ((NSInteger)i < index) at--;
+                continue;
+            }
+            [names addObject:p.lastPathComponent];
+        }
+        [names insertObject:to.lastPathComponent atIndex:(NSUInteger)MAX(0, MIN(at, (NSInteger)names.count))];
+        _order[dest] = names;
+        [self saveOrder];
+    }
     if (dest.length) [_expanded addObject:dest];
     [self saveExpanded];
     [self reloadTree];
@@ -983,14 +1321,17 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 
 // ---------- Editing ----------
 
+static NSString *modeSymbol(NTMode m) {
+    return m == NTModeTodo ? @"checklist" : m == NTModeList ? @"list.bullet" : @"text.alignleft";
+}
+
 - (void)showEditor:(NSString *)text {
-    NSMutableArray *items = [NSMutableArray array];
-    _checklist = parseChecklist(text, NULL, items);
-    _textScroll.hidden = _checklist;
-    _check.hidden = !_checklist;
-    _modeButton.contentTintColor = _checklist ? NSColor.controlAccentColor : nil;
+    _mode = parseNote(text, NULL, [NSMutableArray array]);
+    _textScroll.hidden = _mode != NTModeText;
+    _list.hidden = _mode == NTModeText;
+    _modeButton.image = [NSImage imageWithSystemSymbolName:modeSymbol(_mode) accessibilityDescription:@"Mode"];
     _modeButton.enabled = _current != nil;
-    if (_checklist) [_check setNoteText:text];
+    if (_mode != NTModeText) [_list setNoteText:text mode:_mode];
     else {
         _text.string = text;
         _text.selectedRange = NSMakeRange(0, 0);
@@ -999,7 +1340,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     _text.editable = _current != nil;
 }
 
-- (NSString *)editorText { return _checklist ? _check.noteText : _text.string; }
+- (NSString *)editorText { return _mode == NTModeText ? _text.string : _list.noteText; }
 
 - (void)open:(NSString *)p {
     [self saveNow];
@@ -1025,20 +1366,36 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
         _status.stringValue = @"⚠︎ Could not save";
         return;
     }
+    if (![p isEqualToString:_current]) [self movedPath:_current to:p];
     _current = p;
     [self reloadTree]; // title, order and preview
 }
 
-// Text ↔ checklist (Google Keep style).
-- (void)toggleMode {
+// Mode menu: text, to-do list (checkboxes, Google Keep style) or list (bullets).
+- (void)showModeMenu:(NSButton *)sender {
     if (!_current) return;
-    NSString *t = self.editorText;
-    NSString *converted = _checklist ? checklistToText(t) : textToChecklist(t);
+    NSMenu *m = [NSMenu new];
+    NSArray *names = @[ @"Text", @"To-do List", @"List" ];
+    for (NSInteger i = 0; i < 3; i++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:names[i] action:@selector(modeChosen:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = i;
+        it.image = [NSImage imageWithSystemSymbolName:modeSymbol(i) accessibilityDescription:nil];
+        it.state = i == _mode ? NSControlStateValueOn : NSControlStateValueOff;
+        [m addItem:it];
+    }
+    [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
+}
+
+- (void)modeChosen:(NSMenuItem *)sender {
+    NTMode to = sender.tag;
+    if (!_current || to == _mode) return;
+    NSString *converted = convertNote(self.editorText, to);
     [self showEditor:converted];
-    if (!_checklist && [converted isEqualToString:t]) return;
     _saveTimer = [NSTimer scheduledTimerWithTimeInterval:60 target:self selector:@selector(saveNow) userInfo:nil repeats:NO];
     [self saveNow];
-    if (!_checklist) [_text.window makeFirstResponder:_text];
+    if (_mode == NTModeText) [_text.window makeFirstResponder:_text];
+    else [_list focusTitle];
 }
 
 - (void)addNote {
@@ -1051,7 +1408,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     _current = p;
     [self reloadTree];
     [self open:p];
-    if (_checklist) [_check focusTitle];
+    if (_mode != NTModeText) [_list focusTitle];
     else {
         _text.selectedRange = NSMakeRange(0, [_text.string rangeOfString:@"\n"].location); // title selected: type to replace
         [_text.window makeFirstResponder:_text];
@@ -1114,7 +1471,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
         if (t && ![t isEqualToString:self.editorText]) {
             NSRange sel = _text.selectedRange;
             [self showEditor:t];
-            if (!_checklist) _text.selectedRange = NSMakeRange(MIN(sel.location, t.length), 0);
+            if (_mode == NTModeText) _text.selectedRange = NSMakeRange(MIN(sel.location, t.length), 0);
         }
     } else if (!_current) {
         NSDictionary *first = [self firstNote:_tree];

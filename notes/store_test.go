@@ -159,4 +159,10 @@ func TestPreview(t *testing.T) {
 	if p := preview([]byte("T\n- [x] a\ntext")); p != "- [x] a text" {
 		t.Fatal(p)
 	}
+	if p := preview([]byte("T\n- a\n  - b\n- \n")); p != "3 items" {
+		t.Fatal(p)
+	}
+	if p := preview([]byte("T\n- [ ] a\n  - [x] b\n")); p != "1/2 done" {
+		t.Fatal(p)
+	}
 }

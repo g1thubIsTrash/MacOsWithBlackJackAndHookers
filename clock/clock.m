@@ -8,6 +8,7 @@
 // Cheap when idle: the title changes only at midnight (NSCalendarDayChangedNotification),
 // events are asked from the Go store only while the menu is open.
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
 #include <stdlib.h>
 #include "clock.h"
@@ -207,7 +208,8 @@ typedef NS_ENUM(NSInteger, CKMarkKind) { CKMarkDot, CKMarkSquare, CKMarkBarStart
 @implementation CKMark
 @end
 
-static NSString *const kDoubleMonthKey = @"calendar.doubleMonth";
+static NSString *const kDoubleMonthKey = @"calendar.doubleMonth"; // as when the menu was last closed
+static NSString *const kShownMonthKey = @"calendar.shownMonth";   // first shown month (Unix time)
 
 @interface CKMonthView : NSView
 @property(strong) NSDate *month;    // first day of the (left) shown month
@@ -216,6 +218,7 @@ static NSString *const kDoubleMonthKey = @"calendar.doubleMonth";
 @property(copy) void (^onSelect)(NSDate *day);
 @property(copy) void (^onMonth)(NSInteger delta); // 0 = today
 @property(copy) void (^onResize)(void);
+@property(copy) void (^onNewEvent)(NSDate *day); // double-click on a day
 - (void)reload;
 @end
 
@@ -223,6 +226,7 @@ static NSString *const kDoubleMonthKey = @"calendar.doubleMonth";
     NSDate *_gridStart[2];
     NSDictionary<NSNumber *, NSArray<CKMark *> *> *_marks[2]; // grid cell → markers
     NSButton *_prev, *_next, *_today, *_expand, *_collapseL, *_collapseR;
+    NSArray<CAShapeLayer *> *_rings; // pulse around “today” while the current month isn't shown
 }
 
 - (instancetype)init {
@@ -238,6 +242,7 @@ static NSString *const kDoubleMonthKey = @"calendar.doubleMonth";
         _collapseR = [self button:@"rectangle" action:@selector(collapseRight)];
         _collapseL.toolTip = _collapseR.toolTip = @"Show one month";
         for (NSButton *b in @[ _prev, _today, _next, _expand, _collapseL, _collapseR ]) [self addSubview:b];
+        self.wantsLayer = YES;
         self.twoMonths = [NSUserDefaults.standardUserDefaults boolForKey:kDoubleMonthKey];
     }
     return self;
@@ -258,6 +263,7 @@ static NSString *const kDoubleMonthKey = @"calendar.doubleMonth";
     _expand.frame = _collapseL.frame = NSMakeRect(8, 5, 20, 20);
     _collapseR.frame = NSMakeRect(kMonthW + 8, 5, 20, 20);
     self.needsDisplay = YES;
+    for (CALayer *l in _rings) l.position = CGPointMake(NSMidX(_today.frame), NSMidY(_today.frame));
 }
 
 - (NSButton *)button:(NSString *)symbol action:(SEL)action {
@@ -337,6 +343,53 @@ static BOOL atMidnight(NSDate *d) { return [dayStart(d) isEqualToDate:d]; }
         _marks[p] = marks;
     }
     self.needsDisplay = YES;
+    [self updatePulse];
+}
+
+// Two small rings grow out of the “today” button and fade before reaching the arrows –
+// a hint that the current month isn't on screen.
+- (void)updatePulse {
+    NSDate *now = [cal() dateFromComponents:[cal() components:NSCalendarUnitYear | NSCalendarUnitMonth fromDate:NSDate.date]];
+    BOOL shown = [now isEqualToDate:_month] || (_twoMonths && [now isEqualToDate:[self monthOf:1]]);
+    if (shown) {
+        for (CALayer *l in _rings) [l removeFromSuperlayer];
+        _rings = nil;
+        return;
+    }
+    if (!_rings) {
+        NSMutableArray *rings = [NSMutableArray array];
+        for (int i = 0; i < 2; i++) {
+            CAShapeLayer *ring = [CAShapeLayer layer];
+            const CGFloat R = 9; // the arrows start ~16 pt from the center
+            ring.bounds = CGRectMake(0, 0, 2 * R, 2 * R);
+            ring.path = CGPathCreateWithEllipseInRect(CGRectInset(ring.bounds, 0.75, 0.75), NULL);
+            CFAutorelease(ring.path);
+            ring.fillColor = NULL;
+            ring.strokeColor = NSColor.controlAccentColor.CGColor;
+            ring.lineWidth = 1.6;
+            ring.opacity = 0;
+            CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+            scale.fromValue = @0.3;
+            scale.toValue = @1.0;
+            CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            fade.fromValue = @1.0;
+            fade.toValue = @0.0;
+            CAAnimationGroup *g = [CAAnimationGroup animation];
+            g.animations = @[ scale, fade ];
+            g.duration = 0.7;
+            g.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            CAAnimationGroup *cycle = [CAAnimationGroup animation]; // pulse, then a short pause
+            cycle.animations = @[ g ];
+            cycle.duration = 1.6;
+            cycle.repeatCount = HUGE_VALF;
+            cycle.beginTime = CACurrentMediaTime() + i * 0.25;
+            [ring addAnimation:cycle forKey:@"pulse"];
+            [self.layer addSublayer:ring];
+            [rings addObject:ring];
+        }
+        _rings = rings;
+    }
+    for (CALayer *l in _rings) l.position = CGPointMake(NSMidX(_today.frame), NSMidY(_today.frame));
 }
 
 - (NSRect)cellRect:(NSInteger)i panel:(NSInteger)p {
@@ -347,7 +400,9 @@ static BOOL atMidnight(NSDate *d) { return [dayStart(d) isEqualToDate:d]; }
 // Number slightly left of the cell center, markers in the column to its right.
 static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
 
-- (void)drawMarks:(NSArray<CKMark *> *)marks cell:(NSRect)r dim:(BOOL)dim {
+// bars = NO: dots and squares (behind the number); bars = YES: multi-day bars, drawn over the
+// number so it looks struck through – on the start/end day from/to the number's left edge.
+- (void)drawMarks:(NSArray<CKMark *> *)marks cell:(NSRect)r dim:(BOOL)dim bars:(BOOL)bars numLeft:(CGFloat)numLeft {
     CGFloat x0 = NSMidX(r) - kNumShift + 12, x1 = NSMaxX(r) - 1; // right of the today circle
     NSUInteger n = marks.count;
     // Few: side by side; many: closer together until they overlap.
@@ -355,15 +410,16 @@ static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
     CGFloat range = kCellH - 2 * kMarkTop - kMarkSize;
     for (NSUInteger j = 0; j < n; j++) {
         CKMark *k = marks[j];
-        [(dim ? [k.color colorWithAlphaComponent:0.4] : k.color) setFill];
+        BOOL isBar = k.kind >= CKMarkBarStart;
+        if (isBar != bars) continue;
+        [(dim ? [k.color colorWithAlphaComponent:0.4] : isBar ? [k.color colorWithAlphaComponent:0.85] : k.color) setFill];
         CGFloat x = x0 + j * step, y = NSMinY(r) + kMarkTop + k.y * range;
         NSRect m = NSMakeRect(x, y, kMarkSize, kMarkSize);
         switch (k.kind) {
         case CKMarkDot: [[NSBezierPath bezierPathWithOvalInRect:m] fill]; break;
         case CKMarkSquare: NSRectFill(NSInsetRect(m, 0.25, 0.25)); break;
         default: {
-            // Bar through the cell; the start/end day stops at the marker's own slot.
-            CGFloat a = k.kind == CKMarkBarStart ? x : NSMinX(r), b = k.kind == CKMarkBarEnd ? x + kMarkSize : NSMaxX(r);
+            CGFloat a = k.kind == CKMarkBarStart ? numLeft : NSMinX(r), b = k.kind == CKMarkBarEnd ? x + kMarkSize : NSMaxX(r);
             BOOL ra = k.kind == CKMarkBarStart && k.roundStart, rb = k.kind == CKMarkBarEnd && k.roundEnd;
             NSRect bar = NSMakeRect(a + (ra ? kMarkSize / 2 : 0), y, b - a - (ra ? kMarkSize / 2 : 0) - (rb ? kMarkSize / 2 : 0), kMarkSize);
             NSRectFillUsingOperation(bar, NSCompositingOperationSourceOver);
@@ -400,7 +456,8 @@ static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
             NSRect r = [self cellRect:i panel:p];
             BOOL isToday = [day isEqualToDate:today], isSel = [day isEqualToDate:_selected];
             BOOL inMonth = [c component:NSCalendarUnitMonth fromDate:day] == month;
-            [self drawMarks:_marks[p][@(i)] cell:r dim:!inMonth]; // bars behind the number
+            NSArray<CKMark *> *marks = _marks[p][@(i)];
+            [self drawMarks:marks cell:r dim:!inMonth bars:NO numLeft:0];
             CGFloat cx = NSMidX(r) - kNumShift;
             NSRect circle = NSMakeRect(cx - 11, NSMinY(r) + 4, 22, 22);
             if (isToday || isSel) {
@@ -412,6 +469,7 @@ static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
             NSDictionary *a = @{NSFontAttributeName : isToday || isSel ? dfb : df, NSForegroundColorAttributeName : fg};
             NSSize sz = [s sizeWithAttributes:a];
             [s drawAtPoint:NSMakePoint(cx - sz.width / 2, NSMidY(circle) - sz.height / 2) withAttributes:a];
+            [self drawMarks:marks cell:r dim:!inMonth bars:YES numLeft:cx - sz.width / 2];
         }
     }
     if (_twoMonths) { // thin divider between the months
@@ -425,7 +483,9 @@ static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
     for (NSInteger panel = 0; panel < (_twoMonths ? 2 : 1); panel++)
         for (NSInteger i = 0; i < 42; i++)
             if (NSPointInRect(p, [self cellRect:i panel:panel])) {
-                self.onSelect(addDays(_gridStart[panel], i));
+                NSDate *day = addDays(_gridStart[panel], i);
+                if (e.clickCount == 2 && self.onNewEvent) self.onNewEvent(day);
+                else self.onSelect(day);
                 return;
             }
 }
@@ -966,7 +1026,11 @@ static CKSubsPanel *openSubsPanel;
         __weak CKController *weakSelf = self;
         _monthView = [CKMonthView new];
         _monthView.selected = _selected;
-        _monthView.month = [cal() dateFromComponents:[cal() components:NSCalendarUnitYear | NSCalendarUnitMonth fromDate:_selected]];
+        // Opens where it was left (month and one/two months).
+        double shown = [NSUserDefaults.standardUserDefaults doubleForKey:kShownMonthKey];
+        _monthView.month = shown > 0 ? [NSDate dateWithTimeIntervalSince1970:shown]
+                                     : [cal() dateFromComponents:[cal() components:NSCalendarUnitYear | NSCalendarUnitMonth fromDate:_selected]];
+        _monthView.onNewEvent = ^(NSDate *day) { [weakSelf newEventOn:day]; };
         _monthView.onSelect = ^(NSDate *day) { [weakSelf select:day]; };
         _monthView.onMonth = ^(NSInteger delta) { [weakSelf moveMonth:delta]; };
         _monthView.onResize = ^{ [weakSelf monthResized]; };
@@ -1080,6 +1144,16 @@ static CKSubsPanel *openSubsPanel;
     [openEventPanel showFor:sender.representedObject day:_selected];
 }
 
+// Double-click on a day: close the menu, then the dialog for a new event on that day.
+- (void)newEventOn:(NSDate *)day {
+    if (!hasAccount()) return;
+    [_menu cancelTracking];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      openEventPanel = [CKEventPanel new];
+      [openEventPanel showFor:nil day:day];
+    });
+}
+
 - (void)newEvent {
     openEventPanel = [CKEventPanel new];
     [openEventPanel showFor:nil day:_selected ?: NSDate.date];
@@ -1123,6 +1197,8 @@ static CKSubsPanel *openSubsPanel;
 
 - (void)menuDidClose:(NSMenu *)menu {
     if (menu != _menu) return;
+    if (_monthView.month)
+        [NSUserDefaults.standardUserDefaults setDouble:_monthView.month.timeIntervalSince1970 forKey:kShownMonthKey];
     _menu = nil;
     _monthView = nil;
     if (_timer) timer_menu_closed();

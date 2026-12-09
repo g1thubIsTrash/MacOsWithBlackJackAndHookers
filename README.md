@@ -89,7 +89,9 @@ Recurring events are shown, but changed only on the server.
 In the month view, the marks right of each day show its events: dots for events with a time, squares for
 all-day events, placed by time of day (06:00 at the top, 22:00 at the bottom, all-day in the middle).
 Events over several days are drawn as a bar – round ends at a clock time, square ends at day bounds.
-The icon left of the month name shows two months side by side.
+The icon left of the month name shows two months side by side; the menu opens again in the mode and month
+it was closed with. Rings pulse around the “today” button while the current month is not shown.
+Double-click a day to create an event on it.
 Under Advanced Settings → Subscriptions you can add read-only calendars from a URL (`webcal://` or `.ics`),
 e.g. public holidays (one click for Germany). New events always go to the main account.
 
@@ -102,8 +104,10 @@ macOS goes straight back to sleep without sound). On the lock screen, press the 
 **Notes:** click the scroll icon in the menu bar. Left: notes in folders (drag notes and folders to
 move them, double-click a folder to rename it), right: the editor. The first line of a note is its title,
 it saves while you type. `+` creates a note, the folder icon a folder, the trash icon deletes (click twice).
-The checklist button turns a note into a to-do list (like Google Keep): Enter adds an item, checked items
-move to the bottom. Stored as Markdown (`- [ ]` / `- [x]`).
+Notes are sorted alphabetically (folders first); drag them to set your own order.
+The mode button switches a note between text, to-do list (like Google Keep) and plain list: Enter adds an
+item, ↑/↓ move between items, Tab/⇧Tab indent, ⌥⌘↑/↓ or the ≡ handle move items, checked items move to the
+bottom. Stored as Markdown (`- [ ]` / `- [x]` / `- `, two spaces per level).
 At the top you switch between “On this Mac” and WebDAV servers (add, edit, remove – also in Advanced
 Settings). For Nextcloud the server address is enough: the notes live in the “Notes” folder and show up in
 the Nextcloud Notes app. Each server keeps its own notes; changed on both sides → both versions are kept.
