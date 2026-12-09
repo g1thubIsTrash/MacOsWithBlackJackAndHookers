@@ -80,7 +80,7 @@ NSMenuItem *clock_view_item(NSView *view) {
 // One occurrence of an event (copied from the Go store's answer).
 @interface CKOcc : NSObject
 @property(strong) NSDate *start, *end;
-@property BOOL allDay, recurring;
+@property BOOL allDay, recurring, writable;
 @property(strong) NSColor *color;
 @property(copy) NSString *title, *location, *calHref, *href;
 @end
@@ -97,6 +97,7 @@ static NSArray<CKOcc *> *query(NSDate *from, NSDate *to) {
         o.end = [NSDate dateWithTimeIntervalSince1970:e[i].end];
         o.allDay = e[i].allDay;
         o.recurring = e[i].recurring;
+        o.writable = e[i].writable;
         o.color = rgb(e[i].color);
         o.title = str(e[i].title).length ? str(e[i].title) : @"(No title)";
         o.location = str(e[i].location);
@@ -129,6 +130,27 @@ void cal_free_infos(cal_info *c, int n) {
 static BOOL hasAccount(void) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     return [d stringForKey:kURLKey].length && [d stringForKey:kUserKey].length;
+}
+
+static NSString *const kSubsKey = @"calendar.subscriptions"; // [{url, name, color}]
+
+static NSArray<NSDictionary *> *subscriptions(void) {
+    NSArray *a = [NSUserDefaults.standardUserDefaults arrayForKey:kSubsKey];
+    return [a isKindOfClass:NSArray.class] ? a : @[];
+}
+
+// (Re)starts the Go store with the main account (if any) and the subscriptions.
+static void startCalendar(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *pass = hasAccount() ? keychainPassword([d stringForKey:kUserKey]) : nil;
+    NSString *url = pass.length ? [d stringForKey:kURLKey] : @"", *user = pass.length ? [d stringForKey:kUserKey] : @"";
+    NSData *json = [NSJSONSerialization dataWithJSONObject:subscriptions() options:0 error:nil] ?: [NSData data];
+    NSString *subs = [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] ?: @"[]";
+    if (!url.length && !subscriptions().count) {
+        calStop();
+        return;
+    }
+    calStart((char *)url.UTF8String, (char *)user.UTF8String, (char *)(pass ?: @"").UTF8String, (char *)subs.UTF8String);
 }
 
 // ---------- Month view ----------
@@ -296,7 +318,7 @@ static NSTextField *label(NSString *s, NSRect r) {
 
 - (void)showFor:(CKOcc *)occ day:(NSDate *)day {
     _occ = occ;
-    BOOL readOnly = occ.recurring;
+    BOOL readOnly = occ && (occ.recurring || !occ.writable);
     _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 420, 250)
                                         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                           backing:NSBackingStoreBuffered
@@ -385,7 +407,8 @@ static NSTextField *label(NSString *s, NSRect r) {
     }
     if (readOnly) {
         for (NSControl *c in @[ _title, _location, _calendar, _allDay, _start, _end ]) c.enabled = NO;
-        NSTextField *note = [NSTextField wrappingLabelWithString:@"Recurring event – change it in your server's calendar."];
+        NSTextField *note = [NSTextField wrappingLabelWithString:occ.writable ? @"Recurring event – change it in your server's calendar."
+                                                                                 : @"Subscribed calendar – read only."];
         note.font = [NSFont systemFontOfSize:11];
         note.textColor = NSColor.secondaryLabelColor;
         note.frame = NSMakeRect(16, 16, 280, 28);
@@ -535,7 +558,7 @@ static NSTextField *label(NSString *s, NSRect r) {
     [d setObject:url forKey:kURLKey];
     [d setObject:user forKey:kUserKey];
     keychainSetPassword(user, _pass.stringValue);
-    calStart((char *)url.UTF8String, (char *)user.UTF8String, (char *)_pass.stringValue.UTF8String);
+    startCalendar();
     [self close];
 }
 
@@ -546,10 +569,140 @@ static NSTextField *label(NSString *s, NSRect r) {
     [d removeObjectForKey:kUserKey];
     calStop();
     NSString *cache = [NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject
-        stringByAppendingPathComponent:@"local.topbar/calendar"];
+        stringByAppendingPathComponent:@"local.topbar/calendar/caldav"];
     [NSFileManager.defaultManager removeItemAtPath:cache error:nil];
+    startCalendar(); // subscriptions stay
     cal_did_change(NULL);
     [self close];
+}
+@end
+
+// ---------- Subscriptions dialog ----------
+
+static NSString *const kHolidaysDE =
+    @"https://calendar.google.com/calendar/ical/de.german%23holiday%40group.v.calendar.google.com/public/basic.ics";
+static NSArray<NSString *> *palette(void) {
+    return @[ @"#E53935", @"#43A047", @"#8E24AA", @"#FB8C00", @"#00ACC1", @"#6D4C41", @"#3949AB", @"#C0CA33" ];
+}
+
+@interface CKSubsPanel : CKEventPanel <NSTableViewDataSource, NSTableViewDelegate>
+- (void)show;
+@end
+
+static CKSubsPanel *openSubsPanel;
+
+@implementation CKSubsPanel {
+    NSMutableArray<NSMutableDictionary *> *_rows;
+    NSTableView *_table;
+}
+
+- (void)show {
+    _rows = [NSMutableArray array];
+    for (NSDictionary *d in subscriptions()) [_rows addObject:[d mutableCopy]];
+    self.panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 600, 340)
+                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                              backing:NSBackingStoreBuffered
+                                                defer:NO];
+    self.panel.title = @"Calendar Subscriptions";
+    self.panel.delegate = self;
+    self.panel.releasedWhenClosed = NO;
+    self.panel.hidesOnDeactivate = NO;
+    NSView *v = self.panel.contentView;
+    NSTextField *hint = [NSTextField wrappingLabelWithString:
+        @"Read-only calendars from a URL (webcal:// or https://….ics), e.g. public holidays or shared calendars. "
+        @"They are refreshed every 6 hours. New events always go to the main account."];
+    hint.font = [NSFont systemFontOfSize:11];
+    hint.textColor = NSColor.secondaryLabelColor;
+    hint.frame = NSMakeRect(16, 290, 568, 36);
+    [v addSubview:hint];
+
+    _table = [NSTableView new];
+    for (NSArray *c in @[ @[ @"name", @"Name", @160 ], @[ @"url", @"URL", @380 ] ]) {
+        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:c[0]];
+        col.title = c[1];
+        col.width = [c[2] doubleValue];
+        col.editable = YES;
+        [_table addTableColumn:col];
+    }
+    _table.dataSource = self;
+    _table.delegate = self;
+    _table.usesAlternatingRowBackgroundColors = YES;
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 86, 568, 196)];
+    sv.documentView = _table;
+    sv.hasVerticalScroller = YES;
+    sv.borderType = NSBezelBorder;
+    [v addSubview:sv];
+
+    NSSegmentedControl *pm = [NSSegmentedControl segmentedControlWithLabels:@[ @"+", @"−" ]
+                                                               trackingMode:NSSegmentSwitchTrackingMomentary
+                                                                     target:self
+                                                                     action:@selector(plusMinus:)];
+    pm.frame = NSMakeRect(16, 56, 60, 24);
+    [v addSubview:pm];
+    NSButton *hol = [NSButton buttonWithTitle:@"Add Holidays (Germany)" target:self action:@selector(addHolidays)];
+    hol.frame = NSMakeRect(84, 52, 200, 30);
+    hol.toolTip = @"Public holidays and observances in Germany (Google Calendar)";
+    [v addSubview:hol];
+
+    NSButton *save = [NSButton buttonWithTitle:@"Save" target:self action:@selector(save)];
+    save.keyEquivalent = @"\r";
+    save.frame = NSMakeRect(600 - 16 - 90, 12, 90, 30);
+    NSButton *cancel = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(close)];
+    cancel.keyEquivalent = @"\033";
+    cancel.frame = NSMakeRect(600 - 16 - 90 - 94, 12, 90, 30);
+    [v addSubview:save];
+    [v addSubview:cancel];
+    [self.panel center];
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.panel makeKeyAndOrderFront:nil];
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)_rows.count; }
+
+- (id)tableView:(NSTableView *)t objectValueForTableColumn:(NSTableColumn *)c row:(NSInteger)r {
+    return _rows[r][c.identifier] ?: @"";
+}
+
+- (void)tableView:(NSTableView *)t setObjectValue:(id)v forTableColumn:(NSTableColumn *)c row:(NSInteger)r {
+    _rows[r][c.identifier] = [v description];
+}
+
+- (void)plusMinus:(NSSegmentedControl *)sender {
+    if (sender.selectedSegment == 0) {
+        [_rows addObject:[@{@"name" : @"", @"url" : @""} mutableCopy]];
+        [_table reloadData];
+        [_table editColumn:1 row:(NSInteger)_rows.count - 1 withEvent:nil select:YES];
+    } else if (_table.selectedRow >= 0) {
+        [_rows removeObjectAtIndex:(NSUInteger)_table.selectedRow];
+        [_table reloadData];
+    }
+}
+
+- (void)addHolidays {
+    for (NSDictionary *r in _rows)
+        if ([r[@"url"] isEqualToString:kHolidaysDE]) return;
+    [_rows addObject:[@{@"name" : @"Holidays", @"url" : kHolidaysDE} mutableCopy]];
+    [_table reloadData];
+}
+
+- (void)save {
+    [self.panel makeFirstResponder:nil]; // commit a cell being edited
+    NSMutableArray *out = [NSMutableArray array];
+    NSArray *colors = palette();
+    for (NSMutableDictionary *r in _rows) {
+        NSString *url = [r[@"url"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (!url.length) continue;
+        NSString *color = [r[@"color"] length] ? r[@"color"] : colors[out.count % colors.count];
+        [out addObject:@{@"url" : url, @"name" : r[@"name"] ?: @"", @"color" : color}];
+    }
+    [NSUserDefaults.standardUserDefaults setObject:out forKey:kSubsKey];
+    startCalendar();
+    cal_did_change(NULL);
+    [self close];
+}
+
+- (void)windowWillClose:(NSNotification *)n {
+    if (openSubsPanel == self) openSubsPanel = nil;
 }
 @end
 
@@ -590,11 +743,7 @@ static NSTextField *label(NSString *s, NSRect r) {
                                                            selector:@selector(didWake)
                                                                name:NSWorkspaceDidWakeNotification
                                                              object:nil];
-        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-        NSString *pass = hasAccount() ? keychainPassword([d stringForKey:kUserKey]) : nil;
-        if (pass.length)
-            calStart((char *)[d stringForKey:kURLKey].UTF8String, (char *)[d stringForKey:kUserKey].UTF8String,
-                     (char *)pass.UTF8String);
+        startCalendar();
     }
     if (_timer) timer_init();
 }
@@ -658,21 +807,20 @@ static NSTextField *label(NSString *s, NSRect r) {
     while (menu.numberOfItems > (_calendar ? 1 : 0)) [menu removeItemAtIndex:menu.numberOfItems - 1];
     if (_calendar) {
         [menu addItem:NSMenuItem.separatorItem];
-        if (!hasAccount()) {
-            [menu addItem:[self action:@"Set Up Calendar Account…" sel:@selector(account) obj:nil]];
-        } else {
+        if (hasAccount() || subscriptions().count) {
             BOOL today = [_selected isEqualToDate:dayStart(NSDate.date)];
             [self addDay:_selected title:today ? @"Today" : [_dayFormat stringFromDate:_selected]];
             if (today) [self addDay:addDays(_selected, 1) title:@"Tomorrow"];
-            [menu addItem:[self action:@"New Event…" sel:@selector(newEvent) obj:nil]];
-            char *st = calStatus();
-            NSString *status = st ? @(st) : @"";
-            free(st);
-            if (status.length) {
-                NSMenuItem *err = [self action:[@"⚠︎ " stringByAppendingString:status] sel:@selector(account) obj:nil];
-                err.toolTip = @"Click to check the account";
-                [menu addItem:err];
-            }
+        }
+        if (hasAccount()) [menu addItem:[self action:@"New Event…" sel:@selector(newEvent) obj:nil]];
+        else [menu addItem:[self action:@"Set Up Calendar Account…" sel:@selector(account) obj:nil]];
+        char *st = calStatus();
+        NSString *status = st ? @(st) : @"";
+        free(st);
+        if (status.length) {
+            NSMenuItem *err = [self action:[@"⚠︎ " stringByAppendingString:status] sel:@selector(account) obj:nil];
+            err.toolTip = status;
+            [menu addItem:err];
         }
     }
     if (_timer) {
@@ -752,6 +900,16 @@ static NSTextField *label(NSString *s, NSRect r) {
     [openEventPanel showFor:nil day:_selected ?: NSDate.date];
 }
 
+- (void)subscriptions {
+    if (openSubsPanel) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [openSubsPanel.panel makeKeyAndOrderFront:nil];
+        return;
+    }
+    openSubsPanel = [CKSubsPanel new];
+    [openSubsPanel show];
+}
+
 - (void)account {
     if (openAccountPanel) {
         [NSApp activateIgnoringOtherApps:YES];
@@ -803,7 +961,22 @@ void clock_bar_changed(void) { [controller updateTitle]; }
 
 void clock_popup_menu(NSView *view) { [controller popUpIn:view]; }
 
-void clock_show_account_dialog(void) { [controller account]; }
+void clock_add_advanced_items(NSMenu *menu, NSMenuItem * (^row)(NSString *, NSView *, NSString *)) {
+    if (!controller) return;
+    if (module_enabled(kModuleCalendarKey)) {
+        [menu addItem:NSMenuItem.separatorItem];
+        [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Calendar"]];
+        NSMenuItem *acc = [[NSMenuItem alloc] initWithTitle:@"Main Account…" action:@selector(account) keyEquivalent:@""];
+        acc.target = controller;
+        acc.toolTip = @"CalDAV account (Nextcloud …) – shown and editable, new events go here";
+        [menu addItem:acc];
+        NSMenuItem *subs = [[NSMenuItem alloc] initWithTitle:@"Subscriptions…" action:@selector(subscriptions) keyEquivalent:@""];
+        subs.target = controller;
+        subs.toolTip = @"Read-only calendars from a URL, e.g. public holidays";
+        [menu addItem:subs];
+    }
+    if (module_enabled(kModuleTimerKey)) timer_add_advanced_items(menu, row);
+}
 
 void cal_did_change(const char *error) {
     NSString *e = error ? @(error) : nil;

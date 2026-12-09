@@ -1,7 +1,7 @@
 // Timers and alarms that also go off while the Mac sleeps.
 //
 // - One wall-clock dispatch timer for the next deadline (keeps counting during sleep).
-// - Wake event: the root helper (helper.h, protocol 2) schedules a wake kWakeLead seconds
+// - Wake event: the root helper (helper.h, protocol 2) schedules a wake “wake lead” seconds
 //   before every deadline. After waking, the app turns the display on (user activity) and
 //   keeps the Mac awake until the deadline.
 // - Without the helper (or with the old one) only idle sleep is prevented while something
@@ -15,11 +15,43 @@
 #import "clockinternal.h"
 #import "../helper/helper.h"
 
-static const NSTimeInterval kWakeLead = 2;   // wake this many seconds before the deadline
+static NSString *const kWakeLeadKey = @"clock.wakeLead"; // seconds before the deadline, default 2
+static NSString *const kPresetsKey = @"clock.presets";   // quick timers in minutes
+
+static NSTimeInterval wakeLead(void) {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:kWakeLeadKey];
+    return v ? MAX(0.1, [v doubleValue]) : 2;
+}
+
+static NSArray<NSNumber *> *presets(void) {
+    NSArray *a = [NSUserDefaults.standardUserDefaults arrayForKey:kPresetsKey];
+    NSMutableArray *out = [NSMutableArray array];
+    for (id m in a)
+        if ([m isKindOfClass:NSNumber.class] && [m doubleValue] > 0) [out addObject:m];
+    return out.count ? out : @[ @1, @5, @10, @15, @30, @60 ];
+}
+
+// "30″", "5′", "1 h", "1.5 h"
+static NSString *presetLabel(double minutes) {
+    if (minutes < 1) return [NSString stringWithFormat:@"%.0f″", minutes * 60];
+    if (minutes >= 60) {
+        double h = minutes / 60;
+        return h == floor(h) ? [NSString stringWithFormat:@"%.0f h", h] : [NSString stringWithFormat:@"%g h", round(h * 100) / 100];
+    }
+    return [NSString stringWithFormat:@"%g′", minutes];
+}
 static const NSTimeInterval kRingMax = 600;  // ringing stops by itself after 10 minutes
 static NSString *const kItemsKey = @"clock.timers";
 
 typedef NS_ENUM(NSInteger, TMKind) { TMTimer, TMAlarm };
+
+static NSString *const kHelperWhy =
+    @"While the Mac sleeps (lid closed, Apple menu → Sleep), apps don't run – a timer would only ring "
+    @"after you wake the Mac yourself. Only a system service may wake the Mac at a set time.\n\n"
+    @"The helper is a tiny background service of this app (the same one that controls the fans). "
+    @"It only schedules wake times for your timers and alarms and cancels them when the app quits. "
+    @"Installing it asks for your administrator password once.\n\n"
+    @"Without it, the app only keeps the Mac from falling asleep by itself while a timer runs.";
 
 @interface TMItem : NSObject
 @property(copy) NSString *ident, *label;
@@ -190,7 +222,7 @@ static NSString *formatDuration(NSTimeInterval s) {
         // Few items: simply replace all wake events of this connection.
         NSMutableString *cmd = [NSMutableString stringWithString:@"clear\n"];
         for (TMItem *it in _items)
-            [cmd appendFormat:@"wake %.0f\n", floor(it.fire.timeIntervalSince1970 - kWakeLead)];
+            [cmd appendFormat:@"wake %.3f\n", it.fire.timeIntervalSince1970 - wakeLead()];
         if (!helper_send(&_helperFd, cmd.UTF8String)) {
             _helperVersion = -1; // helper gone – check again next time
             wakes = NO;
@@ -358,9 +390,8 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 - (void)addMenuItems:(NSMenu *)menu {
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Timer & Alarm"]];
     // Quick timers
-    NSArray *mins = @[ @1, @5, @10, @15, @30, @60 ];
     NSMutableArray *labels = [NSMutableArray array];
-    for (NSNumber *m in mins) [labels addObject:m.intValue == 60 ? @"1 h" : [NSString stringWithFormat:@"%@′", m]];
+    for (NSNumber *m in presets()) [labels addObject:presetLabel(m.doubleValue)];
     NSSegmentedControl *quick = [NSSegmentedControl segmentedControlWithLabels:labels
                                                                   trackingMode:NSSegmentSwitchTrackingMomentary
                                                                         target:self
@@ -388,10 +419,11 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     for (TMItem *it in _menuItems) [menu addItem:[self rowFor:it]];
 
     if ([self helperVersion] < HELPER_VERSION) {
-        NSMenuItem *inst = [[NSMenuItem alloc] initWithTitle:@"⚠︎ Install Wake Helper…" action:@selector(installHelper) keyEquivalent:@""];
+        NSMenuItem *inst = [[NSMenuItem alloc] initWithTitle:@"Install Wake Helper…" action:@selector(installHelper) keyEquivalent:@""];
         inst.target = self;
-        inst.toolTip = @"Without the helper, timers can't wake the Mac from sleep (closed lid, manual sleep). "
-                       @"Installing asks for your password once.";
+        inst.image = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:@"Info"];
+        inst.subtitle = @"Needed so timers can wake the Mac from sleep";
+        inst.toolTip = kHelperWhy;
         [menu addItem:inst];
     }
     [self updateTick];
@@ -447,7 +479,8 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 }
 
 - (void)quickTimer:(NSSegmentedControl *)sender {
-    NSArray *mins = @[ @1, @5, @10, @15, @30, @60 ];
+    NSArray *mins = presets();
+    if (sender.selectedSegment < 0 || sender.selectedSegment >= (NSInteger)mins.count) return;
     [self startTimer:[mins[sender.selectedSegment] doubleValue] * 60 label:@""];
     [sender.enclosingMenuItem.menu cancelTracking];
 }
@@ -467,11 +500,82 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 }
 
 - (void)installHelper {
+    NSAlert *a = [NSAlert new];
+    a.messageText = @"Install the wake helper?";
+    a.informativeText = kHelperWhy;
+    a.icon = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:nil];
+    [a addButtonWithTitle:@"Install…"];
+    [a addButtonWithTitle:@"Cancel"];
+    [NSApp activateIgnoringOtherApps:YES];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
     helper_install(@"Timers and alarms need a small helper service to wake the Mac from sleep (also used for fan control).",
                    ^(BOOL ok) {
                      self->_helperVersion = -1;
                      [self changed];
                    });
+}
+
+// ---------- Advanced Settings ----------
+
+- (void)addAdvanced:(NSMenu *)menu row:(NSMenuItem * (^)(NSString *, NSView *, NSString *))row {
+    [menu addItem:NSMenuItem.separatorItem];
+    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Timer & Alarm"]];
+    NSArray<NSNumber *> *choices = @[ @0.5, @1, @2, @5, @10 ];
+    NSMutableArray *labels = [NSMutableArray array];
+    NSInteger sel = 2;
+    for (NSUInteger i = 0; i < choices.count; i++) {
+        [labels addObject:[NSString stringWithFormat:@"%g", choices[i].doubleValue]];
+        if (fabs(choices[i].doubleValue - wakeLead()) < 0.01) sel = (NSInteger)i;
+    }
+    NSSegmentedControl *c = [NSSegmentedControl segmentedControlWithLabels:labels
+                                                              trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                    target:self
+                                                                    action:@selector(leadChosen:)];
+    c.controlSize = NSControlSizeSmall;
+    c.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    c.selectedSegment = sel;
+    [menu addItem:row(@"Wake ahead (s)", c,
+                      @"How long before a timer or alarm the Mac is woken from sleep (needs the wake helper). "
+                      @"Default: 2 s")];
+    NSMenuItem *p = [[NSMenuItem alloc] initWithTitle:@"Timer Presets…" action:@selector(editPresets) keyEquivalent:@""];
+    p.target = self;
+    p.toolTip = @"The quick timer buttons in the calendar menu";
+    [menu addItem:p];
+}
+
+- (void)leadChosen:(NSSegmentedControl *)sender {
+    NSArray<NSNumber *> *choices = @[ @0.5, @1, @2, @5, @10 ];
+    [NSUserDefaults.standardUserDefaults setObject:choices[sender.selectedSegment] forKey:kWakeLeadKey];
+    [self scheduleWakes];
+}
+
+- (void)editPresets {
+    NSAlert *a = [NSAlert new];
+    a.messageText = @"Timer Presets";
+    a.informativeText = @"Minutes, separated by commas (up to 8). Decimals are allowed: 0.5 = 30 seconds, 90 = 1.5 hours.";
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSNumber *m in presets()) [parts addObject:[NSString stringWithFormat:@"%g", m.doubleValue]];
+    NSTextField *f = [NSTextField textFieldWithString:[parts componentsJoinedByString:@", "]];
+    f.frame = NSMakeRect(0, 0, 260, 22);
+    a.accessoryView = f;
+    [a addButtonWithTitle:@"Save"];
+    [a addButtonWithTitle:@"Cancel"];
+    [a addButtonWithTitle:@"Defaults"];
+    [NSApp activateIgnoringOtherApps:YES];
+    a.window.initialFirstResponder = f;
+    NSModalResponse r = [a runModal];
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (r == NSAlertThirdButtonReturn) {
+        [d removeObjectForKey:kPresetsKey];
+    } else if (r == NSAlertFirstButtonReturn) {
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSString *part in [f.stringValue componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@",; "]]) {
+            double v = [[part stringByReplacingOccurrencesOfString:@"," withString:@"."] doubleValue];
+            if (v > 0 && v <= 24 * 60 && out.count < 8) [out addObject:@(v)];
+        }
+        if (out.count) [d setObject:out forKey:kPresetsKey];
+        else NSBeep();
+    }
 }
 
 // Dialog for a custom timer (duration) or an alarm (time of day).
@@ -560,3 +664,6 @@ void timer_init(void) { tm = [TMController new]; }
 void timer_add_menu_items(NSMenu *menu) { [tm addMenuItems:menu]; }
 void timer_menu_closed(void) { [tm menuClosed]; }
 NSString *timer_bar_text(void) { return [tm barText]; }
+void timer_add_advanced_items(NSMenu *menu, NSMenuItem * (^row)(NSString *, NSView *, NSString *)) {
+    [tm addAdvanced:menu row:row];
+}

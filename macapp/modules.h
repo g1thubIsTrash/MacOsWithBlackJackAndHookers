@@ -16,5 +16,7 @@ void module_set_enabled(NSString *key, BOOL on);
 // Settings menu (topbar/menubar.m) – also opened by right-clicking the date (clock).
 NSMenu *mb_settings_menu(void);
 // Clock module (clock/clock.m)
-void clock_show_account_dialog(void);   // CalDAV account (Nextcloud …)
+// Adds the settings of the loaded clock modules to Advanced Settings; row() builds a
+// "label – control" row in the style of the settings menu.
+void clock_add_advanced_items(NSMenu *menu, NSMenuItem * (^row)(NSString *title, NSView *control, NSString *tip));
 void clock_popup_menu(NSView *view);    // calendar/timer menu below a view (clock in the Linux taskbar)

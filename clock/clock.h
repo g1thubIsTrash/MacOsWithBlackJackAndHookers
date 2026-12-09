@@ -5,7 +5,7 @@
 // All-day events: start = local midnight of the first day, end = local midnight after the last day.
 typedef struct {
     long long start, end;
-    int allDay, recurring;
+    int allDay, recurring, writable; // writable = calendar of the main account that may be changed
     unsigned color;      // 0xRRGGBB of the calendar
     char *title, *location;
     char *calHref, *href; // calendar and event object on the server (for editing)

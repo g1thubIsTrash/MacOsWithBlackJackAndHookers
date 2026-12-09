@@ -81,9 +81,12 @@ date “Never” and turn off the weekday, the app shows weekday and date instea
 month view and events, below them timers and alarms. Set up the account via “Set Up Calendar Account…”:
 server address (e.g. `https://cloud.example.com`), user name and an app password.
 Recurring events are shown, but changed only on the server.
+Under Advanced Settings → Subscriptions… you can add read-only calendars from a URL (`webcal://` or `.ics`),
+e.g. public holidays (one click for Germany). New events always go to the main account.
 
 **Timers and alarms** keep counting while the Mac sleeps. With the helper installed (“Install Wake Helper…”
-in the menu), the Mac wakes up shortly before the deadline and rings on time.
+in the menu), the Mac wakes up shortly before the deadline (default 2 s, Advanced Settings → Wake ahead)
+and rings on time. The quick timer buttons can be changed under Advanced Settings → Timer Presets….
 
 ## Contributing
 

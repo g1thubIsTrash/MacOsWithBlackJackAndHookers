@@ -364,11 +364,10 @@ static BOOL isRightClick(void) {
         sw.identifier = keys[i];
         [menu addItem:[self controlRow:names[i] control:sw tooltip:[tips[i] stringByAppendingString:@" · Takes effect after a restart"]]];
     }
-    [menu addItem:NSMenuItem.separatorItem];
-    NSMenuItem *acc = [[NSMenuItem alloc] initWithTitle:@"Calendar Account…" action:@selector(calendarAccount:) keyEquivalent:@""];
-    acc.target = self;
-    acc.enabled = module_enabled(kModuleCalendarKey);
-    [menu addItem:acc];
+    // Settings of the loaded clock modules (calendars, timer).
+    clock_add_advanced_items(menu, ^NSMenuItem *(NSString *title, NSView *control, NSString *tip) {
+      return [self controlRow:title control:control tooltip:tip];
+    });
     return menu;
 }
 
@@ -376,7 +375,6 @@ static BOOL isRightClick(void) {
     module_set_enabled(sender.identifier, sender.state == NSControlStateValueOn);
 }
 
-- (void)calendarAccount:(id)sender { clock_show_account_dialog(); }
 
 - (void)addStatsSettings:(NSMenu *)menu {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;

@@ -61,14 +61,18 @@ type calendar struct {
 
 type store struct {
 	mu      sync.RWMutex
-	cals    []*calendar // sorted by name
+	cals    []*calendar // calendars of the main account, sorted by name
+	subs    []*calendar // subscribed calendars (read-only), in the order of the settings
 	status  string      // last error, "" = ok
 	lastRun time.Time
 
-	client  *davClient
+	client  *davClient // nil = no main account (subscriptions only)
 	home    string
-	dir     string // cache directory
+	dir     string // cache directory of the main account
+	subDir  string // cache directory of the subscriptions
 	account string // url + user: the cache belongs to this account
+	subList []subscription
+	subMeta []subCache // per subscription: fetch state (without the text)
 	trigger chan bool
 	cancel  context.CancelFunc
 }
@@ -77,24 +81,36 @@ var current *store
 
 // ---------- Lifecycle ----------
 
-func startStore(rawURL, user, pass string) {
+// startStore starts the main account (rawURL "" = none) and the subscriptions.
+func startStore(rawURL, user, pass string, subs []subscription) {
 	stopStore()
-	s := &store{trigger: make(chan bool, 1), account: rawURL + "\n" + user}
+	s := &store{trigger: make(chan bool, 1), account: rawURL + "\n" + user, subList: subs}
 	if dir, err := os.UserCacheDir(); err == nil {
-		s.dir = filepath.Join(dir, "local.topbar", "calendar")
+		base := filepath.Join(dir, "local.topbar", "calendar")
+		s.dir, s.subDir = filepath.Join(base, "caldav"), filepath.Join(base, "subscriptions")
+		// Cache layout of version 0.0.1+: files directly in calendar/.
+		os.Remove(filepath.Join(base, "account"))
+		old, _ := filepath.Glob(filepath.Join(base, "*.json"))
+		for _, f := range old {
+			os.Remove(f)
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
-	client, err := newDavClient(rawURL, user, pass)
-	s.client = client
-	s.loadCache()
+	var err error
+	if rawURL != "" {
+		s.client, err = newDavClient(rawURL, user, pass)
+		s.loadCache()
+	}
+	s.loadSubs()
 	current = s
 	notify(nil)
 	if err != nil {
 		s.setStatus(err)
-		return
 	}
-	go s.loop(ctx)
+	if s.client != nil || len(subs) > 0 {
+		go s.loop(ctx)
+	}
 }
 
 func stopStore() {
@@ -145,14 +161,20 @@ func (s *store) setStatus(err error) {
 
 func (s *store) sync(ctx context.Context) {
 	s.lastRun = time.Now()
-	err := s.syncOnce(ctx)
+	var errs []error
+	if s.client != nil {
+		if err := s.syncAccount(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, s.syncSubs(ctx)...)
 	if ctx.Err() != nil {
 		return // stopped
 	}
-	s.setStatus(err)
+	s.setStatus(errors.Join(errs...))
 }
 
-func (s *store) syncOnce(ctx context.Context) error {
+func (s *store) syncAccount(ctx context.Context) error {
 	if s.home == "" {
 		home, err := s.client.findHome(ctx)
 		if err != nil {
@@ -315,10 +337,15 @@ func (o *object) parse() bool {
 	if err != nil {
 		return false
 	}
+	return o.parseComponents(cal.Children)
+}
+
+// parseComponents reads the VEVENTs of one object (same UID: series + modified occurrences).
+func (o *object) parseComponents(comps []*ical.Component) bool {
 	o.ev = o.ev[:0]
 	var masters []*ical.Component
 	var overrides []time.Time // RECURRENCE-ID of modified occurrences
-	for _, comp := range cal.Children {
+	for _, comp := range comps {
 		if comp.Name != ical.CompEvent {
 			continue
 		}
@@ -410,7 +437,7 @@ func (s *store) query(from, to time.Time) ([]occurrence, []*calendar) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []occurrence
-	for _, c := range s.cals {
+	for _, c := range s.all() {
 		for href, o := range c.Objects {
 			for i := range o.ev {
 				e := &o.ev[i]
@@ -443,19 +470,24 @@ func (s *store) query(from, to time.Time) ([]occurrence, []*calendar) {
 		}
 		return a.ev.title < b.ev.title
 	})
-	return out, s.cals
+	return out, s.all()
+}
+
+// all: main account first, then the subscriptions (lock held by the caller).
+func (s *store) all() []*calendar {
+	return append(s.cals[:len(s.cals):len(s.cals)], s.subs...)
 }
 
 func (s *store) calendars() []*calendar {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cals
+	return s.all()
 }
 
 func (s *store) statusText() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.status
+	return strings.ReplaceAll(s.status, "\n", " · ")
 }
 
 // ---------- Editing ----------
@@ -463,6 +495,9 @@ func (s *store) statusText() string {
 // save creates (href "") or changes an event and syncs afterwards. Recurring series are not
 // edited here (an occurrence vs. the whole series needs more UI) – that's done on the server.
 func (s *store) save(calHref, href, title, location string, start, end time.Time, allDay bool) error {
+	if s.client == nil {
+		return fmt.Errorf("no calendar account set up")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	var cal *ical.Calendar
@@ -533,7 +568,7 @@ func (s *store) save(calHref, href, title, location string, start, end time.Time
 
 func (s *store) remove(calHref, href string) error {
 	o := s.object(calHref, href)
-	if o == nil {
+	if o == nil || s.client == nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

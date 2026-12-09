@@ -19,6 +19,7 @@ package clock
 import "C"
 
 import (
+	"encoding/json"
 	"time"
 	"unsafe"
 
@@ -39,9 +40,17 @@ func notify(err error) {
 	C.free(unsafe.Pointer(cs))
 }
 
+// calStart (re)starts the store: main account (url "" = none) and subscriptions
+// (JSON array of {url, name, color}).
+//
 //export calStart
-func calStart(url, user, pass *C.char) {
-	startStore(C.GoString(url), C.GoString(user), C.GoString(pass))
+func calStart(url, user, pass, subsJSON *C.char) {
+	var subs []subscription
+	json.Unmarshal([]byte(C.GoString(subsJSON)), &subs)
+	for i := range subs {
+		subs[i].URL = normalizeSubURL(subs[i].URL)
+	}
+	startStore(C.GoString(url), C.GoString(user), C.GoString(pass), subs)
 }
 
 //export calStop
@@ -85,6 +94,7 @@ func calQuery(from, to C.longlong, n *C.int) *C.cal_event {
 			end:       C.longlong(o.end.Unix()),
 			allDay:    cbool(o.ev.allDay),
 			recurring: cbool(o.recurring),
+			writable:  cbool(o.cal.Writable),
 			color:     C.uint(o.cal.Color),
 			title:     C.CString(o.ev.title),
 			location:  C.CString(o.ev.location),
