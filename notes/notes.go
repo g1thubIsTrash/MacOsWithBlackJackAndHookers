@@ -7,7 +7,7 @@ package notes
 
 /*
 #cgo CFLAGS: -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa
+#cgo LDFLAGS: -framework Cocoa -framework Carbon -framework UserNotifications -framework QuartzCore
 #include <stdlib.h>
 #include "notes.h"
 */
@@ -18,7 +18,7 @@ import "encoding/json"
 // Start creates the menu bar icon (if the notes module is on). Main thread, after macapp.Init.
 func Start() { C.notes_start() }
 
-func notify() { C.notes_did_change() }
+func notify(what int) { C.notes_did_change(C.int(what)) }
 
 func cstr(s string) *C.char { return C.CString(s) } // freed by the caller (free)
 
@@ -29,11 +29,6 @@ func cstr(s string) *C.char { return C.CString(s) } // freed by the caller (free
 func notesConfigure(id, url, user, pass *C.char) {
 	st.configure(C.GoString(id), C.GoString(url), C.GoString(user), C.GoString(pass))
 }
-
-// notesMigrate moves notes of the old single-folder layout into account id (once).
-//
-//export notesMigrate
-func notesMigrate(id *C.char) { migrate(C.GoString(id)) }
 
 // notesRemoveAccount deletes the local copy of an account that isn't the current one.
 //
@@ -67,15 +62,43 @@ func result(p string, err error) *C.char {
 	return cstr(p)
 }
 
-// notesWrite saves and returns the (possibly renamed) path.
+// nodeJSON: list entry as JSON, NULL on error.
+func nodeJSON(n *node, err error) *C.char {
+	if err != nil || n == nil {
+		return nil
+	}
+	b, _ := json.Marshal(n)
+	return cstr(string(b))
+}
+
+// notesWrite saves and returns the note's list entry (JSON: path – possibly renamed –, name,
+// mod, preview, conflict), NULL on error. base: the text the editor started from (NULL = don't
+// check); if the file changed meanwhile, its version is kept as a conflict copy.
 //
 //export notesWrite
-func notesWrite(p, text *C.char) *C.char { return result(st.write(C.GoString(p), C.GoString(text))) }
+func notesWrite(p, text, base *C.char) *C.char {
+	var b *string
+	if base != nil {
+		s := C.GoString(base)
+		b = &s
+	}
+	return nodeJSON(st.save(C.GoString(p), C.GoString(text), b))
+}
 
-// notesCreate makes a new note in folder ("" = top level).
+// notesKind: 0 text, 1 to-do list, 2 list, 3 Markdown (derived from the content).
+//
+//export notesKind
+func notesKind(text *C.char) C.int {
+	k, _ := analyze(C.GoString(text))
+	return C.int(k)
+}
+
+// notesCreate makes a new note of a kind (see notesKind) in folder ("" = top level).
 //
 //export notesCreate
-func notesCreate(folder *C.char) *C.char { return result(st.create(C.GoString(folder))) }
+func notesCreate(folder *C.char, kind C.int) *C.char {
+	return result(st.create(C.GoString(folder), int(kind)))
+}
 
 //export notesCreateFolder
 func notesCreateFolder(in *C.char) *C.char { return result(st.createFolder(C.GoString(in))) }
@@ -93,8 +116,34 @@ func notesMove(p, dest *C.char) *C.char { return result(st.move(C.GoString(p), C
 //export notesDelete
 func notesDelete(p *C.char) { st.remove(C.GoString(p)) }
 
+// notesSync starts a sync; force 0 = only if something changed locally since the last one.
+//
 //export notesSync
-func notesSync() { st.kick() }
+func notesSync(force C.int) { st.requestSync(force != 0) }
+
+// notesSyncing: 1 while a sync runs.
+//
+//export notesSyncing
+func notesSyncing() C.int {
+	if st.syncing.Load() {
+		return 1
+	}
+	return 0
+}
+
+// notesResolve resolves the conflict of a note: how = "mine" | "server" | "both".
+// Returns the note's (possibly new) path, NULL on error.
+//
+//export notesResolve
+func notesResolve(p, how *C.char) *C.char { return result(st.resolve(C.GoString(p), C.GoString(how))) }
+
+// notesFreshConflicts: JSON array of notes that got a conflict since the last call.
+//
+//export notesFreshConflicts
+func notesFreshConflicts() *C.char {
+	b, _ := json.Marshal(st.takeFresh())
+	return cstr(string(b))
+}
 
 // notesStatus: last sync error, "" = fine or not connected.
 //

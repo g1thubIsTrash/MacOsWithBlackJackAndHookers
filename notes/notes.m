@@ -1,8 +1,14 @@
 // Notes in the menu bar: scroll icon → popover with the folder tree on the left and the editor on
 // the right. The first line of a note is its title (and file name). A note can be a to-do list
-// (Markdown checkboxes), edited like in Google Keep. Saving happens shortly after typing; files,
-// folders and the WebDAV sync are in Go (store.go). Several servers can be set up, one is active.
+// (Markdown checkboxes), edited like in Google Keep, a list, text (which may contain lists) or
+// Markdown (shown raw); the type follows from the content (store.go: analyze). Saving happens
+// shortly after typing; files, folders and the WebDAV sync are in Go (store.go). The sync runs
+// when the notes open or close (or lose focus) and on the sync button – never in the background.
+// Several servers can be set up, one is active.
 #import <Cocoa/Cocoa.h>
+#import <Carbon/Carbon.h>
+#import <QuartzCore/QuartzCore.h>
+#import <UserNotifications/UserNotifications.h>
 #import "notes.h"
 #import "../macapp/modules.h"
 #import "_cgo_export.h"
@@ -56,26 +62,6 @@ static NSString *newID(void) {
     return [[NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-" withString:@""] substringToIndex:12].lowercaseString;
 }
 
-// Once: the old single-server settings (notes.url/notes.user, password under the user name)
-// become the first account; loose note files move into its folder (or into “On this Mac”).
-static void migrateOldSettings(void) {
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    if ([d boolForKey:@"notes.migrated"]) return;
-    NSString *url = [d stringForKey:@"notes.url"], *user = [d stringForKey:@"notes.user"];
-    NSString *target = kLocalID;
-    if (url.length && user.length) {
-        target = newID();
-        [d setObject:@[ @{@"id" : target, @"name" : hostOf(url), @"url" : url, @"user" : user} ] forKey:kAccountsKey];
-        [d setObject:target forKey:kActiveKey];
-        keychainSetPassword(target, keychainPassword(user));
-        keychainSetPassword(user, nil);
-    }
-    notesMigrate((char *)cs(target));
-    [d removeObjectForKey:@"notes.url"];
-    [d removeObjectForKey:@"notes.user"];
-    [d setBool:YES forKey:@"notes.migrated"];
-}
-
 static void configureSync(void) {
     NSString *aid = activeID();
     NSDictionary *a = accountWithID(aid);
@@ -86,7 +72,8 @@ static void configureSync(void) {
 
 // ---------- Lists (Markdown “- [ ] item”, “- [x] item”, “- item”; two spaces per level) ----------
 
-typedef NS_ENUM(NSInteger, NTMode) { NTModeText, NTModeTodo, NTModeList };
+// Same numbers as the kinds in store.go.
+typedef NS_ENUM(NSInteger, NTMode) { NTModeText, NTModeTodo, NTModeList, NTModeMarkdown };
 
 @interface NTItem : NSObject
 @property(copy) NSString *text;
@@ -228,15 +215,14 @@ static NSString *convertNote(NSString *text, NTMode to) {
 @implementation NTHandle
 - (void)resetCursorRects { [self addCursorRect:self.bounds cursor:NSCursor.openHandCursor]; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
-- (void)mouseDown:(NSEvent *)e {
-    [NSCursor.closedHandCursor push];
-    while (YES) {
-        NSEvent *ev = [self.window nextEventMatchingMask:NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp];
-        BOOL up = ev.type == NSEventTypeLeftMouseUp;
-        if (_dragged) _dragged(self, ev, up);
-        if (up) break;
-    }
-    [NSCursor pop];
+// Plain mouseDragged:/mouseUp: (no event loop of its own: a lost mouse-up must not block the app).
+- (void)mouseDown:(NSEvent *)e { [NSCursor.closedHandCursor set]; }
+- (void)mouseDragged:(NSEvent *)e {
+    if (_dragged) _dragged(self, e, NO);
+}
+- (void)mouseUp:(NSEvent *)e {
+    [NSCursor.arrowCursor set];
+    if (_dragged) _dragged(self, e, YES);
 }
 @end
 
@@ -318,7 +304,21 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     return e;
 }
 
-- (BOOL)shownOpen:(NTItem *)it { return _mode == NTModeList || !it.done; }
+// Done = the item and all its sub-items are checked.
+- (BOOL)itemDone:(NSUInteger)i {
+    NSUInteger end = [self subtreeEnd:i];
+    for (NSUInteger k = i; k < end; k++)
+        if (!_items[k].done) return NO;
+    return YES;
+}
+
+- (NSUInteger)rootOf:(NSUInteger)i {
+    while (i > 0 && _items[i].level > 0) i--;
+    return i;
+}
+
+// To-do lists: a top-level item that is done moves (with its sub-items) to the checked section.
+- (BOOL)shownOpen:(NSUInteger)i { return _mode != NTModeTodo || ![self itemDone:[self rootOf:i]]; }
 
 - (NSTextField *)field:(NSString *)value tag:(NSInteger)tag font:(NSFont *)font {
     NSTextField *f = [NSTextField textFieldWithString:value ?: @""];
@@ -368,7 +368,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
         mark = dot;
     }
     NSTextField *f = [self field:it.text tag:(NSInteger)i font:[NSFont systemFontOfSize:13]];
-    if (_mode == NTModeTodo && it.done) {
+    if (_mode == NTModeTodo && [self itemDone:i]) {
         f.textColor = NSColor.tertiaryLabelColor;
         f.attributedStringValue = [[NSAttributedString alloc]
             initWithString:it.text ?: @""
@@ -398,7 +398,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     [_stack setCustomSpacing:10 afterView:title];
     NSUInteger checked = 0;
     for (NSUInteger i = 0; i < _items.count; i++) {
-        if ([self shownOpen:_items[i]]) [self addFull:[self rowFor:i]];
+        if ([self shownOpen:i]) [self addFull:[self rowFor:i]];
         else checked++;
     }
     NSTextField *add = [self field:@"" tag:kAddTag font:[NSFont systemFontOfSize:13]];
@@ -421,7 +421,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     [_stack addArrangedSubview:disc];
     if (_showChecked)
         for (NSUInteger i = 0; i < _items.count; i++)
-            if (![self shownOpen:_items[i]]) [self addFull:[self rowFor:i]];
+            if (![self shownOpen:i]) [self addFull:[self rowFor:i]];
 }
 
 - (void)changed {
@@ -457,32 +457,24 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     [self changed];
 }
 
-// Checking an item checks its sub-items; unchecking also unchecks the items above it.
+// Checking an item checks its sub-items; unchecking changes only the item (its parents are
+// then not done anyway).
 - (void)toggle:(NSButton *)cb {
     NSUInteger i = (NSUInteger)cb.tag;
     if (i >= _items.count) return;
     BOOL done = cb.state == NSControlStateValueOn;
-    NSUInteger end = [self subtreeEnd:i];
+    NSUInteger end = done ? [self subtreeEnd:i] : i + 1;
     for (NSUInteger k = i; k < end; k++) _items[k].done = done;
-    if (!done) {
-        NSInteger lvl = _items[i].level;
-        for (NSInteger k = (NSInteger)i - 1; k >= 0 && lvl > 0; k--)
-            if (_items[k].level < lvl) {
-                _items[k].done = NO;
-                lvl = _items[k].level;
-            }
-    }
     dispatch_async(dispatch_get_main_queue(), ^{ [self rebuild]; });
     [self changed];
 }
 
-// New item at the end of the open items.
+// New item at the end of the open items (before trailing done blocks).
 - (NSUInteger)appendOpen:(NSString *)text {
     NTItem *it = [NTItem new];
     it.text = text;
     NSUInteger at = _items.count;
-    if (_mode == NTModeTodo)
-        while (at > 0 && _items[at - 1].done) at--;
+    while (at > 0 && ![self shownOpen:at - 1]) at = [self rootOf:at - 1];
     [_items insertObject:it atIndex:at];
     return at;
 }
@@ -548,10 +540,10 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     NSView *doc = _stack.superview;
     NSPoint p = [doc convertPoint:e.locationInWindow fromView:nil];
     // rows of the same section (open or checked), in display order
-    BOOL open = [self shownOpen:_items[i]];
+    BOOL open = [self shownOpen:i];
     NSMutableArray<NSNumber *> *order = [NSMutableArray array];
     for (NSUInteger k = 0; k < _items.count; k++)
-        if (_rows[@(k)] && [self shownOpen:_items[k]] == open) [order addObject:@(k)];
+        if (_rows[@(k)] && [self shownOpen:k] == open) [order addObject:@(k)];
     NSUInteger end = [self subtreeEnd:i];
     // target: before the first row whose middle is below the mouse
     NSInteger target = -1; // model index to insert before, -1 = after the last row of the section
@@ -626,7 +618,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
         }
         if (!item) return YES;
         NSUInteger at = (NSUInteger)tag + 1;
-        if (_mode == NTModeTodo && _items[tag].done) { // from a checked item: a new open one at the end
+        if (![self shownOpen:(NSUInteger)tag]) { // from the checked section: a new open one at the end
             at = [self appendOpen:@""];
         } else {
             NTItem *it = [NTItem new];
@@ -651,11 +643,253 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
 }
 @end
 
+// ---------- Text editor ----------
+// Text notes are edited as the Markdown itself (nothing is lost or converted). Lists in them get
+// some help: "- [ ]" boxes toggle on click, Enter continues a list, Tab/⇧Tab indent; checked
+// items stay where they are (no checked section) and are struck through once done.
+
+static NSRegularExpression *listLineRE(void) { // 1 indent, 2 marker, 3 box (to-do), 4 text
+    static NSRegularExpression *re;
+    if (!re) re = [NSRegularExpression regularExpressionWithPattern:@"^([ \\t]*)([-*] (?:\\[([ xX])\\](?: |$))?|[-*]$)(.*)$" options:0 error:nil];
+    return re;
+}
+
+@interface NTTextView : NSTextView
+@property BOOL lists; // text note: list help on
+@end
+
+@implementation NTTextView
+// Range of the box character (" " or "x") of the to-do line at a point, location NSNotFound if none.
+- (NSRange)boxAt:(NSPoint)p {
+    NSRange none = NSMakeRange(NSNotFound, 0);
+    NSLayoutManager *lm = self.layoutManager;
+    NSPoint q = NSMakePoint(p.x - self.textContainerOrigin.x, p.y - self.textContainerOrigin.y);
+    if (!self.string.length) return none;
+    NSUInteger g = [lm glyphIndexForPoint:q inTextContainer:self.textContainer fractionOfDistanceThroughGlyph:NULL];
+    NSRect r = [lm boundingRectForGlyphRange:NSMakeRange(g, 1) inTextContainer:self.textContainer];
+    if (!NSPointInRect(q, NSInsetRect(r, -2, -2))) return none;
+    NSUInteger ci = [lm characterIndexForGlyphAtIndex:g];
+    NSString *str = self.string;
+    NSRange line = [str lineRangeForRange:NSMakeRange(ci, 0)];
+    if (line.location == 0) return none; // title
+    NSString *l = [[str substringWithRange:line] stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet];
+    NSTextCheckingResult *m = [listLineRE() firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+    if (!m || [m rangeAtIndex:3].location == NSNotFound) return none;
+    NSRange box = [m rangeAtIndex:3];
+    NSUInteger start = line.location + [m rangeAtIndex:2].location, end = line.location + box.location + 2;
+    return ci >= start && ci < end ? NSMakeRange(line.location + box.location, 1) : none;
+}
+
+- (void)mouseDown:(NSEvent *)e {
+    if (_lists && self.editable && e.clickCount == 1) {
+        NSRange box = [self boxAt:[self convertPoint:e.locationInWindow fromView:nil]];
+        if (box.location != NSNotFound) {
+            NSString *to = [[self.string substringWithRange:box] isEqualToString:@" "] ? @"x" : @" ";
+            [self replace:box with:to];
+            return;
+        }
+    }
+    [super mouseDown:e];
+}
+
+// Undoable replacement that keeps the caret where it was (relative to the text around it).
+- (void)replace:(NSRange)r with:(NSString *)s {
+    if (![self shouldChangeTextInRange:r replacementString:s]) return;
+    NSRange sel = self.selectedRange;
+    [self.textStorage replaceCharactersInRange:r withString:s];
+    [self didChangeText];
+    NSInteger delta = (NSInteger)s.length - (NSInteger)r.length;
+    if (sel.location >= NSMaxRange(r)) sel.location = (NSUInteger)((NSInteger)sel.location + delta);
+    else if (sel.location > r.location) sel.location = MIN(sel.location, r.location + s.length);
+    sel.length = MIN(sel.length, self.string.length - MIN(sel.location, self.string.length));
+    self.selectedRange = NSMakeRange(MIN(sel.location, self.string.length), sel.length);
+}
+
+// The list line at the caret (not the title): match, line range without the newline.
+- (NSTextCheckingResult *)listLineAtCaret:(NSRange *)lineOut {
+    NSString *str = self.string;
+    NSRange sel = self.selectedRange;
+    NSRange line = [str lineRangeForRange:NSMakeRange(sel.location, 0)];
+    if (line.location == 0) return nil;
+    if (NSMaxRange(line) > line.location && [str characterAtIndex:NSMaxRange(line) - 1] == '\n') line.length--;
+    *lineOut = line;
+    NSString *l = [str substringWithRange:line];
+    return [listLineRE() firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+}
+
+// Enter continues a list (an empty item ends it), Tab/⇧Tab indent list items.
+- (BOOL)listCommand:(SEL)sel {
+    if (!_lists || self.selectedRange.length) return NO;
+    NSRange line;
+    NSTextCheckingResult *m = [self listLineAtCaret:&line];
+    if (!m) return NO;
+    NSString *indent = [self.string substringWithRange:NSMakeRange(line.location, [m rangeAtIndex:1].length)];
+    BOOL todo = [m rangeAtIndex:3].location != NSNotFound;
+    if (sel == @selector(insertNewline:)) {
+        if ([m rangeAtIndex:4].length == 0) { // empty item: end the list
+            [self replace:line with:@""];
+            return YES;
+        }
+        [self insertText:[NSString stringWithFormat:@"\n%@%@", indent, todo ? @"- [ ] " : @"- "] replacementRange:self.selectedRange];
+        return YES;
+    }
+    if (sel == @selector(insertTab:)) {
+        if (indent.length < 10) [self replace:NSMakeRange(line.location, 0) with:@"  "];
+        return YES;
+    }
+    if (sel == @selector(insertBacktab:)) {
+        NSUInteger n = [indent hasPrefix:@"\t"] ? 1 : MIN(indent.length, (NSUInteger)2);
+        if (n) [self replace:NSMakeRange(line.location, n) with:@""];
+        return YES;
+    }
+    return NO;
+}
+
+// Insert a list (todo: to-do list) at the caret, or turn the selected lines into one
+// (again: back to plain lines).
+- (void)insertList:(BOOL)todo {
+    NSString *str = self.string, *prefix = todo ? @"- [ ] " : @"- ";
+    NSRange sel = self.selectedRange;
+    NSRange lines = [str lineRangeForRange:sel];
+    if (lines.location == 0) { // title line: start the list below it
+        NSRange title = [str lineRangeForRange:NSMakeRange(0, 0)];
+        if (NSMaxRange(lines) <= NSMaxRange(title)) {
+            BOOL nl = title.length && [str characterAtIndex:NSMaxRange(title) - 1] == '\n';
+            NSUInteger at = nl ? NSMaxRange(title) - 1 : NSMaxRange(title);
+            [self replace:NSMakeRange(at, 0) with:[@"\n" stringByAppendingString:prefix]];
+            self.selectedRange = NSMakeRange(at + 1 + prefix.length, 0);
+            return;
+        }
+        lines = NSMakeRange(NSMaxRange(title), NSMaxRange(lines) - NSMaxRange(title));
+    }
+    BOOL nl = lines.length && [str characterAtIndex:NSMaxRange(lines) - 1] == '\n';
+    NSString *block = [str substringWithRange:NSMakeRange(lines.location, lines.length - (nl ? 1 : 0))];
+    NSArray<NSString *> *ls = [block componentsSeparatedByString:@"\n"];
+    BOOL all = YES; // all lines are such items already → remove the marks
+    for (NSString *l in ls) {
+        NSTextCheckingResult *m = [listLineRE() firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+        BOOL isTodo = m && [m rangeAtIndex:3].location != NSNotFound;
+        if ([l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length && (!m || isTodo != todo)) all = NO;
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *l in ls) {
+        NSTextCheckingResult *m = [listLineRE() firstMatchInString:l options:0 range:NSMakeRange(0, l.length)];
+        NSString *indent = m ? [l substringWithRange:[m rangeAtIndex:1]] : @"";
+        NSString *text = m ? [l substringWithRange:[m rangeAtIndex:4]] : l;
+        if (!m) { // keep the indentation of plain lines
+            NSUInteger k = 0;
+            while (k < l.length && ([l characterAtIndex:k] == ' ' || [l characterAtIndex:k] == '\t')) k++;
+            indent = [l substringToIndex:k];
+            text = [l substringFromIndex:k];
+        }
+        if (all) [out addObject:[indent stringByAppendingString:text]];
+        else if (!text.length && ls.count > 1) [out addObject:l]; // blank line inside a selection
+        else [out addObject:[NSString stringWithFormat:@"%@%@%@", indent, prefix, text]];
+    }
+    NSString *repl = [out componentsJoinedByString:@"\n"];
+    NSRange r = NSMakeRange(lines.location, block.length);
+    [self replace:r with:repl];
+    self.selectedRange = ls.count == 1 ? NSMakeRange(r.location + repl.length, 0) : NSMakeRange(r.location, repl.length);
+}
+@end
+
+// Styling of a text note (attributes only, the text stays as it is): bold title, dimmed list
+// marks with a clickable box, done to-do items (item and sub-items checked) struck through.
+static void styleText(NSTextStorage *ts, NSRange range) {
+    NSString *str = ts.string;
+    NSFont *body = [NSFont systemFontOfSize:13];
+    [ts setAttributes:@{NSFontAttributeName : body, NSForegroundColorAttributeName : NSColor.labelColor} range:range];
+    // lines of the range, with their to-do state, for "done" (= all deeper lines below checked)
+    NSMutableArray<NSValue *> *lines = [NSMutableArray array];
+    [str enumerateSubstringsInRange:range options:NSStringEnumerationByLines usingBlock:^(NSString *l, NSRange r, NSRange enc, BOOL *stop) {
+      [lines addObject:[NSValue valueWithRange:r]];
+    }];
+    NSUInteger n = lines.count;
+    NSInteger *level = calloc(n ?: 1, sizeof(NSInteger));
+    signed char *box = calloc(n ?: 1, 1); // -1 no to-do, 0 open, 1 checked
+    NSMutableArray *match = [NSMutableArray arrayWithCapacity:n];
+    for (NSUInteger i = 0; i < n; i++) {
+        NSRange r = lines[i].rangeValue;
+        NSString *l = [str substringWithRange:r];
+        NSTextCheckingResult *m = r.location ? [listLineRE() firstMatchInString:l options:0 range:NSMakeRange(0, l.length)] : nil;
+        [match addObject:m ?: NSNull.null];
+        box[i] = -1;
+        if (m && [m rangeAtIndex:3].location != NSNotFound) box[i] = [[l substringWithRange:[m rangeAtIndex:3]] isEqualToString:@" "] ? 0 : 1;
+        level[i] = m ? levelOf([l substringWithRange:[m rangeAtIndex:1]]) : -1;
+    }
+    for (NSUInteger i = 0; i < n; i++) {
+        NSRange r = lines[i].rangeValue;
+        if (r.location == 0) {
+            [ts addAttribute:NSFontAttributeName value:[NSFont boldSystemFontOfSize:15] range:r];
+            continue;
+        }
+        NSTextCheckingResult *m = match[i];
+        if ((id)m == NSNull.null) continue;
+        NSRange mark = NSMakeRange(r.location + [m rangeAtIndex:2].location, [m rangeAtIndex:2].length);
+        [ts addAttribute:NSForegroundColorAttributeName value:NSColor.secondaryLabelColor range:mark];
+        if (box[i] < 0) continue;
+        [ts addAttribute:NSCursorAttributeName value:NSCursor.pointingHandCursor range:mark];
+        BOOL done = box[i] == 1;
+        for (NSUInteger k = i + 1; done && k < n && level[k] > level[i]; k++)
+            if (box[k] == 0) done = NO;
+        if (done) {
+            NSRange rest = NSMakeRange(NSMaxRange(mark), NSMaxRange(r) - NSMaxRange(mark));
+            [ts addAttributes:@{NSStrikethroughStyleAttributeName : @(NSUnderlineStyleSingle),
+                                NSForegroundColorAttributeName : NSColor.tertiaryLabelColor}
+                        range:rest];
+        }
+    }
+    free(level);
+    free(box);
+}
+
+// The part to restyle after an edit: the edited lines, grown to the whole list around them
+// (a sub-item decides whether its parent is done).
+static NSRange styleRange(NSString *str, NSRange edited) {
+    NSRange r = [str lineRangeForRange:NSMakeRange(MIN(edited.location, str.length), MIN(edited.length, str.length - MIN(edited.location, str.length)))];
+    BOOL (^isList)(NSRange) = ^BOOL(NSRange line) {
+        NSString *l = [str substringWithRange:line];
+        return [listLineRE() firstMatchInString:l options:0 range:NSMakeRange(0, l.length)] != nil;
+    };
+    while (r.location > 0) {
+        NSRange prev = [str lineRangeForRange:NSMakeRange(r.location - 1, 0)];
+        if (!isList(prev)) break;
+        r = NSUnionRange(prev, r);
+    }
+    while (NSMaxRange(r) < str.length) {
+        NSRange next = [str lineRangeForRange:NSMakeRange(NSMaxRange(r), 0)];
+        if (!isList(next)) break;
+        r = NSUnionRange(r, next);
+    }
+    return r;
+}
+
 // ---------- Controller ----------
 
 @interface NTController : NSObject <NSOutlineViewDataSource, NSOutlineViewDelegate, NSTextViewDelegate, NSTextFieldDelegate,
-                                    NSPopoverDelegate>
+                                    NSPopoverDelegate, NSTextStorageDelegate, UNUserNotificationCenterDelegate>
 @end
+
+static NSString *const kHotKeyKey = @"notes.hotKey"; // combo:<keyCode>:<NSEventModifierFlags>:<display>, none = off
+static EventHotKeyRef hotKey;
+static EventHandlerRef hotKeyHandler;
+static const OSType kHotKeySignature = 'tbnt';
+
+static NSString *modeSymbol(NTMode m) {
+    switch (m) {
+    case NTModeTodo: return @"checklist";
+    case NTModeList: return @"list.bullet";
+    case NTModeMarkdown: return @"number";
+    default: return @"text.alignleft";
+    }
+}
+
+static id parseJSON(NSString *s) {
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+}
+
+static BOOL textual(NTMode m) { return m == NTModeText || m == NTModeMarkdown; }
 
 static NTController *controller;
 
@@ -665,9 +899,11 @@ static NTController *controller;
     NSPopUpButton *_accountPopup;
     NSOutlineView *_outline;
     NSScrollView *_textScroll;
-    NSTextView *_text;
+    NTTextView *_text;
     NTListView *_list;
-    NSButton *_modeButton;
+    NSButton *_modeButton, *_listButton, *_todoButton, *_syncButton;
+    NSView *_conflictBar;
+    NSRect _editorFrame;
     NSTextField *_status;
     NSButton *_delete;
     NSArray<NSDictionary *> *_tree;
@@ -677,6 +913,11 @@ static NTController *controller;
     NTMode _mode;                        // how the open note is shown
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *_order; // folder → custom order of names
     NSTimer *_saveTimer;                 // pending save after typing
+    BOOL _pending;                       // unsaved changes in the editor
+    NSString *_baseText;                 // file content the editor started from (conflict check)
+    NSString *_forcedMarkdown;           // new Markdown note: raw editor although it looks like text
+    id _resignObserver;
+    id _recordMonitor;                   // recording the global shortcut
     NSTimer *_disarm;                    // “delete” confirmation runs out
     NSDateFormatter *_time, *_date;
 }
@@ -704,10 +945,16 @@ static NTController *controller;
     _time.timeStyle = NSDateFormatterShortStyle;
     _date = [NSDateFormatter new];
     _date.dateStyle = NSDateFormatterShortStyle;
-    migrateOldSettings();
     configureSync();
     [self loadExpanded];
+    if (NSBundle.mainBundle.bundleIdentifier) UNUserNotificationCenter.currentNotificationCenter.delegate = self;
+    [self applyHotKey]; // each module's handler only takes its own hot key (by signature)
     return self;
+}
+
+- (void)toggle {
+    if (_popover.shown) [_popover close];
+    else [self show];
 }
 
 - (void)clicked:(NSStatusBarButton *)sender {
@@ -718,8 +965,7 @@ static NTController *controller;
         [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
         return;
     }
-    if (_popover.shown) [_popover close];
-    else [self show];
+    [self toggle];
 }
 
 // ---------- Popover ----------
@@ -765,7 +1011,7 @@ static NTController *controller;
     [root addSubview:ls];
     [col setWidth:L - 20];
 
-    NSButton *add = [self symbolButton:@"plus" tip:@"New note (⌘N)" action:@selector(addNote) x:6];
+    NSButton *add = [self symbolButton:@"plus" tip:@"New note: text, to-do list, list or Markdown (⌘N: text)" action:@selector(addClicked:) x:6];
     add.keyEquivalent = @"n";
     add.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     [root addSubview:add];
@@ -784,18 +1030,27 @@ static NTController *controller;
     [root addSubview:line];
 
     NSRect editor = NSMakeRect(L + 1, 0, W - L - 1, H - top);
-    _modeButton = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"text.alignleft" accessibilityDescription:@"Mode"]
-                                     target:self
-                                     action:@selector(showModeMenu:)];
-    _modeButton.bordered = NO;
-    _modeButton.toolTip = @"Text, to-do list or list";
-    _modeButton.frame = NSMakeRect(W - 34, H - top + 6, 24, 22);
-    [root addSubview:_modeButton];
+    _editorFrame = editor;
+    // top right: sync, type, insert list / to-do list (text notes)
+    _syncButton = [self symbolButton:@"arrow.triangle.2.circlepath" tip:@"Sync now" action:@selector(syncClicked) x:W - 32];
+    _modeButton = [self symbolButton:@"text.alignleft" tip:@"Text, to-do list or list" action:@selector(showModeMenu:) x:W - 60];
+    _todoButton = [self symbolButton:@"checklist" tip:@"Insert to-do list" action:@selector(insertTodo) x:W - 92];
+    _listButton = [self symbolButton:@"list.bullet" tip:@"Insert list" action:@selector(insertList) x:W - 118];
+    for (NSButton *b in @[ _syncButton, _modeButton, _todoButton, _listButton ]) {
+        b.frame = NSMakeRect(NSMinX(b.frame), H - top + 6, 24, 22);
+        [root addSubview:b];
+    }
+    _syncButton.hidden = YES; // only with a server
+    _syncButton.wantsLayer = YES;
+
+    _conflictBar = [self buildConflictBar:NSMakeRect(L + 1, H - top - 30, W - L - 1, 30)];
+    _conflictBar.hidden = YES;
+    [root addSubview:_conflictBar];
 
     _textScroll = [[NSScrollView alloc] initWithFrame:editor];
     _textScroll.hasVerticalScroller = YES;
     _textScroll.drawsBackground = NO;
-    _text = [[NSTextView alloc] initWithFrame:_textScroll.bounds];
+    _text = [[NTTextView alloc] initWithFrame:_textScroll.bounds];
     _text.autoresizingMask = NSViewWidthSizable;
     _text.richText = NO;
     _text.allowsUndo = YES;
@@ -805,6 +1060,7 @@ static NTController *controller;
     _text.automaticQuoteSubstitutionEnabled = NO;
     _text.automaticDashSubstitutionEnabled = NO;
     _text.delegate = self;
+    _text.textStorage.delegate = self;
     _textScroll.documentView = _text;
     [root addSubview:_textScroll];
 
@@ -825,20 +1081,36 @@ static NTController *controller;
 
 - (void)show {
     if (!_popover) [self buildPopover];
-    notesSync();
+    notesSync(1);
     [self fillAccountPopup];
-    [self reloadTree];
-    if (!_current) {
-        NSDictionary *first = [self firstNote:_tree];
-        if (first) [self open:first[@"path"]];
-        else [self showEditor:@""];
-    }
+    [self reloadFromDisk];
+    [self updateSyncButton];
     [NSApp activateIgnoringOtherApps:YES];
     [_popover showRelativeToRect:_item.button.bounds ofView:_item.button preferredEdge:NSRectEdgeMinY];
-    if (_mode == NTModeText) [_popover.contentViewController.view.window makeFirstResponder:_text];
+    if (textual(_mode)) [_popover.contentViewController.view.window makeFirstResponder:_text];
 }
 
-- (void)popoverDidClose:(NSNotification *)n { [self saveNow]; }
+- (void)popoverDidShow:(NSNotification *)n {
+    NSWindow *w = _popover.contentViewController.view.window;
+    if (_resignObserver || !w) return;
+    __weak NTController *weakSelf = self;
+    _resignObserver = [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidResignKeyNotification
+                                                                      object:w
+                                                                       queue:NSOperationQueue.mainQueue
+                                                                  usingBlock:^(NSNotification *note) { [weakSelf leave]; }];
+}
+
+- (void)popoverDidClose:(NSNotification *)n {
+    if (_resignObserver) [NSNotificationCenter.defaultCenter removeObserver:_resignObserver];
+    _resignObserver = nil;
+    [self leave];
+}
+
+// Closed or lost focus: save, and push local changes (sync only if there are any).
+- (void)leave {
+    [self saveNow];
+    notesSync(0);
+}
 
 // ---------- Accounts ----------
 
@@ -889,6 +1161,7 @@ static NTController *controller;
     configureSync();
     [self loadExpanded];
     _current = nil;
+    if (_popover.shown) notesSync(1);
     if (_popover) {
         [self reloadTree];
         NSDictionary *first = [self firstNote:_tree];
@@ -1062,6 +1335,12 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     [self expandSaved:_tree];
     _restoring = NO;
     [self selectPath:_current];
+    [self showStatus];
+    [self updateConflictBar];
+}
+
+- (void)showStatus {
+    if (_disarm) return; // the delete confirmation is shown
     NSString *st = take(notesStatus());
     _status.stringValue = st.length ? [@"⚠︎ " stringByAppendingString:st] : @"";
     _status.toolTip = st;
@@ -1159,6 +1438,10 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     }
     v.textField.stringValue = item[@"name"] ?: @"";
     if (!folder) {
+        BOOL conflict = [item[@"conflict"] boolValue];
+        if (conflict) v.textField.stringValue = [@"⚠︎ " stringByAppendingString:item[@"name"] ?: @""];
+        v.textField.textColor = conflict ? NSColor.systemOrangeColor : NSColor.labelColor;
+        v.toolTip = conflict ? @"Conflict with the server version – open the note to resolve it" : nil;
         NSDate *mod = [NSDate dateWithTimeIntervalSince1970:[item[@"mod"] doubleValue]];
         NSString *when = [NSCalendar.currentCalendar isDateInToday:mod] ? [_time stringFromDate:mod] : [_date stringFromDate:mod];
         NSString *preview = item[@"preview"];
@@ -1192,6 +1475,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 // A path moved or was renamed: carry the open note and expanded folders along.
 - (void)movedPath:(NSString *)from to:(NSString *)to {
     NSString *pre = [from stringByAppendingString:@"/"];
+    if ([_forcedMarkdown isEqualToString:from]) _forcedMarkdown = to;
     if ([_current isEqualToString:from]) _current = to;
     else if ([_current hasPrefix:pre]) _current = [to stringByAppendingString:[_current substringFromIndex:from.length]];
     for (NSString *e in _expanded.allObjects)
@@ -1299,57 +1583,125 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 
 // ---------- Editing ----------
 
-static NSString *modeSymbol(NTMode m) {
-    return m == NTModeTodo ? @"checklist" : m == NTModeList ? @"list.bullet" : @"text.alignleft";
-}
-
+// Shows text in the editor for its type (derived from the content).
 - (void)showEditor:(NSString *)text {
-    _mode = parseNote(text, NULL, [NSMutableArray array]);
-    _textScroll.hidden = _mode != NTModeText;
-    _list.hidden = _mode == NTModeText;
-    _modeButton.image = [NSImage imageWithSystemSymbolName:modeSymbol(_mode) accessibilityDescription:@"Mode"];
-    _modeButton.enabled = _current != nil;
-    if (_mode != NTModeText) [_list setNoteText:text mode:_mode];
+    NTMode m = (NTMode)notesKind((char *)cs(text));
+    if (_forcedMarkdown && [_current isEqualToString:_forcedMarkdown]) m = NTModeMarkdown;
+    _mode = m;
+    _textScroll.hidden = !textual(m);
+    _list.hidden = textual(m);
+    _modeButton.image = [NSImage imageWithSystemSymbolName:modeSymbol(m) accessibilityDescription:@"Type"];
+    _modeButton.enabled = _current != nil && m != NTModeMarkdown;
+    _modeButton.toolTip = m == NTModeMarkdown ? @"Markdown – edited as plain text" : @"Text, to-do list or list";
+    _listButton.hidden = _todoButton.hidden = m != NTModeText || !_current; // no lists inside lists
+    if (!textual(m)) [_list setNoteText:text mode:m];
     else {
-        _text.string = text;
+        NSFont *font = m == NTModeMarkdown ? [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular] : [NSFont systemFontOfSize:13];
+        _text.lists = m == NTModeText;
+        _text.font = font;
+        _text.typingAttributes = @{NSFontAttributeName : font, NSForegroundColorAttributeName : NSColor.labelColor};
+        _text.string = text; // text notes are styled in textStorage:willProcessEditing:
         _text.selectedRange = NSMakeRange(0, 0);
         [_text.undoManager removeAllActions];
     }
     _text.editable = _current != nil;
 }
 
-- (NSString *)editorText { return _mode == NTModeText ? _text.string : _list.noteText; }
+- (void)textStorage:(NSTextStorage *)ts
+    willProcessEditing:(NSTextStorageEditActions)actions
+                 range:(NSRange)r
+        changeInLength:(NSInteger)delta {
+    if ((actions & NSTextStorageEditedCharacters) && _mode == NTModeText && ts.length) styleText(ts, styleRange(ts.string, r));
+}
+
+- (NSString *)editorText { return textual(_mode) ? _text.string : _list.noteText; }
 
 - (void)open:(NSString *)p {
     [self saveNow];
+    if (![p isEqualToString:_forcedMarkdown]) _forcedMarkdown = nil;
     _current = p;
-    [self showEditor:take(notesRead((char *)cs(p))) ?: @""];
+    NSString *t = take(notesRead((char *)cs(p))) ?: @"";
+    [self showEditor:t];
+    _baseText = t;
     [self selectPath:p];
+    [self updateConflictBar];
 }
 
 - (void)textDidChange:(NSNotification *)n { [self scheduleSave]; }
 
+- (BOOL)textView:(NSTextView *)tv doCommandBySelector:(SEL)sel { return tv == _text && [_text listCommand:sel]; }
+
+- (NSMenu *)textView:(NSTextView *)tv menu:(NSMenu *)menu forEvent:(NSEvent *)e atIndex:(NSUInteger)i {
+    if (_mode != NTModeText || !_current) return menu;
+    [menu insertItem:NSMenuItem.separatorItem atIndex:0];
+    NSArray *titles = @[ @"Insert To-do List", @"Insert List" ];
+    SEL actions[2] = {@selector(insertTodo), @selector(insertList)};
+    for (NSInteger k = 1; k >= 0; k--) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:titles[k] action:actions[k] keyEquivalent:@""];
+        it.target = self;
+        [menu insertItem:it atIndex:0];
+    }
+    return menu;
+}
+
+- (void)insertTodo {
+    [_text.window makeFirstResponder:_text];
+    [_text insertList:YES];
+}
+
+- (void)insertList {
+    [_text.window makeFirstResponder:_text];
+    [_text insertList:NO];
+}
+
 - (void)scheduleSave {
+    _pending = YES;
     [_saveTimer invalidate];
     _saveTimer = [NSTimer scheduledTimerWithTimeInterval:0.6 target:self selector:@selector(saveNow) userInfo:nil repeats:NO];
 }
 
+// Saves pending changes. Updates only the note's row – the whole list only on a rename or a
+// new conflict copy.
 - (void)saveNow {
-    if (!_saveTimer) return;
     [_saveTimer invalidate];
     _saveTimer = nil;
+    if (!_pending) return;
+    _pending = NO;
     if (!_current) return;
-    NSString *p = take(notesWrite((char *)cs(_current), (char *)cs(self.editorText)));
-    if (!p) {
+    NSString *text = self.editorText;
+    NSDictionary *n = parseJSON(take(notesWrite((char *)cs(_current), (char *)cs(text), _baseText ? (char *)_baseText.UTF8String : NULL)));
+    if (![n isKindOfClass:NSDictionary.class]) {
         _status.stringValue = @"⚠︎ Could not save";
         return;
     }
-    if (![p isEqualToString:_current]) [self movedPath:_current to:p];
-    _current = p;
-    [self reloadTree]; // title, order and preview
+    _baseText = text;
+    NSString *p = n[@"path"];
+    BOOL wasConflict = [[self find:_current in:_tree][@"conflict"] boolValue], conflict = [n[@"conflict"] boolValue];
+    if (![p isEqualToString:_current]) {
+        [self movedPath:_current to:p];
+        _current = p;
+        [self reloadTree];
+    } else if (conflict != wasConflict) {
+        [self reloadTree];
+    } else {
+        [self updateNode:n];
+    }
+    if (conflict && !wasConflict) [self checkConflicts];
 }
 
-// Mode menu: text, to-do list (checkboxes, Google Keep style) or list (bullets).
+- (void)updateNode:(NSDictionary *)n {
+    NSMutableDictionary *node = (NSMutableDictionary *)[self find:n[@"path"] in:_tree];
+    if (![node isKindOfClass:NSMutableDictionary.class]) {
+        [self reloadTree];
+        return;
+    }
+    node[@"name"] = n[@"name"] ?: @"";
+    node[@"mod"] = n[@"mod"] ?: @0;
+    node[@"preview"] = n[@"preview"] ?: @"";
+    [_outline reloadItem:node];
+}
+
+// Type menu: text, to-do list (checkboxes, Google Keep style) or list (bullets) – converts the note.
 - (void)showModeMenu:(NSButton *)sender {
     if (!_current) return;
     NSMenu *m = [NSMenu new];
@@ -1368,25 +1720,47 @@ static NSString *modeSymbol(NTMode m) {
 - (void)modeChosen:(NSMenuItem *)sender {
     NTMode to = sender.tag;
     if (!_current || to == _mode) return;
-    NSString *converted = convertNote(self.editorText, to);
-    [self showEditor:converted];
-    _saveTimer = [NSTimer scheduledTimerWithTimeInterval:60 target:self selector:@selector(saveNow) userInfo:nil repeats:NO];
+    [self showEditor:convertNote(self.editorText, to)];
+    _pending = YES;
     [self saveNow];
-    if (_mode == NTModeText) [_text.window makeFirstResponder:_text];
+    if (textual(_mode)) [_text.window makeFirstResponder:_text];
     else [_list focusTitle];
 }
 
-- (void)addNote {
+// Plus button: menu of the note types; ⌘N makes a text note.
+- (void)addClicked:(NSButton *)sender {
+    if (NSApp.currentEvent.type == NSEventTypeKeyDown) {
+        [self addNote:NTModeText];
+        return;
+    }
+    NSMenu *m = [NSMenu new];
+    NSArray *names = @[ @"Text", @"To-do List", @"List", @"Markdown" ];
+    for (NSInteger i = 0; i < 4; i++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:names[i] action:@selector(addChosen:) keyEquivalent:@""];
+        it.target = self;
+        it.tag = i;
+        it.image = [NSImage imageWithSystemSymbolName:modeSymbol(i) accessibilityDescription:nil];
+        [m addItem:it];
+    }
+    [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
+}
+
+- (void)addChosen:(NSMenuItem *)it { [self addNote:it.tag]; }
+
+// New note of a type: to-do lists and lists start with an empty item (so the type follows from
+// the content); a Markdown note keeps the raw editor until another note is opened.
+- (void)addNote:(NTMode)kind {
     [self saveNow];
     NSString *folder = [self targetFolder];
-    NSString *p = take(notesCreate((char *)cs(folder)));
+    NSString *p = take(notesCreate((char *)cs(folder), kind == NTModeMarkdown ? NTModeText : kind));
     if (!p) return;
     if (folder.length) [_expanded addObject:folder];
     [self saveExpanded];
+    _forcedMarkdown = kind == NTModeMarkdown ? p : nil;
     _current = p;
     [self reloadTree];
     [self open:p];
-    if (_mode != NTModeText) [_list focusTitle];
+    if (!textual(_mode)) [_list focusTitle];
     else {
         _text.selectedRange = NSMakeRange(0, [_text.string rangeOfString:@"\n"].location); // title selected: type to replace
         [_text.window makeFirstResponder:_text];
@@ -1418,7 +1792,7 @@ static NSString *modeSymbol(NTMode m) {
         _disarm = [NSTimer scheduledTimerWithTimeInterval:3 repeats:NO block:^(NSTimer *t) {
           self->_disarm = nil;
           self->_delete.contentTintColor = nil;
-          [self reloadTree];
+          [self showStatus];
         }];
         return;
     }
@@ -1429,6 +1803,7 @@ static NSString *modeSymbol(NTMode m) {
     if ([_current isEqualToString:p] || [_current hasPrefix:[p stringByAppendingString:@"/"]]) {
         [_saveTimer invalidate];
         _saveTimer = nil;
+        _pending = NO;
         _current = nil;
     }
     notesDelete((char *)cs(p));
@@ -1440,21 +1815,285 @@ static NSString *modeSymbol(NTMode m) {
     }
 }
 
-// Go changed something (sync): refresh the tree, and the open note if it isn't being edited.
-- (void)changed {
-    if (!_popover.shown) return;
+// Go changed something (what: 1 files, 2 status, 4 sync started/ended).
+- (void)changed:(int)what {
+    if (what & 4) [self updateSyncButton];
+    if (_popover.shown) {
+        if (what & 1) [self reloadFromDisk];
+        else if (what & 2) [self showStatus];
+    }
+    if (what & 4) [self checkConflicts];
+}
+
+// Refresh the tree, and the open note if it has no unsaved changes.
+- (void)reloadFromDisk {
     [self reloadTree];
-    if (_current && !_saveTimer) {
+    if (_current && !_pending) {
         NSString *t = take(notesRead((char *)cs(_current)));
-        if (t && ![t isEqualToString:self.editorText]) {
+        if (t && ![t isEqualToString:_baseText]) {
             NSRange sel = _text.selectedRange;
             [self showEditor:t];
-            if (_mode == NTModeText) _text.selectedRange = NSMakeRange(MIN(sel.location, t.length), 0);
+            _baseText = t;
+            if (textual(_mode)) _text.selectedRange = NSMakeRange(MIN(sel.location, t.length), 0);
         }
     } else if (!_current) {
         NSDictionary *first = [self firstNote:_tree];
         if (first) [self open:first[@"path"]];
+        else [self showEditor:@""];
     }
+}
+
+// ---------- Sync button ----------
+
+- (void)syncClicked {
+    [self saveNow];
+    notesSync(1);
+}
+
+// Shown with a server; turns (and is disabled) while a sync runs.
+- (void)updateSyncButton {
+    if (!_syncButton) return;
+    _syncButton.hidden = accountWithID(activeID()) == nil;
+    BOOL busy = notesSyncing() != 0;
+    _syncButton.enabled = !busy;
+    CALayer *l = _syncButton.layer;
+    if (busy && ![l animationForKey:@"spin"]) {
+        CGRect f = l.frame;
+        l.anchorPoint = CGPointMake(0.5, 0.5);
+        l.position = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        a.fromValue = @0;
+        a.toValue = @(-2 * M_PI);
+        a.duration = 1;
+        a.repeatCount = HUGE_VALF;
+        [l addAnimation:a forKey:@"spin"];
+    } else if (!busy) {
+        [l removeAnimationForKey:@"spin"];
+    }
+}
+
+// ---------- Conflicts ----------
+
+- (NSView *)buildConflictBar:(NSRect)frame {
+    NSBox *bar = [[NSBox alloc] initWithFrame:frame];
+    bar.boxType = NSBoxCustom;
+    bar.borderWidth = 0;
+    bar.contentViewMargins = NSZeroSize;
+    bar.fillColor = [NSColor.systemOrangeColor colorWithAlphaComponent:0.15];
+    NSTextField *label = [NSTextField labelWithString:@"⚠︎ Conflict with the server version"];
+    label.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    label.toolTip = @"This note was changed here and on the server. The server version is kept as a "
+                    @"note of its own named “… (conflict …)”.";
+    [label setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSMutableArray *views = [NSMutableArray arrayWithObject:label];
+    NSArray *titles = @[ @"Keep Mine", @"Keep Server", @"Keep Both" ];
+    NSArray *tips = @[ @"Keep this note as it is and delete the server version",
+                       @"Replace this note with the server version", @"Keep the server version as a separate note" ];
+    for (NSInteger i = 0; i < 3; i++) {
+        NSButton *b = [NSButton buttonWithTitle:titles[i] target:self action:@selector(resolveClicked:)];
+        b.controlSize = NSControlSizeSmall;
+        b.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+        b.tag = i;
+        b.toolTip = tips[i];
+        [views addObject:b];
+    }
+    NSStackView *s = [NSStackView stackViewWithViews:views];
+    s.spacing = 6;
+    s.edgeInsets = NSEdgeInsetsMake(0, 10, 0, 8);
+    [s setCustomSpacing:12 afterView:label];
+    s.frame = bar.contentView.bounds;
+    s.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [bar.contentView addSubview:s];
+    return bar;
+}
+
+// Shows the bar above the editor when the open note has a conflict.
+- (void)updateConflictBar {
+    if (!_conflictBar) return;
+    BOOL show = _current && [[self find:_current in:_tree][@"conflict"] boolValue];
+    if (show == !_conflictBar.hidden) return;
+    _conflictBar.hidden = !show;
+    NSRect f = _editorFrame;
+    if (show) f.size.height -= NSHeight(_conflictBar.frame);
+    _textScroll.frame = f;
+    _list.frame = f;
+}
+
+- (void)resolveClicked:(NSButton *)b {
+    if (!_current || b.tag < 0 || b.tag > 2) return;
+    [self saveNow];
+    NSString *p = take(notesResolve((char *)cs(_current), (char *)cs(@[ @"mine", @"server", @"both" ][(NSUInteger)b.tag])));
+    if (!p) {
+        _status.stringValue = @"⚠︎ Could not resolve the conflict";
+        return;
+    }
+    if (![p isEqualToString:_current]) [self movedPath:_current to:p];
+    _current = p;
+    [self reloadTree];
+    NSString *t = take(notesRead((char *)cs(p))) ?: @"";
+    if (![t isEqualToString:_baseText]) [self showEditor:t];
+    _baseText = t;
+}
+
+// New conflicts: a notification, unless the notes are open in front (then the list shows them).
+- (void)checkConflicts {
+    NSArray *fresh = parseJSON(take(notesFreshConflicts()));
+    if (![fresh isKindOfClass:NSArray.class] || !fresh.count) return;
+    if (_popover.shown && _popover.contentViewController.view.window.isKeyWindow) return;
+    if (!NSBundle.mainBundle.bundleIdentifier) return;
+    NSString *first = fresh.firstObject;
+    NSString *name = first.lastPathComponent.stringByDeletingPathExtension;
+    UNMutableNotificationContent *c = [UNMutableNotificationContent new];
+    c.title = @"Notes: sync conflict";
+    c.body = fresh.count == 1 ? [NSString stringWithFormat:@"“%@” was changed here and on the server. Click to choose which version to keep.", name]
+                              : [NSString stringWithFormat:@"“%@” and %lu more notes were changed here and on the server.", name,
+                                                           (unsigned long)fresh.count - 1];
+    c.userInfo = @{@"notesPath" : first, @"account" : activeID()};
+    UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:@"notes.conflict" content:c trigger:nil];
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+                          completionHandler:^(BOOL granted, NSError *err) {
+                            if (granted) [center addNotificationRequest:req withCompletionHandler:nil];
+                          }];
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))done {
+    NSDictionary *info = response.notification.request.content.userInfo;
+    NSString *p = info[@"notesPath"], *acc = info[@"account"];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (![p isKindOfClass:NSString.class]) return;
+      if (!self->_popover.shown) [self show];
+      if ([acc isEqualToString:activeID()] && [self find:p in:self->_tree]) [self open:p];
+    });
+    done();
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)n
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
+    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+}
+
+// ---------- Global shortcut (Carbon hot key: no polling, costs nothing while idle) ----------
+
+static OSStatus hotKeyPressed(EventHandlerCallRef ref, EventRef e, void *ctx) {
+    EventHotKeyID hid;
+    if (GetEventParameter(e, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof hid, NULL, &hid) != noErr ||
+        hid.signature != kHotKeySignature)
+        return eventNotHandledErr; // another module's hot key
+    dispatch_async(dispatch_get_main_queue(), ^{ [controller toggle]; });
+    return noErr;
+}
+
+// (Re)installs the handler and registers the key.
+- (void)applyHotKey {
+    if (hotKey) UnregisterEventHotKey(hotKey);
+    if (hotKeyHandler) RemoveEventHandler(hotKeyHandler);
+    hotKey = NULL;
+    hotKeyHandler = NULL;
+    NSArray<NSString *> *parts = [[NSUserDefaults.standardUserDefaults stringForKey:kHotKeyKey] componentsSeparatedByString:@":"];
+    if (parts.count < 3 || ![parts[0] isEqualToString:@"combo"]) return;
+    EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
+    InstallApplicationEventHandler(hotKeyPressed, 1, &spec, NULL, &hotKeyHandler);
+    NSEventModifierFlags f = (NSEventModifierFlags)parts[2].longLongValue;
+    UInt32 mods = ((f & NSEventModifierFlagCommand) ? cmdKey : 0) | ((f & NSEventModifierFlagOption) ? optionKey : 0) |
+                  ((f & NSEventModifierFlagControl) ? controlKey : 0) | ((f & NSEventModifierFlagShift) ? shiftKey : 0);
+    EventHotKeyID hid = {kHotKeySignature, 1};
+    RegisterEventHotKey((UInt32)parts[1].intValue, mods, hid, GetApplicationEventTarget(), 0, &hotKey);
+}
+
+static NSString *hotKeyDisplay(void) {
+    NSArray<NSString *> *parts = [[NSUserDefaults.standardUserDefaults stringForKey:kHotKeyKey] componentsSeparatedByString:@":"];
+    return parts.count >= 4 && [parts[0] isEqualToString:@"combo"] ? parts[3] : nil;
+}
+
+static NSString *keyName(NSEvent *e) {
+    switch (e.keyCode) {
+    case 49: return @"Space";
+    case 36: return @"↩";
+    case 48: return @"⇥";
+    case 51: return @"⌫";
+    case 123: return @"←";
+    case 124: return @"→";
+    case 125: return @"↓";
+    case 126: return @"↑";
+    }
+    NSString *c = e.charactersIgnoringModifiers;
+    if (c.length == 1 && [c characterAtIndex:0] >= NSF1FunctionKey && [c characterAtIndex:0] <= NSF20FunctionKey)
+        return [NSString stringWithFormat:@"F%d", [c characterAtIndex:0] - NSF1FunctionKey + 1];
+    return c.uppercaseString;
+}
+
+// Settings control: button that records a key combination, and one that clears it.
+- (NSView *)hotKeyControl {
+    NSString *display = hotKeyDisplay();
+    NSButton *rec = [NSButton buttonWithTitle:_recordMonitor ? @"Type a shortcut… (Esc cancels)" : display ?: @"Record Shortcut…"
+                                       target:self
+                                       action:@selector(recordHotKey)];
+    NSButton *clear = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:@"Clear"]
+                                         target:self
+                                         action:@selector(clearHotKey)];
+    clear.bordered = NO;
+    clear.toolTip = @"No shortcut";
+    clear.hidden = display == nil;
+    NSStackView *s = [NSStackView stackViewWithViews:@[ rec, clear ]];
+    s.spacing = 4;
+    return s;
+}
+
+- (void)hotKeyChanged {
+    [self applyHotKey];
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil];
+}
+
+- (void)clearHotKey {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:kHotKeyKey];
+    [self hotKeyChanged];
+}
+
+- (void)recordHotKey {
+    if (_recordMonitor) return;
+    __weak NTController *weakSelf = self;
+    _recordMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskLeftMouseDown
+                                                           handler:^NSEvent *(NSEvent *e) {
+                                                             return [weakSelf recordEvent:e] ? nil : e;
+                                                           }];
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil]; // "Type a shortcut…"
+}
+
+- (void)stopRecording {
+    if (_recordMonitor) [NSEvent removeMonitor:_recordMonitor];
+    _recordMonitor = nil;
+    [self hotKeyChanged];
+}
+
+// While recording: the next key combination with ⌘, ⌥ or ⌃ (Esc or a click cancels).
+- (BOOL)recordEvent:(NSEvent *)e {
+    if (e.type == NSEventTypeLeftMouseDown) {
+        [self stopRecording];
+        return NO;
+    }
+    NSEventModifierFlags f = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                                                NSEventModifierFlagControl | NSEventModifierFlagShift);
+    if (e.keyCode == 53 && !f) {
+        [self stopRecording];
+        return YES;
+    }
+    if (!(f & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl))) {
+        NSBeep();
+        return YES;
+    }
+    NSString *mods = [NSString stringWithFormat:@"%@%@%@%@", (f & NSEventModifierFlagControl) ? @"⌃" : @"",
+                                                (f & NSEventModifierFlagOption) ? @"⌥" : @"",
+                                                (f & NSEventModifierFlagShift) ? @"⇧" : @"",
+                                                (f & NSEventModifierFlagCommand) ? @"⌘" : @""];
+    NSString *display = [[mods stringByAppendingString:keyName(e)] stringByReplacingOccurrencesOfString:@":" withString:@""];
+    [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithFormat:@"combo:%u:%lu:%@", e.keyCode, (unsigned long)f, display]
+                                            forKey:kHotKeyKey];
+    [self stopRecording];
+    return YES;
 }
 
 // ---------- Advanced Settings ----------
@@ -1489,8 +2128,8 @@ void notes_start(void) {
     controller = [NTController new];
 }
 
-void notes_did_change(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{ [controller changed]; });
+void notes_did_change(int what) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [controller changed:what]; });
 }
 
 void notes_add_settings(SettingsSection section, SettingsRow row) {
@@ -1507,6 +2146,8 @@ void notes_add_settings(SettingsSection section, SettingsRow row) {
     row(@"Notes on", s,
         @"Where the notes are: only on this Mac, or synced with a WebDAV server (Nextcloud …). "
         @"Switch any time; each server keeps its own notes.");
+    row(@"Shortcut", [controller hotKeyControl],
+        @"Opens and closes the notes from anywhere. None by default (⌘⇧N is taken by Finder and browsers).");
     NSString *st = take(notesStatus());
     if (st.length) {
         NSTextField *t = [NSTextField wrappingLabelWithString:st];

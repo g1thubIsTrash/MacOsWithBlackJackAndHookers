@@ -33,7 +33,7 @@ func newTestStore(t *testing.T, url string) *store {
 
 func syncOK(t *testing.T, s *store) {
 	t.Helper()
-	if err := s.sync(context.Background(), s.dav); err != nil {
+	if _, err := s.sync(context.Background(), s.dav); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -46,7 +46,7 @@ func exists(s *store, rel string) bool {
 func TestSync(t *testing.T) {
 	url, _ := testServer(t)
 	a, b := newTestStore(t, url), newTestStore(t, url)
-	name, _ := a.create("")
+	name, _ := a.create("", kindText)
 	name, _ = a.write(name, "Einkauf\nMilch")
 	if name != "Einkauf.md" {
 		t.Fatalf("name %q", name)
@@ -96,7 +96,7 @@ func TestFolders(t *testing.T) {
 	f, _ := a.createFolder("")
 	f, _ = a.rename(f, "Arbeit")
 	sub, _ := a.createFolder(f)
-	n, _ := a.create(sub)
+	n, _ := a.create(sub, kindText)
 	n, _ = a.write(n, "Plan\n- [ ] eins\n- [x] zwei")
 	if n != "Arbeit/New Folder/Plan.md" {
 		t.Fatalf("path %q", n)
@@ -143,7 +143,7 @@ func TestFolders(t *testing.T) {
 
 	// deleted on a, but b added a note meanwhile → the folder stays everywhere
 	a.remove("Arbeit")
-	b.create("Arbeit")
+	b.create("Arbeit", kindText)
 	syncOK(t, a)
 	syncOK(t, b)
 	syncOK(t, a)
@@ -187,9 +187,216 @@ func TestRenameCaseOnly(t *testing.T) {
 }
 
 func mustCreate(t *testing.T, s *store) string {
-	p, err := s.create("")
+	p, err := s.create("", kindText)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return p
+}
+
+func TestKind(t *testing.T) {
+	for _, c := range []struct {
+		text string
+		kind int
+	}{
+		{"T\n\nsome text", kindText},
+		{"T", kindText},
+		{"# Title\nplain", kindText}, // the title line doesn't count
+		{"T\n- [ ] a\n  - [x] b\n- [X] c", kindTodo},
+		{"T\n- [ ] ", kindTodo},
+		{"T\n- a\n  - b\n\n* c", kindList},
+		{"T\n- ", kindList},
+		{"T\n- [ ] a\n- b", kindText}, // mixed: a text with lists
+		{"T\ntext\n- [ ] a", kindText},
+		{"T\n## Heading", kindMarkdown},
+		{"T\n- [ ] see [doc](https://x.y)", kindMarkdown},
+		{"T\n```\ncode\n```", kindMarkdown},
+		{"T\n| a | b |\n|---|---|", kindMarkdown},
+		{"T\na | b\n--- | ---", kindMarkdown},
+		{"T\n> quote", kindMarkdown},
+		{"T\n---", kindMarkdown},
+		{"T\nsome **bold** text", kindMarkdown},
+		{"T\n![img](a.png)", kindMarkdown},
+		{"T\n#hashtag and a_b_c", kindText},
+	} {
+		if k, _ := analyze(c.text); k != c.kind {
+			t.Errorf("%q: kind %d, want %d", c.text, k, c.kind)
+		}
+	}
+}
+
+// A to-do item is done only when it and all its sub-items are checked.
+func TestDoneWithChildren(t *testing.T) {
+	for text, want := range map[string]string{
+		"T\n- [x] a\n  - [ ] b\n":                     "0/2 done",
+		"T\n- [x] a\n  - [x] b\n- [ ] c":              "2/3 done",
+		"T\n- [x] a\n  - [x] b\n    - [ ] c\n- [x] d": "1/4 done",
+		"T\n- [ ] a\n  - [x] b\n":                     "1/2 done",
+	} {
+		if p := preview([]byte(text)); p != want {
+			t.Errorf("%q: %q, want %q", text, p, want)
+		}
+	}
+	// levels grow by at most one: an over-indented item is a child of the item above
+	_, items := analyze("T\n- [x] a\n      - [ ] b")
+	if items[1].level != 1 || complete(items, 0) {
+		t.Fatalf("items %+v", items)
+	}
+}
+
+func TestCreateKinds(t *testing.T) {
+	d := t.TempDir()
+	s := &store{base: d, dir: filepath.Join(d, "acc")}
+	os.MkdirAll(s.dir, 0o700)
+	for _, k := range []int{kindText, kindTodo, kindList} {
+		p, err := s.create("", k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		txt, _ := s.read(p)
+		if got, _ := analyze(txt); got != k {
+			t.Errorf("new note of kind %d is %d: %q", k, got, txt)
+		}
+	}
+}
+
+// Sync conflict: both versions kept, marked, resolvable.
+func TestConflictResolve(t *testing.T) {
+	url, _ := testServer(t)
+	a, b := newTestStore(t, url), newTestStore(t, url)
+	p, _ := a.create("", kindText)
+	p, _ = a.write(p, "Plan\nv1")
+	syncOK(t, a)
+	syncOK(t, b)
+	a.write(p, "Plan\nA")
+	b.write(p, "Plan\nB")
+	syncOK(t, a)
+	syncOK(t, b)
+	if f := b.takeFresh(); len(f) != 1 || f[0] != p {
+		t.Fatalf("fresh %v", f)
+	}
+	n := b.noteNode(p)
+	if n == nil || !n.Conflict {
+		t.Fatalf("not marked: %+v", n)
+	}
+	cp := b.conflicts[p]
+	if txt, _ := b.read(cp); txt != "Plan\nA" {
+		t.Fatalf("conflict copy %q", txt)
+	}
+	// the mark follows a rename of the note
+	p2, _ := b.write(p, "Plan 2\nB")
+	if b.conflicts[p2] != cp {
+		t.Fatalf("conflicts %v", b.conflicts)
+	}
+	got, err := b.resolve(p2, "server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if txt, _ := b.read(got); txt != "Plan\nA" || exists(b, cp) || len(b.conflicts) != 0 {
+		t.Fatalf("server: %q at %q, copy left %v", txt, got, exists(b, cp))
+	}
+	syncOK(t, b)
+	syncOK(t, a)
+	if len(a.tree()) != 1 {
+		t.Fatalf("a: %d notes", len(a.tree()))
+	}
+
+	// keep both: the copy stays as a note, the mark goes
+	a.write(got, "Plan\nA2")
+	b.write(got, "Plan\nB2")
+	syncOK(t, a)
+	syncOK(t, b)
+	if _, err := b.resolve(got, "both"); err != nil || len(b.conflicts) != 0 || len(b.tree()) != 2 {
+		t.Fatalf("both: %v %v %d", err, b.conflicts, len(b.tree()))
+	}
+	// the conflicts survive a restart (account switch)
+	b.write(b.tree()[0].Path, "Plan\nB3")
+	a.write(got, "Plan\nA3")
+	syncOK(t, a)
+	syncOK(t, b)
+	b.loadConflicts()
+	if len(b.conflicts) != 1 {
+		t.Fatalf("not persisted: %v", b.conflicts)
+	}
+}
+
+// Saving must not silently overwrite a version the sync downloaded while the editor had changes.
+func TestSaveAfterDownloadIsConflict(t *testing.T) {
+	d := t.TempDir()
+	s := &store{base: d, dir: filepath.Join(d, "acc")}
+	os.MkdirAll(s.dir, 0o700)
+	p, _ := s.create("", kindText)
+	base := "Note\nold"
+	p, _ = s.write(p, base)
+	os.WriteFile(s.abs(p), []byte("Note\nfrom the server"), 0o600) // what a sync download does
+	n, err := s.save(p, "Note\nmine", &base)
+	if err != nil || !n.Conflict {
+		t.Fatalf("no conflict: %+v %v", n, err)
+	}
+	if txt, _ := s.read(p); txt != "Note\nmine" {
+		t.Fatalf("note %q", txt)
+	}
+	if txt, _ := s.read(s.conflicts[p]); txt != "Note\nfrom the server" {
+		t.Fatalf("copy %q", txt)
+	}
+	// same base as on disk: no conflict
+	cur := "Note\nmine"
+	if n, _ := s.save(p, "Note\nmine 2", &cur); len(s.conflicts) != 1 || n.Path != p {
+		t.Fatalf("unexpected: %+v %v", n, s.conflicts)
+	}
+	if _, err := s.resolve(p, "mine"); err != nil || len(s.conflicts) != 0 || len(s.tree()) != 1 {
+		t.Fatalf("mine: %v %v", err, s.conflicts)
+	}
+}
+
+// Deleting a folder must not delete files on the server that aren't notes.
+func TestFolderDeleteKeepsOtherFiles(t *testing.T) {
+	url, srvDir := testServer(t)
+	a := newTestStore(t, url)
+	f, _ := a.createFolder("")
+	n, _ := a.create(f, kindText)
+	a.write(n, "X\ny")
+	syncOK(t, a)
+	other := filepath.Join(srvDir, "Notes", f, "picture.png")
+	os.WriteFile(other, []byte("png"), 0o600)
+	a.remove(f)
+	syncOK(t, a)
+	if _, err := os.Stat(other); err != nil {
+		t.Fatal("other file deleted:", err)
+	}
+	if _, err := os.Stat(filepath.Join(srvDir, "Notes", f, "X.md")); err == nil {
+		t.Fatal("note not deleted on the server")
+	}
+	if !exists(a, f) {
+		t.Fatal("kept folder should come back here")
+	}
+}
+
+// Unchanged files are recognized by size and mtime; only local changes ask for a sync.
+func TestStampsAndDirty(t *testing.T) {
+	url, _ := testServer(t)
+	a := newTestStore(t, url)
+	p, _ := a.create("", kindText)
+	p, _ = a.write(p, "S\nx")
+	syncOK(t, a)
+	if a.dirty {
+		t.Fatal("dirty after sync")
+	}
+	fs := a.state.Files[p]
+	if fs.Size == 0 || fs.MTime == 0 {
+		t.Fatalf("no stamp: %+v", fs)
+	}
+	// a wrong hash in the state is not noticed while size and mtime match: the file isn't read
+	fs.Hash = "x"
+	a.state.Files[p] = fs
+	if h := a.quickHash(p); h != "x" {
+		t.Fatalf("file was read: %s", h)
+	}
+	a.write(p, "S\nchanged")
+	if !a.dirty {
+		t.Fatal("not dirty after a write")
+	}
+	if h := a.quickHash(p); h != hashOf([]byte("S\nchanged")) {
+		t.Fatal("change not seen")
+	}
 }

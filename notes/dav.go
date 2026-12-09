@@ -111,10 +111,12 @@ type multistatus struct {
 	} `xml:"DAV: response"`
 }
 
-// listing of the whole tree: relative paths ("a/b.md") → etag, and the folders ("a", "a/c").
+// listing of a folder tree: relative paths ("a/b.md") → etag, the folders ("a", "a/c"), and
+// other files (not notes, or hidden) – only counted, never synced.
 type listing struct {
 	files   map[string]remoteFile
 	folders map[string]bool
+	others  map[string]bool
 }
 
 func (d *dav) folderURL(rel string) string {
@@ -124,17 +126,18 @@ func (d *dav) folderURL(rel string) string {
 	return d.fileURL(rel + "/")
 }
 
-// list walks the folder tree with Depth 1 requests (Nextcloud refuses Depth infinity);
-// creates the base folder if missing.
+// errNoRoot: the folder to list doesn't exist on the server.
 var errNoRoot = errors.New("notes: sync folder missing on the server")
 
-func (d *dav) list(ctx context.Context) (*listing, error) {
-	l := &listing{files: map[string]remoteFile{}, folders: map[string]bool{}}
-	queue := []string{""}
+// list walks the folder tree from folder start ("" = the sync folder) with Depth 1 requests
+// (Nextcloud refuses Depth infinity).
+func (d *dav) list(ctx context.Context, start string) (*listing, error) {
+	l := &listing{files: map[string]remoteFile{}, folders: map[string]bool{}, others: map[string]bool{}}
+	queue := []string{start}
 	for len(queue) > 0 {
 		rel := queue[0]
 		queue = queue[1:]
-		sub, err := d.listOne(ctx, rel, l)
+		sub, err := d.listOne(ctx, rel, rel == start, l)
 		if err != nil {
 			return nil, err
 		}
@@ -143,14 +146,15 @@ func (d *dav) list(ctx context.Context) (*listing, error) {
 	return l, nil
 }
 
-func (d *dav) listOne(ctx context.Context, rel string, l *listing) ([]string, error) {
-	body := []byte(`<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>`)
-	resp, err := d.do(ctx, "PROPFIND", d.folderURL(rel), map[string]string{"Depth": "1", "Content-Type": "application/xml"}, body)
+const propfindBody = `<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:resourcetype/></d:prop></d:propfind>`
+
+func (d *dav) listOne(ctx context.Context, rel string, root bool, l *listing) ([]string, error) {
+	resp, err := d.do(ctx, "PROPFIND", d.folderURL(rel), map[string]string{"Depth": "1", "Content-Type": "application/xml"}, []byte(propfindBody))
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound && rel == "" {
+	if resp.StatusCode == http.StatusNotFound && root {
 		return nil, errNoRoot
 	}
 	if resp.StatusCode != http.StatusMultiStatus {
@@ -169,22 +173,39 @@ func (d *dav) listOne(ctx context.Context, rel string, l *listing) ([]string, er
 		}
 		p = strings.TrimSuffix(p, "/")
 		if !strings.HasPrefix(p, basePath+"/") {
-			continue // the folder itself
+			continue // the sync folder itself
 		}
 		child := strings.TrimPrefix(p, basePath+"/")
-		if child == rel || child == "" || !validRel(child) {
-			continue
-		}
-		if r.Prop.Type.Collection != nil {
+		switch {
+		case child == rel || child == "":
+		case !validRel(child): // hidden file or folder: not synced (and not descended into)
+			l.others[child] = true
+		case r.Prop.Type.Collection != nil:
 			if !l.folders[child] {
 				l.folders[child] = true
 				sub = append(sub, child)
 			}
-		} else if isNoteFile(path.Base(child)) {
+		case isNoteFile(path.Base(child)):
 			l.files[child] = remoteFile{etag: r.Prop.ETag}
+		default:
+			l.others[child] = true
 		}
 	}
 	return sub, nil
+}
+
+// etag of one file (Depth 0), "" if unknown.
+func (d *dav) etag(ctx context.Context, name string) string {
+	resp, err := d.do(ctx, "PROPFIND", d.fileURL(name), map[string]string{"Depth": "0", "Content-Type": "application/xml"}, []byte(propfindBody))
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var ms multistatus
+	if resp.StatusCode != http.StatusMultiStatus || xml.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ms) != nil || len(ms.Responses) == 0 {
+		return ""
+	}
+	return ms.Responses[0].Prop.ETag
 }
 
 // mkcol creates a folder; an existing one is fine.
@@ -200,16 +221,29 @@ func (d *dav) mkcol(ctx context.Context, rel string) error {
 	return &httpError{r.StatusCode, "creating a folder"}
 }
 
-func (d *dav) removeFolder(ctx context.Context, rel string) error {
+// removeFolder deletes a folder on the server – but only if a fresh listing finds nothing but
+// (empty) subfolders in it: files the notes don't know (attachments, other apps' files) stay.
+// Reports whether the folder is gone.
+func (d *dav) removeFolder(ctx context.Context, rel string) (bool, error) {
+	l, err := d.list(ctx, rel)
+	if errors.Is(err, errNoRoot) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(l.files) > 0 || len(l.others) > 0 {
+		return false, nil
+	}
 	resp, err := d.do(ctx, "DELETE", d.folderURL(rel), nil, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode/100 == 2 {
-		return nil
+		return true, nil
 	}
-	return &httpError{resp.StatusCode, "deleting a folder"}
+	return false, &httpError{resp.StatusCode, "deleting a folder"}
 }
 
 func (d *dav) get(ctx context.Context, name string) ([]byte, string, error) {
@@ -225,7 +259,8 @@ func (d *dav) get(ctx context.Context, name string) ([]byte, string, error) {
 	return b, resp.Header.Get("ETag"), err
 }
 
-var errPrecondition = fmt.Errorf("changed on the server meanwhile")
+// errPrecondition: the file changed on the server since it was listed (sync retries next time).
+var errPrecondition = errors.New("changed on the server meanwhile")
 
 // put uploads; etag "" = must be new (If-None-Match), else must still be that version.
 // Returns the new etag if the server sends one.

@@ -463,10 +463,14 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     [content addSubview:_advDetail];
 
     CGFloat height = 300;
-    for (NSArray *page in _advPages) {
+    for (NSArray *page in _advPages) { // measure each page at its real width
         NSStackView *st = page[1];
         st.translatesAutoresizingMaskIntoConstraints = NO;
+        NSLayoutConstraint *w = [st.widthAnchor constraintEqualToConstant:kAdvWidth];
+        w.active = YES;
+        [st layoutSubtreeIfNeeded];
         height = MAX(height, st.fittingSize.height + 28); // 28: transparent title bar
+        w.active = NO;
     }
     [NSLayoutConstraint activateConstraints:@[
         [sidebar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
@@ -606,14 +610,16 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
         [row.widthAnchor constraintEqualToConstant:kAdvWidth - 40],
         [label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
         [label.widthAnchor constraintEqualToConstant:kAdvLabel],
-        [label.firstBaselineAnchor constraintEqualToAnchor:control.firstBaselineAnchor],
+        [label.topAnchor constraintGreaterThanOrEqualToAnchor:row.topAnchor],
         [control.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:10],
         [control.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
         [control.topAnchor constraintEqualToAnchor:row.topAnchor constant:2],
         [control.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-2],
     ]];
-    if ([control isKindOfClass:NSSwitch.class]) // switches have no text baseline
-        [label.centerYAnchor constraintEqualToAnchor:control.centerYAnchor].active = YES;
+    // Controls without text (switch, color well) have no usable baseline: center the label.
+    BOOL noText = [control isKindOfClass:NSSwitch.class] || [control isKindOfClass:NSColorWell.class];
+    (noText ? [label.centerYAnchor constraintEqualToAnchor:control.centerYAnchor]
+            : [label.firstBaselineAnchor constraintEqualToAnchor:control.firstBaselineAnchor]).active = YES;
     row.toolTip = label.toolTip = control.toolTip = tip;
     [_advStack addArrangedSubview:row];
 }

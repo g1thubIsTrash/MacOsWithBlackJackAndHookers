@@ -2,4 +2,5 @@
 #pragma once
 
 void notes_start(void);                   // status item (if the module is on)
-void notes_did_change(void);              // from Go: list/files/status changed (any thread)
+// From Go (any thread): what changed – 1 notes/folders, 2 status text, 4 sync started/ended.
+void notes_did_change(int what);

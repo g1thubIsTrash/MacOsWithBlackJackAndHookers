@@ -1375,6 +1375,10 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 // ---------- Shortcut for “always show” ----------
 
 static OSStatus hotKeyPressed(EventHandlerCallRef ref, EventRef event, void *ctx) {
+    EventHotKeyID hid;
+    if (GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof hid, NULL, &hid) != noErr ||
+        hid.signature != 'tbdk')
+        return eventNotHandledErr; // another module's hot key (notes)
     DKController *c = (__bridge DKController *)ctx;
     dispatch_async(dispatch_get_main_queue(), ^{
       [c toggleAlwaysVisible];

@@ -10,7 +10,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -22,7 +21,8 @@ import (
 // Notes are plain Markdown files in folders, one tree per account:
 // ~/Library/Application Support/local.topbar/notes/<account id>/ ("local" = only on this Mac).
 // The file name is the title. With a WebDAV folder configured, the tree is synced both ways –
-// the same layout as the Nextcloud Notes app (subfolders = categories).
+// the same layout as the Nextcloud Notes app (subfolders = categories). Syncing happens only
+// when the UI asks (opening/closing the notes, the sync button), never in the background.
 //
 // Paths between Go and the UI are relative to the account folder, with "/" ("Work/Plan.md").
 
@@ -32,12 +32,15 @@ type node struct {
 	Name     string  `json:"name"`
 	Mod      int64   `json:"mod,omitempty"` // Unix seconds
 	Preview  string  `json:"preview,omitempty"`
+	Conflict bool    `json:"conflict,omitempty"` // a conflict copy waits to be resolved
 	Children []*node `json:"children,omitempty"`
 }
 
 type fileState struct {
-	ETag string `json:"etag"`
-	Hash string `json:"hash"` // content at the last sync
+	ETag  string `json:"etag"`
+	Hash  string `json:"hash"`            // content at the last sync
+	Size  int64  `json:"size,omitempty"`  // local file at the last sync: unchanged size and
+	MTime int64  `json:"mtime,omitempty"` // mtime (ns) = unchanged content, no need to read it
 }
 
 type syncState struct {
@@ -46,18 +49,32 @@ type syncState struct {
 	Folders map[string]bool      `json:"folders"` // existed on both sides at the last sync
 }
 
-const stateFile = ".sync.json"
+const (
+	stateFile     = ".sync.json"
+	conflictsFile = ".conflicts.json"
+)
+
+// What changed, for the UI (notes_did_change).
+const (
+	changeFiles  = 1 // notes or folders
+	changeStatus = 2 // status text
+	changeSync   = 4 // a sync started or ended
+)
 
 type store struct {
-	mu      sync.Mutex // local files and state
-	base    string     // all accounts
-	dir     string     // current account
-	state   syncState
-	dav     *dav
-	status  string
-	trigger atomic.Pointer[chan struct{}] // read without the lock by kick
-	done    chan struct{}                 // closed when the sync loop has ended
-	cancel  context.CancelFunc
+	mu        sync.Mutex // local files, state and conflicts
+	base      string     // all accounts
+	dir       string     // current account
+	state     syncState
+	conflicts map[string]string // note → conflict copy (the other version), both relative paths
+	fresh     []string          // notes that got a conflict since the UI last asked
+	dirty     bool              // local changes since the last sync started
+	dav       *dav
+	status    string
+	syncing   atomic.Bool
+	trigger   atomic.Pointer[chan struct{}] // read without the lock by kick
+	done      chan struct{}                 // closed when the sync loop has ended
+	cancel    context.CancelFunc
 }
 
 var st = newStore()
@@ -118,20 +135,6 @@ func (s *store) folderPath(rel string) (string, error) {
 	return s.abs(rel), nil
 }
 
-// migrate moves notes of the old single-folder layout (files directly in base) into an account.
-func migrate(id string) {
-	cfg, _ := os.UserConfigDir()
-	os.Remove(filepath.Join(cfg, "local.topbar", "notes-sync.json"))
-	dst := filepath.Join(st.base, id)
-	os.MkdirAll(dst, 0o700)
-	entries, _ := os.ReadDir(st.base)
-	for _, e := range entries {
-		if !e.IsDir() && isNoteFile(e.Name()) {
-			os.Rename(filepath.Join(st.base, e.Name()), filepath.Join(dst, e.Name()))
-		}
-	}
-}
-
 // removeAccount deletes the local copy of an account (not the current one).
 func (s *store) removeAccount(id string) {
 	if id == "" || id == "local" || strings.ContainsAny(id, "/.") {
@@ -146,53 +149,6 @@ func (s *store) removeAccount(id string) {
 }
 
 // ---------- Local ----------
-
-var (
-	checkLine = regexp.MustCompile(`^\s*[-*] \[([ xX])\]( |$)`)
-	listLine  = regexp.MustCompile(`^\s*[-*] `)
-)
-
-// preview: to-do lists "3/5 done", lists "4 items", otherwise the text after the title line.
-func preview(b []byte) string {
-	for !utf8.Valid(b) && len(b) > 0 {
-		b = b[:len(b)-1]
-	}
-	lines := strings.Split(string(b), "\n")
-	if len(lines) > 0 {
-		lines = lines[1:]
-	}
-	done, todos, items, other := 0, 0, 0, false
-	for _, l := range lines {
-		if strings.TrimSpace(l) == "" {
-			continue
-		}
-		if m := checkLine.FindStringSubmatch(l); m != nil {
-			todos++
-			if m[1] != " " {
-				done++
-			}
-		} else if listLine.MatchString(l + " ") {
-			items++
-		} else {
-			other = true
-		}
-	}
-	switch {
-	case other:
-	case todos > 0 && items == 0:
-		return fmt.Sprintf("%d/%d done", done, todos)
-	case items > 0 && todos == 0:
-		if items == 1 {
-			return "1 item"
-		}
-		return fmt.Sprintf("%d items", items)
-	}
-	text := strings.Join(strings.Fields(strings.Join(lines, " ")), " ")
-	if utf8.RuneCountInString(text) > 120 {
-		text = string([]rune(text)[:120])
-	}
-	return text
-}
 
 func readHead(p string, n int) []byte {
 	f, err := os.Open(p)
@@ -209,6 +165,7 @@ func readHead(p string, n int) []byte {
 func (s *store) tree() []*node {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneConflicts()
 	return s.walk("")
 }
 
@@ -221,10 +178,7 @@ func (s *store) walk(rel string) []*node {
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
-		p := name
-		if rel != "" {
-			p = rel + "/" + name
-		}
+		p := join(rel, name)
 		if e.IsDir() {
 			folders = append(folders, &node{Type: "folder", Path: p, Name: name, Children: s.walk(p)})
 			continue
@@ -232,16 +186,26 @@ func (s *store) walk(rel string) []*node {
 		if !isNoteFile(name) {
 			continue
 		}
-		fi, err := e.Info()
-		if err != nil {
-			continue
+		if n := s.noteNode(p); n != nil {
+			notes = append(notes, n)
 		}
-		notes = append(notes, &node{Type: "note", Path: p, Name: strings.TrimSuffix(name, filepath.Ext(name)),
-			Mod: fi.ModTime().Unix(), Preview: preview(readHead(filepath.Join(dir, name), 16<<10))})
 	}
 	sort.Slice(folders, func(i, j int) bool { return strings.ToLower(folders[i].Name) < strings.ToLower(folders[j].Name) })
 	sort.Slice(notes, func(i, j int) bool { return strings.ToLower(notes[i].Name) < strings.ToLower(notes[j].Name) })
 	return append(folders, notes...)
+}
+
+// noteNode: list entry of one note (nil if it doesn't exist).
+func (s *store) noteNode(rel string) *node {
+	p := s.abs(rel)
+	fi, err := os.Stat(p)
+	if err != nil {
+		return nil
+	}
+	file := path.Base(rel)
+	_, conflict := s.conflicts[rel]
+	return &node{Type: "note", Path: rel, Name: strings.TrimSuffix(file, path.Ext(file)),
+		Mod: fi.ModTime().Unix(), Preview: preview(readHead(p, 16<<10)), Conflict: conflict}
 }
 
 func (s *store) read(rel string) (string, error) {
@@ -321,15 +285,41 @@ func parent(rel string) string {
 	return ""
 }
 
-// write saves the text; the file is renamed when the title (first line) changes.
-// Returns the (possibly new) path.
+// write saves the text without checking what it replaces. Returns the (possibly new) path.
 func (s *store) write(rel, text string) (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	old, err := s.notePath(rel)
+	n, err := s.save(rel, text, nil)
 	if err != nil {
 		return "", err
 	}
+	return n.Path, nil
+}
+
+// save writes the text of a note; the file is renamed when the title (first line) changes.
+// base (if set) is the text the editor started from: if the file holds something else now
+// (the sync downloaded a newer version meanwhile), that version is kept as a conflict copy
+// instead of being overwritten. Returns the note's list entry.
+func (s *store) save(rel, text string, base *string) (*node, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.notePath(rel); err != nil {
+		return nil, err
+	}
+	if base != nil {
+		if cur, err := os.ReadFile(s.abs(rel)); err == nil && string(cur) != *base && string(cur) != text {
+			if err := s.keepConflict(rel, cur); err != nil {
+				return nil, err
+			}
+		}
+	}
+	p, err := s.writeLocked(rel, text)
+	if err != nil {
+		return nil, err
+	}
+	return s.noteNode(p), nil
+}
+
+func (s *store) writeLocked(rel, text string) (string, error) {
+	old := s.abs(rel)
 	folder, file := parent(rel), path.Base(rel)
 	ext := path.Ext(file)
 	name := file
@@ -340,16 +330,29 @@ func (s *store) write(rel, text string) (string, error) {
 	if err := writeAtomic(old, []byte(text)); err != nil {
 		return "", err
 	}
+	s.dirty = true
 	if name != file {
 		if err := os.Rename(old, filepath.Join(filepath.Dir(old), name)); err != nil {
 			name = file
 		}
 	}
-	s.kick()
-	return join(folder, name), nil
+	p := join(folder, name)
+	s.movedConflicts(rel, p)
+	return p, nil
 }
 
-func (s *store) create(folder string) (string, error) {
+// starter: the content of a new note of a kind (the kind follows from the content).
+func starter(kind int) string {
+	switch kind {
+	case kindTodo:
+		return "New Note\n- [ ] \n"
+	case kindList:
+		return "New Note\n- \n"
+	}
+	return "New Note\n\n"
+}
+
+func (s *store) create(folder string, kind int) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	dir, err := s.folderPath(folder)
@@ -358,10 +361,10 @@ func (s *store) create(folder string) (string, error) {
 	}
 	os.MkdirAll(dir, 0o700)
 	name := uniqueName(dir, "New Note", ".md", "")
-	if err := writeAtomic(filepath.Join(dir, name), []byte("New Note\n\n")); err != nil {
+	if err := writeAtomic(filepath.Join(dir, name), []byte(starter(kind))); err != nil {
 		return "", err
 	}
-	s.kick()
+	s.dirty = true
 	return join(folder, name), nil
 }
 
@@ -376,7 +379,7 @@ func (s *store) createFolder(in string) (string, error) {
 	if err := os.MkdirAll(filepath.Join(dir, name), 0o700); err != nil {
 		return "", err
 	}
-	s.kick()
+	s.dirty = true
 	return join(in, name), nil
 }
 
@@ -404,8 +407,10 @@ func (s *store) rename(rel, name string) (string, error) {
 	if err := os.Rename(old, filepath.Join(filepath.Dir(old), n)); err != nil {
 		return "", err
 	}
-	s.kick()
-	return join(parent(rel), n), nil
+	s.dirty = true
+	p := join(parent(rel), n)
+	s.movedConflicts(rel, p)
+	return p, nil
 }
 
 // move a note or folder into folder dest ("" = root). Returns the new path.
@@ -431,8 +436,10 @@ func (s *store) move(rel, dest string) (string, error) {
 	if err := os.Rename(s.abs(rel), filepath.Join(to, n)); err != nil {
 		return "", err
 	}
-	s.kick()
-	return join(dest, n), nil
+	s.dirty = true
+	p := join(dest, n)
+	s.movedConflicts(rel, p)
+	return p, nil
 }
 
 // remove a note, or a folder with everything in it.
@@ -442,34 +449,165 @@ func (s *store) remove(rel string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	err := os.RemoveAll(s.abs(rel))
-	s.kick()
-	return err
+	s.dirty = true
+	return os.RemoveAll(s.abs(rel))
+}
+
+// ---------- Conflicts ----------
+
+// keepConflict saves other (the server's version of note rel) as a conflict copy next to it
+// and remembers the pair until the user resolves it.
+func (s *store) keepConflict(rel string, other []byte) error {
+	dir := filepath.Dir(s.abs(rel))
+	ext := path.Ext(rel)
+	name := uniqueName(dir, strings.TrimSuffix(path.Base(rel), ext)+" (conflict "+time.Now().Format("2006-01-02 15-04")+")", ext, "")
+	if err := writeAtomic(filepath.Join(dir, name), other); err != nil {
+		return err
+	}
+	if s.conflicts == nil {
+		s.conflicts = map[string]string{}
+	}
+	s.conflicts[rel] = join(parent(rel), name)
+	s.fresh = append(s.fresh, rel)
+	s.dirty = true
+	s.saveConflicts()
+	return nil
+}
+
+func (s *store) loadConflicts() {
+	s.conflicts = map[string]string{}
+	if b, err := os.ReadFile(filepath.Join(s.dir, conflictsFile)); err == nil {
+		json.Unmarshal(b, &s.conflicts)
+	}
+}
+
+func (s *store) saveConflicts() {
+	p := filepath.Join(s.dir, conflictsFile)
+	if len(s.conflicts) == 0 {
+		os.Remove(p)
+		return
+	}
+	if b, err := json.Marshal(s.conflicts); err == nil {
+		writeAtomic(p, b)
+	}
+}
+
+// movedPath: rel after a note or folder moved from → to.
+func movedPath(rel, from, to string) string {
+	if rel == from {
+		return to
+	}
+	if strings.HasPrefix(rel, from+"/") {
+		return to + rel[len(from):]
+	}
+	return rel
+}
+
+// movedConflicts carries the conflict pairs along when a note or folder moves.
+func (s *store) movedConflicts(from, to string) {
+	if from == to || len(s.conflicts) == 0 {
+		return
+	}
+	m := make(map[string]string, len(s.conflicts))
+	for k, v := range s.conflicts {
+		m[movedPath(k, from, to)] = movedPath(v, from, to)
+	}
+	s.conflicts = m
+	s.saveConflicts()
+}
+
+// pruneConflicts forgets pairs where the note or the copy is gone (deleted, or changed by the sync).
+func (s *store) pruneConflicts() {
+	pruned := false
+	for k, v := range s.conflicts {
+		_, e1 := os.Stat(s.abs(k))
+		_, e2 := os.Stat(s.abs(v))
+		if e1 != nil || e2 != nil {
+			delete(s.conflicts, k)
+			pruned = true
+		}
+	}
+	if pruned {
+		s.saveConflicts()
+	}
+}
+
+// takeFresh: notes with a new conflict since the last call.
+func (s *store) takeFresh() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.fresh
+	s.fresh = nil
+	return f
+}
+
+// resolve a conflict of note rel: "mine" deletes the copy, "server" puts the copy's text into
+// the note (and deletes the copy), "both" keeps the copy as a note of its own.
+// Returns the note's (possibly new) path.
+func (s *store) resolve(rel, how string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp, ok := s.conflicts[rel]
+	if !ok {
+		return rel, nil
+	}
+	switch how {
+	case "mine":
+		os.Remove(s.abs(cp))
+	case "server":
+		b, err := os.ReadFile(s.abs(cp))
+		if err != nil {
+			return "", err
+		}
+		os.Remove(s.abs(cp))
+		delete(s.conflicts, rel) // before writeLocked: a rename must not carry the pair along
+		p, err := s.writeLocked(rel, string(b))
+		if err != nil {
+			return "", err
+		}
+		rel = p
+	case "both":
+	default:
+		return "", fmt.Errorf("unknown resolution %q", how)
+	}
+	delete(s.conflicts, rel)
+	s.dirty = true
+	s.saveConflicts()
+	return rel, nil
 }
 
 // ---------- Sync ----------
+
+// requestSync starts a sync; force = false only if something changed locally since the last one.
+func (s *store) requestSync(force bool) {
+	s.mu.Lock()
+	need := force || s.dirty
+	s.mu.Unlock()
+	if need {
+		s.kick()
+	}
+}
 
 func (s *store) kick() {
 	if t := s.trigger.Load(); t != nil {
 		select {
 		case *t <- struct{}{}:
-		default:
+		default: // one is queued already
 		}
 	}
 }
 
-func (s *store) setStatus(err error) {
+// setStatus reports whether the status text changed.
+func (s *store) setStatus(err error) bool {
 	st := ""
 	if err != nil {
 		st = err.Error()
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	same := s.status == st
 	s.status = st
-	s.mu.Unlock()
-	if !same { // changed files notify by themselves (sync)
-		notify()
-	}
+	return !same
 }
 
 func (s *store) getStatus() string {
@@ -478,7 +616,8 @@ func (s *store) getStatus() string {
 	return s.status
 }
 
-// configure switches to account id and (re)starts syncing; url "" = local only.
+// configure switches to account id and sets up syncing; url "" = local only.
+// The first sync happens when the UI asks for it.
 func (s *store) configure(id, rawURL, user, pass string) {
 	if id == "" || strings.ContainsAny(id, "/.") {
 		id = "local"
@@ -494,19 +633,20 @@ func (s *store) configure(id, rawURL, user, pass string) {
 		s.mu.Lock()
 	}
 	s.trigger.Store(nil)
-	s.dav, s.status = nil, ""
+	s.dav, s.status, s.fresh = nil, "", nil
 	s.dir = filepath.Join(s.base, id)
 	os.MkdirAll(s.dir, 0o700)
+	s.loadConflicts()
 	if rawURL == "" {
 		s.mu.Unlock()
-		notify()
+		notify(changeFiles | changeStatus)
 		return
 	}
 	d, err := newDav(rawURL, user, pass)
 	if err != nil {
 		s.status = "notes: " + err.Error()
 		s.mu.Unlock()
-		notify()
+		notify(changeFiles | changeStatus)
 		return
 	}
 	s.dav = d
@@ -519,8 +659,7 @@ func (s *store) configure(id, rawURL, user, pass string) {
 	s.done = done
 	s.mu.Unlock()
 	go func() { defer close(done); s.loop(ctx, d, trigger) }()
-	s.kick()
-	notify()
+	notify(changeFiles | changeStatus)
 }
 
 func (s *store) loadState() {
@@ -545,29 +684,39 @@ func (s *store) saveState() {
 	}
 }
 
-// loop: sync when triggered (after a short pause, so typing bundles into one upload)
-// and every 30 minutes (opening the notes syncs anyway).
+// loop: one sync per request; idles (blocked, no timer) in between.
 func (s *store) loop(ctx context.Context, d *dav, trigger chan struct{}) {
-	tick := time.NewTicker(30 * time.Minute)
-	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-trigger:
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(2 * time.Second):
-			}
-		case <-tick.C:
 		}
-		err := s.sync(ctx, d)
+		s.syncing.Store(true)
+		notify(changeSync)
+		changed, err := s.sync(ctx, d)
+		s.syncing.Store(false)
 		if ctx.Err() != nil {
 			return
 		}
-		s.setStatus(err)
+		what := changeSync
+		if s.setStatus(err) {
+			what |= changeStatus
+		}
+		if changed {
+			what |= changeFiles
+		}
+		notify(what)
 	}
+}
+
+// stamp: size and mtime of a local file (0, 0 if missing).
+func (s *store) stamp(rel string) (int64, int64) {
+	fi, err := os.Stat(s.abs(rel))
+	if err != nil {
+		return 0, 0
+	}
+	return fi.Size(), fi.ModTime().UnixNano()
 }
 
 // localHash: content hash of a local note, "" = doesn't exist.
@@ -577,6 +726,25 @@ func (s *store) localHash(rel string) string {
 		return ""
 	}
 	return hashOf(b)
+}
+
+// quickHash: like localHash, but takes the hash from the state when size and mtime are as at
+// the last sync (no reading). Locked.
+func (s *store) quickHash(rel string) string {
+	size, mtime := s.stamp(rel)
+	if size == 0 && mtime == 0 {
+		return ""
+	}
+	prev, known := s.state.Files[rel]
+	if known && prev.MTime == mtime && prev.Size == size {
+		return prev.Hash
+	}
+	h := s.localHash(rel)
+	if known && h == prev.Hash { // only touched (or state from before stamps): remember the stamp
+		prev.Size, prev.MTime = size, mtime
+		s.state.Files[rel] = prev
+	}
+	return h
 }
 
 // localTree: all note files and folders (relative paths).
@@ -631,30 +799,34 @@ func (r *syncRun) ensureDir(folder string) error {
 
 // sync compares local files, server files and the state of the last sync:
 // changed on one side → copy to the other; deleted on one side and unchanged on the other → delete;
-// changed on both → the server version is kept as an extra “(conflict)” note.
+// changed on both → the server version is kept as a conflict copy (resolved by the user).
 // Folders: files first, then folders – a folder is deleted only if nothing new is left in it.
-func (s *store) sync(ctx context.Context, d *dav) error {
-	remote, err := d.list(ctx)
+// Reports whether local files changed.
+func (s *store) sync(ctx context.Context, d *dav) (bool, error) {
+	s.mu.Lock()
+	s.dirty = false
+	s.mu.Unlock()
+	remote, err := d.list(ctx, "")
 	if errors.Is(err, errNoRoot) {
 		s.mu.Lock()
 		known := len(s.state.Files)
 		s.mu.Unlock()
 		if known > 0 { // folder renamed/deleted on the server: don't take that as “delete everything”
-			return fmt.Errorf("notes: the folder is missing on the server – nothing was deleted here")
+			return false, fmt.Errorf("notes: the folder is missing on the server – nothing was deleted here")
 		}
 		if err = d.mkcol(ctx, ""); err == nil {
-			remote, err = d.list(ctx)
+			remote, err = d.list(ctx, "")
 		}
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	r := &syncRun{s: s, d: d, ctx: ctx, remote: remote, haveDir: map[string]bool{}}
 	for f := range remote.folders {
 		r.haveDir[f] = true
 	}
 	s.mu.Lock()
-	files, _ := s.localTree()
+	files, localDirs := s.localTree()
 	for n := range remote.files {
 		files[n] = true
 	}
@@ -665,28 +837,26 @@ func (s *store) sync(ctx context.Context, d *dav) error {
 	var errs []error
 	for name := range files {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return r.changed, ctx.Err()
 		}
-		if err := r.syncFile(name); err != nil {
+		// errPrecondition: changed on the server since the listing – the next sync picks it up.
+		if err := r.syncFile(name); err != nil && !errors.Is(err, errPrecondition) {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
 	}
-	if err := r.syncFolders(); err != nil {
+	if err := r.syncFolders(localDirs); err != nil {
 		errs = append(errs, err)
 	}
 	s.mu.Lock()
 	s.saveState()
 	s.mu.Unlock()
-	if r.changed {
-		notify()
-	}
-	return errors.Join(errs...)
+	return r.changed, errors.Join(errs...)
 }
 
 func (r *syncRun) syncFile(name string) error {
 	s, d, ctx := r.s, r.d, r.ctx
 	s.mu.Lock()
-	lh := s.localHash(name)
+	lh := s.quickHash(name)
 	prev, known := s.state.Files[name]
 	s.mu.Unlock()
 	rf, onServer := r.remote.files[name]
@@ -694,56 +864,58 @@ func (r *syncRun) syncFile(name string) error {
 	localChanged := !known || lh != prev.Hash
 	remoteChanged := !known || rf.etag != prev.ETag
 
-	setState := func(etag, hash string) {
-		s.mu.Lock()
+	setState := func(etag, hash string) { // locked
 		if etag == "" { // server sent no etag: take it from the listing
 			etag = rf.etag
 		}
-		s.state.Files[name] = fileState{ETag: etag, Hash: hash}
-		s.mu.Unlock()
+		size, mtime := s.stamp(name)
+		s.state.Files[name] = fileState{ETag: etag, Hash: hash, Size: size, MTime: mtime}
 	}
 	upload := func(ifMatch string) error {
-		data, err := s.read(name)
+		s.mu.Lock()
+		data, err := os.ReadFile(s.abs(name))
+		s.mu.Unlock()
 		if err != nil {
 			return err
 		}
 		if err := r.ensureDir(parent(name)); err != nil {
 			return err
 		}
-		etag, err := d.put(ctx, name, []byte(data), ifMatch)
+		etag, err := d.put(ctx, name, data, ifMatch)
 		if err != nil {
 			return err
 		}
 		if etag == "" { // ask again so the next sync doesn't see a remote change
-			etag = r.etagOf(name)
+			etag = d.etag(ctx, name)
 		}
 		r.remote.files[name] = remoteFile{etag: etag}
-		setState(etag, hashOf([]byte(data)))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.localHash(name) != hashOf(data) { // edited while uploading: stays a local change
+			s.state.Files[name] = fileState{ETag: etag, Hash: hashOf(data)}
+			return nil
+		}
+		setState(etag, hashOf(data))
 		return nil
 	}
 	// download writes the server version – unless the note was edited locally meanwhile.
-	download := func(as string) error {
+	download := func() error {
 		data, etag, err := d.get(ctx, name)
 		if err != nil {
 			return err
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if as == name && s.localHash(name) != lh {
+		if s.localHash(name) != lh {
 			return nil // edited right now: next round
 		}
-		p := s.abs(as)
+		p := s.abs(name)
 		os.MkdirAll(filepath.Dir(p), 0o700)
 		if err := writeAtomic(p, data); err != nil {
 			return err
 		}
 		r.changed = true
-		if as == name {
-			if etag == "" {
-				etag = rf.etag
-			}
-			s.state.Files[name] = fileState{ETag: etag, Hash: hashOf(data)}
-		}
+		setState(etag, hashOf(data))
 		return nil
 	}
 
@@ -753,7 +925,7 @@ func (r *syncRun) syncFile(name string) error {
 			return nil
 		}
 		if !localChanged {
-			return download(name)
+			return download()
 		}
 		if !remoteChanged {
 			return upload(prev.ETag)
@@ -764,17 +936,13 @@ func (r *syncRun) syncFile(name string) error {
 			return err
 		}
 		if hashOf(data) == lh { // same content
-			if etag == "" {
-				etag = rf.etag
-			}
+			s.mu.Lock()
 			setState(etag, lh)
+			s.mu.Unlock()
 			return nil
 		}
 		s.mu.Lock()
-		dir := filepath.Dir(s.abs(name))
-		ext := path.Ext(name)
-		conflict := uniqueName(dir, strings.TrimSuffix(path.Base(name), ext)+" (conflict "+time.Now().Format("2006-01-02 15-04")+")", ext, "")
-		err = writeAtomic(filepath.Join(dir, conflict), data)
+		err = s.keepConflict(name, data)
 		s.mu.Unlock()
 		if err != nil {
 			return err
@@ -802,20 +970,13 @@ func (r *syncRun) syncFile(name string) error {
 			s.mu.Unlock()
 			return nil
 		}
-		return download(name)
+		return download()
 	default:
 		s.mu.Lock()
 		delete(s.state.Files, name)
 		s.mu.Unlock()
 		return nil
 	}
-}
-
-func (r *syncRun) etagOf(name string) string {
-	if l, err := r.d.list(r.ctx); err == nil {
-		return l.files[name].etag
-	}
-	return ""
 }
 
 // under: does anything in set lie inside folder f?
@@ -828,14 +989,15 @@ func under(set map[string]bool, f string) bool {
 	return false
 }
 
-func (r *syncRun) syncFolders() error {
+// syncFolders: localDirs = local folders at the start of the sync (folders created since are
+// remote ones, in haveDir).
+func (r *syncRun) syncFolders(localDirs map[string]bool) error {
 	s := r.s
-	s.mu.Lock()
-	_, localDirs := s.localTree()
 	all := map[string]bool{}
 	for f := range localDirs {
 		all[f] = true
 	}
+	s.mu.Lock()
 	for f := range s.state.Folders {
 		all[f] = true
 	}
@@ -878,12 +1040,12 @@ func (r *syncRun) syncFolders() error {
 			if known { // deleted on the server: remove here if nothing new is inside
 				s.mu.Lock()
 				err := os.Remove(s.abs(f)) // fails if not empty
+				if err == nil {
+					delete(s.state.Folders, f)
+				}
 				s.mu.Unlock()
 				if err == nil {
 					r.changed = true
-					s.mu.Lock()
-					delete(s.state.Folders, f)
-					s.mu.Unlock()
 					continue
 				}
 			}
@@ -896,15 +1058,19 @@ func (r *syncRun) syncFolders() error {
 			s.mu.Unlock()
 		case !local && remote:
 			if known && !under(remoteFiles, f) && !under(r.haveDir, f) { // deleted here, nothing new on the server
-				if err := r.d.removeFolder(r.ctx, f); err != nil {
+				gone, err := r.d.removeFolder(r.ctx, f)
+				if err != nil {
 					errs = append(errs, err)
 					continue
 				}
-				delete(r.haveDir, f)
-				s.mu.Lock()
-				delete(s.state.Folders, f)
-				s.mu.Unlock()
-				continue
+				if gone {
+					delete(r.haveDir, f)
+					s.mu.Lock()
+					delete(s.state.Folders, f)
+					s.mu.Unlock()
+					continue
+				}
+				// other files (not notes) in it on the server: the folder stays, here too
 			}
 			s.mu.Lock()
 			os.MkdirAll(s.abs(f), 0o700)

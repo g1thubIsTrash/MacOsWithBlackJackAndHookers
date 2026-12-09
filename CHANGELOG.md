@@ -21,11 +21,19 @@ New modules – turn them on or off under Settings → Advanced Settings… (tak
 **Notes**
 - Notes in the menu bar: folder tree, text, to-do lists (like Google Keep) and plain lists with indenting.
 - Stored as Markdown; optionally synced with WebDAV servers (Nextcloud Notes), switchable per server.
+- Four kinds, chosen when creating a note and recognized from the content: text (with inline lists and
+  to-dos), to-do list (an entry is done once it and all its children are done), list, plain Markdown.
+- Indented entries move together with their parent.
+- Syncs when the notes open or close (or lose focus) and via the sync button; conflicts show up as a
+  notification and can be resolved in the note (keep mine / keep server / keep both).
+- Assignable global shortcut (Advanced Settings).
 
 **Menu bar and dock**
 - Energy menu shows each app's share of the CPU and GPU energy, battery charge in Wh.
-- Advanced Settings is a window: modules, RAM unit, dock file manager and shortcut, calendar, timer, notes.
-- Dock: the screen edge no longer stops showing the dock after a selection.
+- Advanced Settings is a window with a page list: modules, menu bar (RAM unit, number of top apps 3–20),
+  dock, calendar, date, timer, notes.
+- RAM menu also shows “Other apps”.
+- Dock: the screen edge reacts again when the dock got stuck after a selection, a drag or a menu.
 
 **Performance and fixes**
 - Idle: the menu bar only wakes the main thread when a shown value changes (~10× fewer wakeups);
