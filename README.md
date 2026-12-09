@@ -86,7 +86,9 @@ e.g. public holidays (one click for Germany). New events always go to the main a
 
 **Timers and alarms** keep counting while the Mac sleeps. With the helper installed (“Install Wake Helper…”
 in the menu), the Mac wakes up shortly before the deadline (default 2 s, Advanced Settings → Wake ahead)
-and rings on time. The quick timer buttons can be changed under Advanced Settings → Timer Presets….
+and rings on time. With the lid closed, the helper keeps the Mac awake while it rings (otherwise
+macOS goes straight back to sleep without sound). The alarm window also shows above the lock screen;
+putting the Mac to sleep stops it as well. The quick timer buttons can be changed under Advanced Settings → Timer Presets….
 
 ## Contributing
 

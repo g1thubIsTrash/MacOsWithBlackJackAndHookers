@@ -671,6 +671,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     DKDockWindow *_holdWindow;  // dock currently being dragged over – stays visible
     BOOL _alwaysVisible;
     BOOL _suppressed; // after a selection: don't show again until the mouse has left the dock
+    NSTimer *_suppressTimer; // checks the mouse position while suppressed
     // Dragging
     DKItem *_dragItem;
     DKDropAction _dropAction;
@@ -1257,6 +1258,23 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
     }
     preview_hide();
     downloads_hide();
+    // Lift the suppression once the mouse has left the docks. Not via the mouse monitors alone:
+    // they see nothing while this app is active (clock menu, a dialog) – the dock then stayed
+    // locked at the edge until the shortcut. Runs only while suppressed.
+    [_suppressTimer invalidate];
+    _suppressTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+      if (!self->_suppressed) {
+          [t invalidate];
+          return;
+      }
+      NSPoint p = NSEvent.mouseLocation;
+      for (DKDockWindow *w in self->_windows)
+          if (NSPointInRect(p, w.frame)) return;
+      [t invalidate];
+      self->_suppressed = NO;
+      [self updateMouseMonitor];
+    }];
+    _suppressTimer.tolerance = 0.1;
 }
 
 - (void)toggleAlwaysVisible {

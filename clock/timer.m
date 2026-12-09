@@ -50,6 +50,8 @@ static NSString *const kHelperWhy =
     @"after you wake the Mac yourself. Only a system service may wake the Mac at a set time.\n\n"
     @"The helper is a tiny background service of this app (the same one that controls the fans). "
     @"It only schedules wake times for your timers and alarms and cancels them when the app quits. "
+    @"With the lid closed, macOS would put the Mac straight back to sleep without sound – so while an "
+    @"alarm rings, the helper keeps it awake until you stop it (at most 10 minutes). "
     @"Installing it asks for your administrator password once.\n\n"
     @"Without it, the app only keeps the Mac from falling asleep by itself while a timer runs.";
 
@@ -87,6 +89,7 @@ static NSString *formatDuration(NSTimeInterval s) {
     int _helperFd;
     int _helperVersion;       // -1 = not checked yet
     IOPMAssertionID _noIdleSleep, _awake;
+    BOOL _holding; // helper keeps the Mac awake with the lid closed
     io_connect_t _rootPort;
     IONotificationPortRef _notifyPort;
     io_object_t _notifier;
@@ -217,7 +220,7 @@ static NSString *formatDuration(NSTimeInterval s) {
 }
 
 - (void)scheduleWakes {
-    BOOL wakes = [self helperVersion] >= HELPER_VERSION;
+    BOOL wakes = [self helperVersion] >= HELPER_WAKE_VERSION;
     if (wakes) {
         // Few items: simply replace all wake events of this connection.
         NSMutableString *cmd = [NSMutableString stringWithString:@"clear\n"];
@@ -227,7 +230,7 @@ static NSString *formatDuration(NSTimeInterval s) {
             _helperVersion = -1; // helper gone – check again next time
             wakes = NO;
         }
-        if (!_items.count) helper_close(&_helperFd);
+        if (!_items.count && !_holding) helper_close(&_helperFd);
     }
     // Fallback without wake events: at least no idle sleep while something is pending.
     BOOL needAssertion = !wakes && _items.count;
@@ -253,8 +256,12 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 - (void)power:(natural_t)type arg:(void *)arg {
     switch (type) {
     case kIOMessageCanSystemSleep:
-    case kIOMessageSystemWillSleep:
         IOAllowPowerChange(_rootPort, (long)arg); // never delay sleep
+        break;
+    case kIOMessageSystemWillSleep:
+        // Ringing and the user puts the Mac to sleep (lid, power button, Apple menu): that's a “stop”.
+        if (_ringTimer) [self stopRinging];
+        IOAllowPowerChange(_rootPort, (long)arg);
         break;
     case kIOMessageSystemHasPoweredOn: {
         // Woken (possibly only a “dark wake” from our wake event): if a deadline is close,
@@ -262,7 +269,14 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         TMItem *next = _items.firstObject;
         NSTimeInterval left = next ? next.fire.timeIntervalSinceNow : 1e9;
         NSLog(@"[Timer] powered on, next deadline in %.2f s", left);
-        if (left < 60) [self stayAwake:YES];
+        if (left < 60) {
+            [self hold:YES]; // first, so a closed lid doesn't send it straight back to sleep
+            [self stayAwake:YES];
+            // Safety net: the item may have been deleted meanwhile – don't hold forever.
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((left + 30) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+              if (!self->_ringTimer) [self hold:NO];
+            });
+        }
         [self changed]; // anything overdue rings now
         break;
     }
@@ -280,6 +294,16 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         IOPMAssertionRelease(_awake);
         _awake = 0;
     }
+}
+
+// With the lid closed, a wake event only gives a “dark wake” (no sound, no display) and macOS
+// sleeps again within seconds. The helper (protocol 3) disables sleep until the alarm is stopped.
+- (void)hold:(BOOL)on {
+    if (on == _holding || [self helperVersion] < 3) return;
+    if (helper_send(&_helperFd, on ? "hold 1\n" : "hold 0\n")) _holding = on;
+    else _holding = NO;
+    NSLog(@"[Timer] hold awake %d", on);
+    if (!on && !_items.count) helper_close(&_helperFd);
 }
 
 // ---------- Ringing ----------
@@ -314,8 +338,11 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
         _ringPanel.title = @"Timer & Alarm";
-        _ringPanel.level = NSScreenSaverWindowLevel; // also above full-screen apps
-        _ringPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+        // Above full-screen apps and the lock screen, so it can be stopped without unlocking.
+        _ringPanel.level = CGShieldingWindowLevel() + 1;
+        _ringPanel.canBecomeVisibleWithoutLogin = YES;
+        _ringPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                        NSWindowCollectionBehaviorStationary;
         _ringPanel.releasedWhenClosed = NO;
         _ringPanel.hidesOnDeactivate = NO; // the app is never active in the background
         _ringPanel.delegate = self;
@@ -355,6 +382,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     [_ringPanel orderOut:nil];
     _ringPanel.delegate = self;
     [self stayAwake:NO];
+    [self hold:NO];
 }
 
 - (void)snooze {
@@ -418,11 +446,15 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     _menuItems = [_items copy];
     for (TMItem *it in _menuItems) [menu addItem:[self rowFor:it]];
 
-    if ([self helperVersion] < HELPER_VERSION) {
-        NSMenuItem *inst = [[NSMenuItem alloc] initWithTitle:@"Install Wake Helper…" action:@selector(installHelper) keyEquivalent:@""];
+    int hv = [self helperVersion];
+    if (hv < HELPER_VERSION) {
+        BOOL update = hv >= HELPER_WAKE_VERSION;
+        NSMenuItem *inst = [[NSMenuItem alloc] initWithTitle:update ? @"Update Wake Helper…" : @"Install Wake Helper…"
+                                                      action:@selector(installHelper)
+                                               keyEquivalent:@""];
         inst.target = self;
         inst.image = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:@"Info"];
-        inst.subtitle = @"Needed so timers can wake the Mac from sleep";
+        inst.subtitle = update ? @"Needed to ring with the lid closed" : @"Needed so timers can wake the Mac from sleep";
         inst.toolTip = kHelperWhy;
         [menu addItem:inst];
     }

@@ -6,11 +6,14 @@
 //   "max"        → this connection requests full speed
 //   "auto"       → this connection requests automatic
 //   "status"     → reply "max" or "auto"
-//   "version"    → reply the protocol version ("2"); version 1 doesn't answer
+//   "version"    → reply the protocol version ("3"); version 1 doesn't answer
 //   "wake <t>"   → wake the Mac at Unix time t (seconds)
 //   "clear"      → cancel all wake events of this connection
-// Full speed and wake events apply only while their connection is open. If the app quits or
+//   "hold 1|0"   → keep the Mac awake even with the lid closed (alarm ringing after a wake event);
+//                  macOS otherwise puts it straight back to sleep without sound
+// Full speed, wake events and holds apply only while their connection is open. If the app quits or
 // crashes, the connection closes: the fans switch back to automatic, wake events are cancelled.
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <stdlib.h>
@@ -30,7 +33,7 @@
 #define SOCK_PATH "/var/run/local.topbar.fan.sock"
 #define MAX_CLIENTS 8
 #define MAX_WAKES 16 // per connection
-#define PROTOCOL_VERSION "2"
+#define PROTOCOL_VERSION "3"
 
 typedef struct { unsigned char major, minor, build, reserved; unsigned short release; } smc_vers_t;
 typedef struct { unsigned short version, length; unsigned int cpu, gpu, mem; } smc_plimit_t;
@@ -190,6 +193,24 @@ static void clearWakes(int client) {
         }
 }
 
+// ---------- Hold awake (lid closed) ----------
+
+// Private but stable IOKit API, the same call as `pmset disablesleep 1`.
+extern IOReturn IOPMSetSystemPowerSetting(CFStringRef key, CFTypeRef value);
+#define kSleepDisabledKey "SleepDisabled"
+
+static int holds[MAX_CLIENTS];
+static int holding;
+
+static void applyHold(void) {
+    int any = 0;
+    for (int i = 0; i < MAX_CLIENTS; i++) any |= holds[i];
+    if (any == holding) return;
+    IOReturn r = IOPMSetSystemPowerSetting(CFSTR(kSleepDisabledKey), any ? kCFBooleanTrue : kCFBooleanFalse);
+    if (r == kIOReturnSuccess) holding = any;
+    else syslog(LOG_ERR, "Hold awake: error 0x%x", r);
+}
+
 static volatile sig_atomic_t stop;
 static void onSignal(int sig) { (void)sig; stop = 1; }
 
@@ -202,6 +223,8 @@ int main(void) {
     }
     IOObjectRelease(svc);
     applyAuto(); // clean start in case a previous run was aborted
+    holding = 1;
+    applyHold(); // never leave sleep disabled from an aborted run
 
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, onSignal);
@@ -251,6 +274,7 @@ int main(void) {
             ssize_t len = read(fds[i], buf, sizeof buf - 1);
             if (len <= 0) {
                 clearWakes(i);
+                holds[i] = 0;
                 close(fds[i]);
                 fds[i] = -1;
                 wantMax[i] = 0;
@@ -269,6 +293,8 @@ int main(void) {
                     scheduleWake(i, strtod(line + 5, NULL));
                 } else if (!strcmp(line, "clear")) {
                     clearWakes(i);
+                } else if (!strncmp(line, "hold ", 5)) {
+                    holds[i] = line[5] == '1';
                 }
             }
         }
@@ -276,10 +302,12 @@ int main(void) {
         int any = 0;
         for (int i = 0; i < MAX_CLIENTS; i++) any |= fds[i] >= 0 && wantMax[i];
         setMax(any);
+        applyHold();
         if (fansAreMax && !maxApplied()) applyMax();
     }
 
-    for (int i = 0; i < MAX_CLIENTS; i++) clearWakes(i);
+    for (int i = 0; i < MAX_CLIENTS; i++) clearWakes(i), holds[i] = 0;
+    applyHold();
     applyAuto();
     unlink(SOCK_PATH);
     return 0;
