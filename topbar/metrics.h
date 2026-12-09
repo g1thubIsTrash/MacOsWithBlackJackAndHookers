@@ -9,6 +9,7 @@ typedef struct {
     double systemW;     // total system power (SMC PSTR)
     double adapterW;    // power drawn from the power adapter
     int    batteryPct;
+    double batteryWh, batteryFullWh; // energy stored now / when full (< 0 = unknown)
     int    hasBattery;
     int    onAC;
     int    charging;

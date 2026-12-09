@@ -559,6 +559,7 @@ static NSTextField *label(NSString *s, NSRect r) {
     [d setObject:user forKey:kUserKey];
     keychainSetPassword(user, _pass.stringValue);
     startCalendar();
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil];
     [self close];
 }
 
@@ -572,6 +573,7 @@ static NSTextField *label(NSString *s, NSRect r) {
         stringByAppendingPathComponent:@"local.topbar/calendar/caldav"];
     [NSFileManager.defaultManager removeItemAtPath:cache error:nil];
     startCalendar(); // subscriptions stay
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil];
     cal_did_change(NULL);
     [self close];
 }
@@ -697,6 +699,7 @@ static CKSubsPanel *openSubsPanel;
     }
     [NSUserDefaults.standardUserDefaults setObject:out forKey:kSubsKey];
     startCalendar();
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil];
     cal_did_change(NULL);
     [self close];
 }
@@ -961,21 +964,25 @@ void clock_bar_changed(void) { [controller updateTitle]; }
 
 void clock_popup_menu(NSView *view) { [controller popUpIn:view]; }
 
-void clock_add_advanced_items(NSMenu *menu, NSMenuItem * (^row)(NSString *, NSView *, NSString *)) {
+static NSButton *settingsButton(NSString *title, SEL action) {
+    NSButton *b = [NSButton buttonWithTitle:title target:controller action:action];
+    b.controlSize = NSControlSizeRegular;
+    return b;
+}
+
+void clock_add_settings(SettingsSection section, SettingsRow row) {
     if (!controller) return;
     if (module_enabled(kModuleCalendarKey)) {
-        [menu addItem:NSMenuItem.separatorItem];
-        [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Calendar"]];
-        NSMenuItem *acc = [[NSMenuItem alloc] initWithTitle:@"Main Account…" action:@selector(account) keyEquivalent:@""];
-        acc.target = controller;
-        acc.toolTip = @"CalDAV account (Nextcloud …) – shown and editable, new events go here";
-        [menu addItem:acc];
-        NSMenuItem *subs = [[NSMenuItem alloc] initWithTitle:@"Subscriptions…" action:@selector(subscriptions) keyEquivalent:@""];
-        subs.target = controller;
-        subs.toolTip = @"Read-only calendars from a URL, e.g. public holidays";
-        [menu addItem:subs];
+        section(@"Calendar");
+        NSString *acc = hasAccount() ? [NSUserDefaults.standardUserDefaults stringForKey:kUserKey] : nil;
+        row(@"Main account", settingsButton(acc ? [NSString stringWithFormat:@"%@ – Edit…", acc] : @"Set Up…", @selector(account)),
+            @"CalDAV account (Nextcloud …) – shown and editable, new events go here");
+        NSUInteger n = subscriptions().count;
+        row(@"Subscriptions",
+            settingsButton(n ? [NSString stringWithFormat:@"%lu – Edit…", (unsigned long)n] : @"Add…", @selector(subscriptions)),
+            @"Read-only calendars from a URL, e.g. public holidays");
     }
-    if (module_enabled(kModuleTimerKey)) timer_add_advanced_items(menu, row);
+    if (module_enabled(kModuleTimerKey)) timer_add_settings(section, row);
 }
 
 void cal_did_change(const char *error) {

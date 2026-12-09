@@ -177,6 +177,8 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
 @end
 
 @implementation TBController {
+    NSWindow *_advanced; // Advanced Settings window
+    NSStackView *_advStack;
     NSFont *_smallFont, *_largeFont;
     CGFloat _smallPctWidth, _largePctWidth, _gbWidth, _wattWidth;
     NSArray<NSString *> *_lines;        // header lines from Go (RAM, battery)
@@ -185,8 +187,7 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     NSTimer *_timer;
     NSDate *_lastSample;
     NSSegmentedControl *_fanSwitch;
-    TBRow *_otherRow, *_systemRow; // energy menu: rest of the apps, rest of the system
-    double _systemW;               // system power of the last measurement (W, < 0 = unknown)
+    TBRow *_otherRow;              // energy menu: rest of the apps
     NSMapTable<NSStatusBarButton *, NSMenu *> *_menus; // detail menu per display
     NSArray<NSString *> *_shown;     // last drawn texts (CPU/GPU, RAM, power)
     NSArray<NSString *> *_values;    // last values from Go
@@ -207,7 +208,6 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     _wattWidth = [self width:@"8.8W" font:_largeFont];
 
     _lines = @[ @"…", @"…" ];
-    _systemW = -1;
     _rows = [NSMapTable strongToStrongObjectsMapTable];
     _menus = [NSMapTable strongToStrongObjectsMapTable];
     _shown = @[ @"", @"", @"" ];
@@ -337,8 +337,8 @@ static BOOL isRightClick(void) {
     menu.autoenablesItems = NO;
     [self addStatsSettings:menu];
     if (module_enabled(kModuleDockKey)) [self addDockSettings:menu];
-    NSMenuItem *adv = [[NSMenuItem alloc] initWithTitle:@"Advanced Settings" action:nil keyEquivalent:@""];
-    adv.submenu = [self advancedMenu];
+    NSMenuItem *adv = [[NSMenuItem alloc] initWithTitle:@"Advanced Settings…" action:@selector(showAdvanced) keyEquivalent:@","];
+    adv.target = self;
     [menu addItem:adv];
 
     [menu addItem:NSMenuItem.separatorItem];
@@ -348,27 +348,148 @@ static BOOL isRightClick(void) {
     return menu;
 }
 
-// Modules: optional components, turned on/off for the next launch. The menu bar stats and
-// hiding of icons are the core of the app and always loaded.
-- (NSMenu *)advancedMenu {
-    NSMenu *menu = [NSMenu new];
-    menu.autoenablesItems = NO;
-    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Modules"]];
-    NSString *keys[3] = {kModuleDockKey, kModuleCalendarKey, kModuleTimerKey};
-    NSString *names[3] = {@"Dock", @"Calendar", @"Timer & Alarm"};
-    NSString *tips[3] = {@"Custom dock / Linux taskbar instead of the macOS Dock",
-                         @"Weekday and date in the menu bar, calendar with CalDAV (Nextcloud …)",
-                         @"Timers and alarms that wake the Mac from sleep"};
-    for (int i = 0; i < 3; i++) {
-        NSSwitch *sw = [self switchFor:keys[i] action:@selector(moduleSwitched:) tag:i]; // stored setting
-        sw.identifier = keys[i];
-        [menu addItem:[self controlRow:names[i] control:sw tooltip:[tips[i] stringByAppendingString:@" · Takes effect after a restart"]]];
+// ---------- Advanced Settings window ----------
+// Modules (optional components, on/off for the next launch – the menu bar stats and hiding of
+// icons are the core and always loaded) and the settings of the loaded modules.
+
+static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
+
+- (void)showAdvanced {
+    if (!_advanced) {
+        _advanced = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, kAdvWidth, 400)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+        _advanced.title = @"Advanced Settings";
+        _advanced.releasedWhenClosed = NO;
+        _advanced.hidesOnDeactivate = NO;
+        _advanced.delegate = self;
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(advancedChanged)
+                                                   name:kDockSettingsNotification
+                                                 object:nil];
+        [NSNotificationCenter.defaultCenter addObserver:self
+                                               selector:@selector(advancedChanged)
+                                                   name:kAdvancedSettingsChanged
+                                                 object:nil];
     }
-    // Settings of the loaded clock modules (calendars, timer).
-    clock_add_advanced_items(menu, ^NSMenuItem *(NSString *title, NSView *control, NSString *tip) {
-      return [self controlRow:title control:control tooltip:tip];
-    });
-    return menu;
+    [self buildAdvanced];
+    if (!_advanced.isVisible) [_advanced center];
+    [NSApp activateIgnoringOtherApps:YES];
+    [_advanced makeKeyAndOrderFront:nil];
+}
+
+// File manager / shortcut changed (also via the recorder): show the new values.
+- (void)advancedChanged {
+    if (_advanced.isVisible) [self buildAdvanced];
+}
+
+- (void)buildAdvanced {
+    NSStackView *stack = [NSStackView stackViewWithViews:@[]];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 6;
+    stack.edgeInsets = NSEdgeInsetsMake(16, 20, 20, 20);
+    _advStack = stack;
+    __weak TBController *weakSelf = self;
+    SettingsSection section = ^(NSString *title) { [weakSelf advSection:title]; };
+    SettingsRow row = ^(NSString *title, NSView *control, NSString *tip) { [weakSelf advRow:title control:control tip:tip]; };
+
+    section(@"Modules");
+    NSString *keys[4] = {kModuleDockKey, kModuleCalendarKey, kModuleTimerKey, kModuleNotesKey};
+    NSString *names[4] = {@"Dock", @"Calendar", @"Timer & Alarm", @"Notes"};
+    NSString *tips[4] = {@"Custom dock / Linux taskbar instead of the macOS Dock",
+                         @"Weekday and date in the menu bar, calendar with CalDAV (Nextcloud …)",
+                         @"Timers and alarms that wake the Mac from sleep",
+                         @"Notes in the menu bar"};
+    for (int i = 0; i < 4; i++) {
+        NSSwitch *sw = [self switchFor:keys[i] action:@selector(moduleSwitched:) tag:i];
+        sw.identifier = keys[i];
+        row(names[i], sw, tips[i]);
+    }
+    [self advNote:@"Turning a module on or off takes effect after a restart."];
+
+    if (module_enabled(kModuleDockKey)) {
+        section(@"Dock");
+        row(@"File manager", [self fileManagerPopup], @"Always first in the dock and opens the folders from the dock");
+        row(@"Shortcut", [self shortcutPopup], @"Toggles the dock between “always show” and “automatically hide”");
+    }
+    clock_add_settings(section, row);
+    notes_add_settings(section, row);
+
+    NSView *content = [NSView new];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [content.widthAnchor constraintEqualToConstant:kAdvWidth],
+    ]];
+    NSRect old = _advanced.frame;
+    _advanced.contentView = content;
+    [content layoutSubtreeIfNeeded];
+    NSSize size = content.fittingSize;
+    NSRect r = [_advanced frameRectForContentRect:NSMakeRect(0, 0, size.width, size.height)];
+    r.origin = NSMakePoint(old.origin.x, NSMaxY(old) - r.size.height); // keep the top edge
+    [_advanced setFrame:r display:YES];
+}
+
+- (void)advSection:(NSString *)title {
+    if (_advStack.arrangedSubviews.count) {
+        NSBox *line = [NSBox new];
+        line.boxType = NSBoxSeparator;
+        [_advStack addArrangedSubview:line];
+        [line.widthAnchor constraintEqualToConstant:kAdvWidth - 40].active = YES;
+        [_advStack setCustomSpacing:10 afterView:line];
+    }
+    NSTextField *t = [NSTextField labelWithString:title];
+    t.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
+    [_advStack addArrangedSubview:t];
+    [_advStack setCustomSpacing:8 afterView:t];
+}
+
+- (void)advRow:(NSString *)title control:(NSView *)control tip:(NSString *)tip {
+    NSView *row = [NSView new];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField *label = [NSTextField labelWithString:title];
+    label.alignment = NSTextAlignmentRight;
+    label.translatesAutoresizingMaskIntoConstraints = control.translatesAutoresizingMaskIntoConstraints = NO;
+    [row addSubview:label];
+    [row addSubview:control];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.widthAnchor constraintEqualToConstant:kAdvWidth - 40],
+        [label.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [label.widthAnchor constraintEqualToConstant:kAdvLabel],
+        [label.firstBaselineAnchor constraintEqualToAnchor:control.firstBaselineAnchor],
+        [control.leadingAnchor constraintEqualToAnchor:label.trailingAnchor constant:10],
+        [control.trailingAnchor constraintLessThanOrEqualToAnchor:row.trailingAnchor],
+        [control.topAnchor constraintEqualToAnchor:row.topAnchor constant:2],
+        [control.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-2],
+    ]];
+    if ([control isKindOfClass:NSSwitch.class]) // switches have no text baseline
+        [label.centerYAnchor constraintEqualToAnchor:control.centerYAnchor].active = YES;
+    row.toolTip = label.toolTip = control.toolTip = tip;
+    [_advStack addArrangedSubview:row];
+}
+
+// Small grey text below the last row, aligned with the controls.
+- (void)advNote:(NSString *)text {
+    NSTextField *t = [NSTextField wrappingLabelWithString:text];
+    t.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    t.textColor = NSColor.secondaryLabelColor;
+    NSView *wrap = [NSView new];
+    t.translatesAutoresizingMaskIntoConstraints = NO;
+    [wrap addSubview:t];
+    [NSLayoutConstraint activateConstraints:@[
+        [wrap.widthAnchor constraintEqualToConstant:kAdvWidth - 40],
+        [t.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor constant:kAdvLabel + 10],
+        [t.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor],
+        [t.topAnchor constraintEqualToAnchor:wrap.topAnchor],
+        [t.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor],
+    ]];
+    [_advStack addArrangedSubview:wrap];
 }
 
 - (void)moduleSwitched:(NSSwitch *)sender {
@@ -417,8 +538,6 @@ static BOOL isRightClick(void) {
                                          selected:[[d stringForKey:kDockThemeKey] isEqualToString:@"terminal"] ? 1 : 0
                                            action:@selector(themeChosen:)]
                            tooltip:@"Default: plain · Terminal: green phosphor monitor"]];
-    [menu addItem:[self fileManagerItem]];
-    [menu addItem:[self shortcutItem]];
     [menu addItem:NSMenuItem.separatorItem];
 }
 
@@ -497,7 +616,7 @@ static NSString *appName(NSString *path) {
     return [NSFileManager.defaultManager displayNameAtPath:path].stringByDeletingPathExtension;
 }
 
-- (NSMenuItem *)fileManagerItem {
+- (NSPopUpButton *)fileManagerPopup {
     NSString *current = currentFileManager();
     NSMutableArray<NSString *> *apps = [NSMutableArray arrayWithObject:@"/System/Library/CoreServices/Finder.app"];
     for (NSString *name in @[ @"Dorian", @"ForkLift", @"Path Finder", @"Commander One", @"Marta", @"QSpace Pro", @"Nimble Commander" ]) {
@@ -505,30 +624,34 @@ static NSString *appName(NSString *path) {
         if ([NSFileManager.defaultManager fileExistsAtPath:p]) [apps addObject:p];
     }
     if (![apps containsObject:current]) [apps addObject:current];
-    NSMenu *sub = [NSMenu new];
+    NSPopUpButton *b = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     for (NSString *p in apps) {
-        NSMenuItem *it = [self item:appName(p) action:@selector(fileManagerChosen:) object:p checked:[p isEqualToString:current]];
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:appName(p) action:nil keyEquivalent:@""];
+        it.representedObject = p;
         NSImage *icon = [NSWorkspace.sharedWorkspace iconForFile:p];
         icon.size = NSMakeSize(16, 16);
         it.image = icon;
-        [sub addItem:it];
+        [b.menu addItem:it];
+        if ([p isEqualToString:current]) [b selectItem:it];
     }
-    [sub addItem:NSMenuItem.separatorItem];
-    [sub addItem:[self item:@"Choose Other App…" action:@selector(chooseFileManager:) object:nil checked:NO]];
-    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"File Manager: %@", appName(current)]
-                                                action:nil
-                                         keyEquivalent:@""];
-    it.submenu = sub;
-    it.toolTip = @"Always first in the dock and opens the folders from the dock";
-    return it;
+    [b.menu addItem:NSMenuItem.separatorItem];
+    [b.menu addItem:[[NSMenuItem alloc] initWithTitle:@"Choose Other App…" action:nil keyEquivalent:@""]];
+    b.target = self;
+    b.action = @selector(fileManagerPicked:);
+    return b;
+}
+
+- (void)fileManagerPicked:(NSPopUpButton *)sender {
+    NSString *p = sender.selectedItem.representedObject;
+    if (p) [self setFileManager:p];
+    else [self chooseFileManager:nil];
+    [self buildAdvanced]; // show the current choice (also after cancelling)
 }
 
 - (void)setFileManager:(NSString *)path {
     [NSUserDefaults.standardUserDefaults setObject:path forKey:kFileManagerKey];
     [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
 }
-
-- (void)fileManagerChosen:(NSMenuItem *)sender { [self setFileManager:sender.representedObject]; }
 
 - (void)chooseFileManager:(id)sender {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -543,40 +666,40 @@ static NSString *appName(NSString *path) {
 // Value (read by the dock): cmd | opt | ctrl | shift = double-tap, off,
 // or combo:<keyCode>:<NSEventModifierFlags>:<display>.
 
-- (NSMenuItem *)shortcutItem {
+- (NSPopUpButton *)shortcutPopup {
     NSString *current = [NSUserDefaults.standardUserDefaults stringForKey:kToggleKeyKey] ?: @"cmd";
-    NSArray *taps = @[ @[ @"cmd", @"Double-Tap ⌘" ], @[ @"opt", @"Double-Tap ⌥" ], @[ @"ctrl", @"Double-Tap ⌃" ],
-                       @[ @"shift", @"Double-Tap ⇧" ] ];
-    NSMenu *sub = [NSMenu new];
-    NSString *label = @"Off";
-    for (NSArray *t in taps) {
-        BOOL on = [current isEqualToString:t[0]];
-        if (on) label = t[1];
-        [sub addItem:[self item:t[1] action:@selector(shortcutChosen:) object:t[0] checked:on]];
-    }
-    [sub addItem:NSMenuItem.separatorItem];
+    NSPopUpButton *b = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
     NSArray *parts = [current componentsSeparatedByString:@":"];
-    BOOL combo = parts.count >= 4 && [parts[0] isEqualToString:@"combo"];
-    if (combo) label = parts[3];
-    [sub addItem:[self item:combo ? [NSString stringWithFormat:@"Shortcut: %@ – Record New…", parts[3]]
-                                  : @"Record Shortcut…"
-                     action:@selector(recordShortcut:)
-                     object:nil
-                    checked:combo]];
-    [sub addItem:NSMenuItem.separatorItem];
-    [sub addItem:[self item:@"Off" action:@selector(shortcutChosen:) object:@"off" checked:[current isEqualToString:@"off"]]];
-    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Shortcut: %@", label] action:nil keyEquivalent:@""];
-    it.submenu = sub;
-    it.toolTip = @"Toggles the dock between “always show” and “automatically hide”";
-    return it;
+    NSMutableArray *entries = [NSMutableArray array];
+    if (parts.count >= 4 && [parts[0] isEqualToString:@"combo"]) [entries addObject:@[ current, parts[3] ]];
+    [entries addObjectsFromArray:@[ @[ @"cmd", @"Double-Tap ⌘" ], @[ @"opt", @"Double-Tap ⌥" ], @[ @"ctrl", @"Double-Tap ⌃" ],
+                                    @[ @"shift", @"Double-Tap ⇧" ], @[ @"off", @"Off" ] ]];
+    for (NSArray *e in entries) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:e[1] action:nil keyEquivalent:@""];
+        it.representedObject = e[0];
+        [b.menu addItem:it];
+        if ([e[0] isEqualToString:current]) [b selectItem:it];
+    }
+    [b.menu addItem:NSMenuItem.separatorItem];
+    [b.menu addItem:[[NSMenuItem alloc] initWithTitle:@"Record Shortcut…" action:nil keyEquivalent:@""]];
+    b.target = self;
+    b.action = @selector(shortcutPicked:);
+    return b;
+}
+
+- (void)shortcutPicked:(NSPopUpButton *)sender {
+    NSString *v = sender.selectedItem.representedObject;
+    if (v) [self setShortcut:v];
+    else {
+        [self buildAdvanced]; // back to the current value until a new one is recorded
+        [self recordShortcut:nil];
+    }
 }
 
 - (void)setShortcut:(NSString *)value {
     [NSUserDefaults.standardUserDefaults setObject:value forKey:kToggleKeyKey];
     [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
 }
-
-- (void)shortcutChosen:(NSMenuItem *)sender { [self setShortcut:sender.representedObject]; }
 
 static NSString *keyName(NSEvent *e) {
     switch (e.keyCode) {
@@ -683,8 +806,12 @@ static NSString *keyName(NSEvent *e) {
         [menu addItem:[self itemWithRow:head]];
         [rows addObject:head];
         [menu addItem:NSMenuItem.separatorItem];
-        [menu addItem:[NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"Most Energy-Hungry Apps"
-                                                                            : @"Most Memory-Hungry Apps"]];
+        NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"Share of App Energy (CPU + GPU)"
+                                                                                    : @"Most Memory-Hungry Apps"];
+        if (kind == TBMenuPower)
+            section.toolTip = @"Each app's share of the energy all apps use for CPU and GPU. Display, Wi-Fi, SSD and "
+                              @"memory belong to no app and aren't included.";
+        [menu addItem:section];
         __weak TBController *weakSelf = self;
         for (NSUInteger i = 0; i < kTopApps; i++) {
             TBRow *r = [[TBRow alloc] initApp:YES];
@@ -693,16 +820,11 @@ static NSString *keyName(NSEvent *e) {
             [rows addObject:r];
         }
         if (kind == TBMenuPower) {
-            // The rest, so the menu adds up to the menu bar value: per-app values only cover
-            // CPU and GPU; display, memory, SSD, fans, Wi-Fi and conversion losses belong to no app.
+            // The rest, so the shares add up to 100 %.
             _otherRow = [[TBRow alloc] initApp:NO];
             _otherRow.label = @"Other apps";
-            _systemRow = [[TBRow alloc] initApp:NO];
-            _systemRow.label = @"System (display, memory, …)";
-            _systemRow.toolTip = @"Power that belongs to no app: display, memory, SSD, fans, Wi-Fi and power conversion";
             [menu addItem:NSMenuItem.separatorItem];
             [menu addItem:[self itemWithRow:_otherRow]];
-            [menu addItem:[self itemWithRow:_systemRow]];
         }
     }
     [_rows setObject:rows forKey:menu];
@@ -722,10 +844,10 @@ static NSString *keyName(NSEvent *e) {
 
 // ---------- Menu content ----------
 
-// Below 1 W in milliwatts – most apps are there when idle.
-static NSString *formatWatts(double w) {
-    if (w < 0.9995) return [NSString stringWithFormat:@"%.0f mW", w * 1000];
-    return [NSString stringWithFormat:@"%.1f W", w];
+static NSString *formatShare(double part, double total) {
+    if (total <= 0) return @"–";
+    double p = part / total * 100;
+    return p < 0.5 ? @"<1 %" : [NSString stringWithFormat:@"%.0f %%", p];
 }
 
 static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f °C", c]; }
@@ -761,6 +883,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     TBProcSort sort = kind == TBMenuPower ? TBProcSortEnergy : TBProcSortMemory;
     BOOL waiting = sort == TBProcSortEnergy && !procs_energy_ready();
     NSArray<TBProc *> *top = waiting ? @[] : procs_top(sort, kTopApps);
+    double apps = procs_total_watts();
     for (NSUInteger i = 1; i < rows.count; i++) {
         TBRow *r = rows[i];
         TBProc *p = i - 1 < top.count ? top[i - 1] : nil;
@@ -779,19 +902,17 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
         r.label = p.name;
         r.icon = p.icon;
         r.value = sort == TBProcSortEnergy
-                      ? formatWatts(p.watts)
+                      ? formatShare(p.watts, apps)
                       : [NSByteCountFormatter stringFromByteCount:(long long)p.memoryBytes
                                                        countStyle:NSByteCountFormatterCountStyleMemory];
         r.needsDisplay = YES;
     }
     if (kind == TBMenuPower) {
-        double apps = procs_total_watts(), topSum = 0;
+        double topSum = 0;
         for (TBProc *p in top) topSum += p.watts;
-        _otherRow.value = formatWatts(MAX(apps - topSum, 0));
-        _systemRow.value = formatWatts(MAX(_systemW - apps, 0));
+        _otherRow.value = formatShare(MAX(apps - topSum, 0), apps);
         _otherRow.enclosingMenuItem.hidden = waiting;
-        _systemRow.enclosingMenuItem.hidden = waiting || _systemW < 0;
-        _otherRow.needsDisplay = _systemRow.needsDisplay = YES;
+        _otherRow.needsDisplay = YES;
     }
 }
 
@@ -996,7 +1117,6 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     item.length = img.size.width + kItemPadding;
 }
 
-- (void)setSystemW:(double)w { _systemW = w; }
 
 - (void)updateLines:(NSArray<NSString *> *)lines {
     _lines = lines;
@@ -1032,12 +1152,11 @@ int mb_shown(void) {
     return what;
 }
 
-void mb_update(const char **bar, const char **lines, double systemW) {
+void mb_update(const char **bar, const char **lines) {
     NSMutableArray *b = [NSMutableArray array], *l = [NSMutableArray array];
     for (int i = 0; i < MB_BAR_COLS; i++) [b addObject:@(bar[i])];
     for (int i = 0; i < MB_MENU_LINES; i++) [l addObject:@(lines[i])];
     dispatch_async(dispatch_get_main_queue(), ^{
-      [controller setSystemW:systemW];
       [controller updateBar:b];
       [controller updateLines:l];
     });

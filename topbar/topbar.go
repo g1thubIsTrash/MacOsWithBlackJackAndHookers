@@ -115,7 +115,7 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 	for i, s := range lines {
 		cLines[i] = C.CString(s)
 	}
-	C.mb_update(&cBar[0], &cLines[0], m.systemW) // copies the strings synchronously
+	C.mb_update(&cBar[0], &cLines[0]) // copies the strings synchronously
 	for _, p := range cBar {
 		C.free(unsafe.Pointer(p))
 	}
@@ -161,6 +161,9 @@ func batteryLine(m C.tb_metrics) string {
 		return "No battery"
 	}
 	s := fmt.Sprintf("Battery: %d%%", int(m.batteryPct))
+	if m.batteryWh >= 0 && m.batteryFullWh > 0 {
+		s += fmt.Sprintf(" (%.1f of %.0f Wh)", float64(m.batteryWh), float64(m.batteryFullWh))
+	}
 	switch {
 	case m.charging != 0:
 		s += " · charging"

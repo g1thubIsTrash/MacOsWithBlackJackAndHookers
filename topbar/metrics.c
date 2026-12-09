@@ -253,6 +253,7 @@ static io_service_t battery;
 static void readBattery(tb_metrics *m) {
     m->hasBattery = 0;
     m->batteryPct = -1;
+    m->batteryWh = m->batteryFullWh = -1;
     m->adapterW = -1;
     m->onAC = m->charging = 0;
     if (!battery)
@@ -265,6 +266,17 @@ static void readBattery(tb_metrics *m) {
         CFNumberGetValue(v, kCFNumberIntType, &m->batteryPct);
         CFRelease(v);
     }
+    // Wh = charge (mAh) × voltage (mV)
+    int raw = -1, full = -1, mv = -1;
+    const struct { CFStringRef key; int *out; } caps[] = {
+        {CFSTR("AppleRawCurrentCapacity"), &raw}, {CFSTR("AppleRawMaxCapacity"), &full}, {CFSTR("Voltage"), &mv}};
+    for (int i = 0; i < 3; i++)
+        if ((v = IORegistryEntryCreateCFProperty(battery, caps[i].key, NULL, 0))) {
+            if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, caps[i].out);
+            CFRelease(v);
+        }
+    if (raw >= 0 && mv > 0) m->batteryWh = raw * (double)mv / 1e6;
+    if (full > 0 && mv > 0) m->batteryFullWh = full * (double)mv / 1e6;
     if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("ExternalConnected"), NULL, 0))) {
         m->onAC = CFBooleanGetValue(v);
         CFRelease(v);

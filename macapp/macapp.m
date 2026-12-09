@@ -8,9 +8,9 @@ void app_init(void) {
     [NSApplication sharedApplication];
     NSApp.activationPolicy = NSApplicationActivationPolicyAccessory; // no Dock icon
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    [d registerDefaults:@{kModuleDockKey : @YES, kModuleCalendarKey : @YES, kModuleTimerKey : @YES}];
+    [d registerDefaults:@{kModuleDockKey : @YES, kModuleCalendarKey : @YES, kModuleTimerKey : @YES, kModuleNotesKey : @YES}];
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
-    for (NSString *k in @[ kModuleDockKey, kModuleCalendarKey, kModuleTimerKey ]) m[k] = @([d boolForKey:k]);
+    for (NSString *k in @[ kModuleDockKey, kModuleCalendarKey, kModuleTimerKey, kModuleNotesKey ]) m[k] = @([d boolForKey:k]);
     atLaunch = m;
 }
 

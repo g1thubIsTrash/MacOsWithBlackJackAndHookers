@@ -16,13 +16,14 @@ As long as no menu is open and the dock is not in use, the app measures and draw
 |------------|----------|
 | `topbar/`  | CPU/GPU, RAM and energy in the menu bar, detail menus with processes, battery status, fans at full speed, hiding menu bar icons, settings – the core, always loaded |
 | `clock/`   | Weekday and date in the menu bar with a month view and events from a CalDAV server (Nextcloud …): create, edit, delete. Timers and alarms that wake the Mac from sleep |
+| `notes/`   | Notes in the menu bar (list + editor), Markdown files, optionally synced with a WebDAV folder (Nextcloud Notes) |
 | `dock/`    | Custom dock or taskbar on every display: pinned and running apps, file manager always first, folders, downloads, window previews, reveal via screen edge or keyboard shortcut |
 | `phone/`   | Prototype on branch `android-telefon`, on hold: calls from an Android phone via Bluetooth. Call control works, but current macOS does not let third-party apps open the call audio link – details in `phone/STATUS.md` on that branch |
 | `fanhelper/` | Small root helper (LaunchDaemon): fans at full speed or automatic, wake events for timers and alarms |
 | `helper/`  | Connection to the root helper, shared by `topbar` (fans) and `clock` (wake events) |
 | `macapp/`  | Shared Cocoa scaffolding (app without a Dock icon), module settings |
 
-Dock, calendar and timer/alarm are modules: turn them on or off under Settings → Advanced Settings.
+Dock, calendar, timer/alarm and notes are modules: turn them on or off under Settings → Advanced Settings….
 The change takes effect after a restart (the app offers it).
 
 ## Download
@@ -67,28 +68,36 @@ On first launch macOS asks for:
 - **Accessibility:** controlling windows from the dock, hiding menu bar icons
 - **Screen Recording:** window previews in the dock
 - **Administrator password:** once, when the helper is installed (fan control, or waking the Mac for timers)
-- **Keychain:** the CalDAV app password is stored there
+- **Keychain:** the CalDAV and WebDAV app passwords are stored there
 
 ## Usage
 
 Right-clicking any of the stats in the menu bar (or the date) opens the settings:
-which values are shown, RAM in % or GB, dock position, mode and theme,
-file manager and the keyboard shortcut to show and hide the dock, and under Advanced Settings the modules
-and the calendar account.
+which values are shown, RAM in % or GB, dock position, mode and theme.
+“Advanced Settings…” opens a window with the modules and their settings: dock file manager and shortcut,
+calendar account and subscriptions, wake lead and timer presets, notes sync.
+
+**Energy menu:** each app's share of the energy all apps use for CPU and GPU (display, Wi-Fi, SSD and
+memory belong to no app), plus the battery charge in Wh.
 
 **Calendar:** macOS keeps showing the time; set System Settings → Control Center → Clock Options to
 date “Never” and turn off the weekday, the app shows weekday and date instead. Click the date for the
 month view and events, below them timers and alarms. Set up the account via “Set Up Calendar Account…”:
 server address (e.g. `https://cloud.example.com`), user name and an app password.
 Recurring events are shown, but changed only on the server.
-Under Advanced Settings → Subscriptions… you can add read-only calendars from a URL (`webcal://` or `.ics`),
+Under Advanced Settings → Subscriptions you can add read-only calendars from a URL (`webcal://` or `.ics`),
 e.g. public holidays (one click for Germany). New events always go to the main account.
 
 **Timers and alarms** keep counting while the Mac sleeps. With the helper installed (“Install Wake Helper…”
-in the menu), the Mac wakes up shortly before the deadline (default 2 s, Advanced Settings → Wake ahead)
+in the menu), the Mac wakes up shortly before the deadline (default 2000 ms, Advanced Settings → Wake ahead)
 and rings on time. With the lid closed, the helper keeps the Mac awake while it rings (otherwise
-macOS goes straight back to sleep without sound). The alarm window also shows above the lock screen;
-putting the Mac to sleep stops it as well. The quick timer buttons can be changed under Advanced Settings → Timer Presets….
+macOS goes straight back to sleep without sound). On the lock screen, press the power/Touch ID key
+(display off) or close the lid to stop it without unlocking. The quick timer buttons can be changed under Advanced Settings → Timer presets.
+
+**Notes:** click the note icon in the menu bar. The first line of a note is its title, it saves while you
+type. ⌘N creates a note, the trash icon deletes (click twice). Under Advanced Settings → WebDAV sync you can
+connect a server: for Nextcloud the server address is enough, the notes then live in the “Notes” folder
+and show up in the Nextcloud Notes app. Changed on both sides → both versions are kept.
 
 ## Contributing
 

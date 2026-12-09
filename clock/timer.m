@@ -90,6 +90,8 @@ static NSString *formatDuration(NSTimeInterval s) {
     int _helperVersion;       // -1 = not checked yet
     IOPMAssertionID _noIdleSleep, _awake;
     BOOL _holding; // helper keeps the Mac awake with the lid closed
+    NSTextField *_leadField; // Advanced Settings
+    NSStepper *_leadStepper;
     io_connect_t _rootPort;
     IONotificationPortRef _notifyPort;
     io_object_t _notifier;
@@ -124,6 +126,10 @@ static NSString *formatDuration(NSTimeInterval s) {
             if (it.ident && it.fire) [_items addObject:it];
         }
         [self registerPower];
+        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                           selector:@selector(screensSlept)
+                                                               name:NSWorkspaceScreensDidSleepNotification
+                                                             object:nil];
         [self changed]; // missed while the app wasn't running: rings right away
     }
     return self;
@@ -318,9 +324,24 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         [self playSound];
         _ringTimer = [NSTimer timerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
           if (-[self->_ringSince timeIntervalSinceNow] > kRingMax) [self stopRinging];
-          else [self playSound];
+          else {
+              [self playSound];
+              // Keep the display on: on the lock screen it would otherwise go dark after a minute –
+              // and “display off” is the way to stop it there (see screensSlept).
+              IOPMAssertionID a = 0;
+              IOPMAssertionDeclareUserActivity(CFSTR("Timer/alarm"), kIOPMUserActiveLocal, &a);
+          }
         }];
         [NSRunLoop.mainRunLoop addTimer:_ringTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
+// No app window shows on the lock screen. There, the power/Touch ID key (display off) or closing
+// the lid stops the alarm – without unlocking.
+- (void)screensSlept {
+    if (_ringTimer) {
+        NSLog(@"[Timer] display off while ringing → stop");
+        [self stopRinging];
     }
 }
 
@@ -338,11 +359,8 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
         _ringPanel.title = @"Timer & Alarm";
-        // Above full-screen apps and the lock screen, so it can be stopped without unlocking.
-        _ringPanel.level = CGShieldingWindowLevel() + 1;
-        _ringPanel.canBecomeVisibleWithoutLogin = YES;
-        _ringPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                        NSWindowCollectionBehaviorStationary;
+        _ringPanel.level = NSScreenSaverWindowLevel; // also above full-screen apps
+        _ringPanel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         _ringPanel.releasedWhenClosed = NO;
         _ringPanel.hidesOnDeactivate = NO; // the app is never active in the background
         _ringPanel.delegate = self;
@@ -549,65 +567,72 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 
 // ---------- Advanced Settings ----------
 
-- (void)addAdvanced:(NSMenu *)menu row:(NSMenuItem * (^)(NSString *, NSView *, NSString *))row {
-    [menu addItem:NSMenuItem.separatorItem];
-    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Timer & Alarm"]];
-    NSArray<NSNumber *> *choices = @[ @0.5, @1, @2, @5, @10 ];
-    NSMutableArray *labels = [NSMutableArray array];
-    NSInteger sel = 2;
-    for (NSUInteger i = 0; i < choices.count; i++) {
-        [labels addObject:[NSString stringWithFormat:@"%g", choices[i].doubleValue]];
-        if (fabs(choices[i].doubleValue - wakeLead()) < 0.01) sel = (NSInteger)i;
-    }
-    NSSegmentedControl *c = [NSSegmentedControl segmentedControlWithLabels:labels
-                                                              trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                                    target:self
-                                                                    action:@selector(leadChosen:)];
-    c.controlSize = NSControlSizeSmall;
-    c.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
-    c.selectedSegment = sel;
-    [menu addItem:row(@"Wake ahead (s)", c,
-                      @"How long before a timer or alarm the Mac is woken from sleep (needs the wake helper). "
-                      @"Default: 2 s")];
-    NSMenuItem *p = [[NSMenuItem alloc] initWithTitle:@"Timer Presets…" action:@selector(editPresets) keyEquivalent:@""];
-    p.target = self;
-    p.toolTip = @"The quick timer buttons in the calendar menu";
-    [menu addItem:p];
+- (void)addSettings:(SettingsSection)section row:(SettingsRow)row {
+    section(@"Timer & Alarm");
+    // Wake ahead: free input in ms, arrows in 0.5 s steps.
+    NSTextField *ms = [NSTextField textFieldWithString:@""];
+    NSNumberFormatter *nf = [NSNumberFormatter new];
+    nf.numberStyle = NSNumberFormatterDecimalStyle;
+    nf.maximumFractionDigits = 0;
+    nf.minimum = @0;
+    nf.maximum = @600000;
+    ms.formatter = nf;
+    ms.alignment = NSTextAlignmentRight;
+    ms.integerValue = (NSInteger)llround(wakeLead() * 1000);
+    ms.target = self;
+    ms.action = @selector(leadTyped:);
+    NSStepper *st = [NSStepper new];
+    st.minValue = 0;
+    st.maxValue = 600000;
+    st.increment = 500;
+    st.valueWraps = NO;
+    st.integerValue = ms.integerValue;
+    st.target = self;
+    st.action = @selector(leadStepped:);
+    _leadField = ms;
+    _leadStepper = st;
+    NSTextField *unit = [NSTextField labelWithString:@"ms"];
+    NSStackView *lead = [NSStackView stackViewWithViews:@[ ms, st, unit ]];
+    lead.spacing = 4;
+    [ms.widthAnchor constraintEqualToConstant:80].active = YES;
+    row(@"Wake ahead", lead,
+        @"How long before a timer or alarm the Mac is woken from sleep (needs the wake helper). Default: 2000 ms");
+
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSNumber *m in presets()) [parts addObject:[NSString stringWithFormat:@"%g", m.doubleValue]];
+    NSTextField *pf = [NSTextField textFieldWithString:[parts componentsJoinedByString:@"; "]];
+    pf.placeholderString = @"1; 5; 10; 15; 30; 60";
+    pf.target = self;
+    pf.action = @selector(presetsTyped:);
+    [pf.widthAnchor constraintEqualToConstant:220].active = YES;
+    row(@"Timer presets (min)", pf,
+        @"Quick timer buttons in the clock menu: minutes separated by ; (up to 8). 0.5 = 30 seconds, 90 = 1.5 hours. "
+        @"Empty = defaults.");
 }
 
-- (void)leadChosen:(NSSegmentedControl *)sender {
-    NSArray<NSNumber *> *choices = @[ @0.5, @1, @2, @5, @10 ];
-    [NSUserDefaults.standardUserDefaults setObject:choices[sender.selectedSegment] forKey:kWakeLeadKey];
+- (void)setLeadMs:(NSInteger)v {
+    v = MAX(0, MIN(v, 600000));
+    _leadField.integerValue = v;
+    _leadStepper.integerValue = v;
+    [NSUserDefaults.standardUserDefaults setDouble:v / 1000.0 forKey:kWakeLeadKey];
     [self scheduleWakes];
 }
 
-- (void)editPresets {
-    NSAlert *a = [NSAlert new];
-    a.messageText = @"Timer Presets";
-    a.informativeText = @"Minutes, separated by commas (up to 8). Decimals are allowed: 0.5 = 30 seconds, 90 = 1.5 hours.";
+- (void)leadTyped:(NSTextField *)f { [self setLeadMs:f.integerValue]; }
+- (void)leadStepped:(NSStepper *)s { [self setLeadMs:s.integerValue]; }
+
+- (void)presetsTyped:(NSTextField *)f {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *part in [f.stringValue componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@";| "]]) {
+        double v = [[part stringByReplacingOccurrencesOfString:@"," withString:@"."] doubleValue];
+        if (v > 0 && v <= 24 * 60 && out.count < 8) [out addObject:@(v)];
+    }
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (out.count) [d setObject:out forKey:kPresetsKey];
+    else [d removeObjectForKey:kPresetsKey];
     NSMutableArray *parts = [NSMutableArray array];
     for (NSNumber *m in presets()) [parts addObject:[NSString stringWithFormat:@"%g", m.doubleValue]];
-    NSTextField *f = [NSTextField textFieldWithString:[parts componentsJoinedByString:@", "]];
-    f.frame = NSMakeRect(0, 0, 260, 22);
-    a.accessoryView = f;
-    [a addButtonWithTitle:@"Save"];
-    [a addButtonWithTitle:@"Cancel"];
-    [a addButtonWithTitle:@"Defaults"];
-    [NSApp activateIgnoringOtherApps:YES];
-    a.window.initialFirstResponder = f;
-    NSModalResponse r = [a runModal];
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    if (r == NSAlertThirdButtonReturn) {
-        [d removeObjectForKey:kPresetsKey];
-    } else if (r == NSAlertFirstButtonReturn) {
-        NSMutableArray *out = [NSMutableArray array];
-        for (NSString *part in [f.stringValue componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@",; "]]) {
-            double v = [[part stringByReplacingOccurrencesOfString:@"," withString:@"."] doubleValue];
-            if (v > 0 && v <= 24 * 60 && out.count < 8) [out addObject:@(v)];
-        }
-        if (out.count) [d setObject:out forKey:kPresetsKey];
-        else NSBeep();
-    }
+    f.stringValue = [parts componentsJoinedByString:@"; "]; // show what was understood
 }
 
 // Dialog for a custom timer (duration) or an alarm (time of day).
@@ -696,6 +721,4 @@ void timer_init(void) { tm = [TMController new]; }
 void timer_add_menu_items(NSMenu *menu) { [tm addMenuItems:menu]; }
 void timer_menu_closed(void) { [tm menuClosed]; }
 NSString *timer_bar_text(void) { return [tm barText]; }
-void timer_add_advanced_items(NSMenu *menu, NSMenuItem * (^row)(NSString *, NSView *, NSString *)) {
-    [tm addAdvanced:menu row:row];
-}
+void timer_add_settings(SettingsSection section, SettingsRow row) { [tm addSettings:section row:row]; }
