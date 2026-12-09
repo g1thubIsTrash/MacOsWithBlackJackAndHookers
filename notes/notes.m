@@ -1175,7 +1175,8 @@ static NTController *controller;
     a.messageText = acc ? @"Edit Notes Server" : @"Add Notes Server";
     a.informativeText = @"Nextcloud: the server address is enough – the notes then go to the “Notes” folder, the same "
                         @"one the Nextcloud Notes app uses (subfolders = categories). Other servers: the full URL of a "
-                        @"WebDAV folder.\nTip: use an app password (Nextcloud → Settings → Security).";
+                        @"WebDAV folder. A Nextcloud share link (…/s/…) works too: leave the user empty and enter "
+                        @"the share's password, if it has one.\nTip: use an app password (Nextcloud → Settings → Security).";
     NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 340, 118)];
     NSArray *labels = @[ @"Name", @"Server", @"User", @"Password" ];
     NSMutableArray<NSTextField *> *fields = [NSMutableArray array];
@@ -1208,7 +1209,11 @@ static NTController *controller;
     NSString *name = [fields[0].stringValue stringByTrimmingCharactersInSet:ws];
     NSString *url = [fields[1].stringValue stringByTrimmingCharactersInSet:ws];
     NSString *user = [fields[2].stringValue stringByTrimmingCharactersInSet:ws];
-    if (!url.length || !user.length || !fields[3].stringValue.length) {
+    // Share link: no user, the password only if the share has one.
+    BOOL share = [url rangeOfString:@"^(https?://)?[^/]+(/index\\.php)?/s/[A-Za-z0-9]+/?$"
+                            options:NSRegularExpressionSearch]
+                     .location != NSNotFound;
+    if (!url.length || (!share && (!user.length || !fields[3].stringValue.length))) {
         NSBeep();
         return;
     }
@@ -1980,7 +1985,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     local.representedObject = kLocalID;
     [b.menu addItem:local];
     for (NSDictionary *a in accounts()) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"%@ (%@)", a[@"name"], a[@"user"]]
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:([a[@"user"] length] ? [NSString stringWithFormat:@"%@ (%@)", a[@"name"], a[@"user"]] : a[@"name"])
                                                     action:nil
                                              keyEquivalent:@""];
         it.representedObject = a[@"id"];

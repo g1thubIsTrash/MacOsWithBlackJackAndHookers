@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -21,21 +22,33 @@ type dav struct {
 	http       *http.Client
 }
 
-// normalizeURL accepts a full WebDAV folder URL or just a Nextcloud server address: then the
-// "Notes" folder of the user is used (the folder of the Nextcloud Notes app).
-func normalizeURL(raw, user string) (*url.URL, error) {
+// Nextcloud share link: https://cloud/s/<token> (also /index.php/s/<token>).
+var shareLink = regexp.MustCompile(`^(?:/index\.php)?/s/([A-Za-z0-9]+)/?$`)
+
+// shareUser is the user name for a (password-protected) public share; the password is the share's.
+const shareUser = "anonymous"
+
+// normalizeURL accepts a full WebDAV folder URL, a Nextcloud share link (→ the share's WebDAV
+// folder) or just a Nextcloud server address: then the "Notes" folder of the user is used
+// (the folder of the Nextcloud Notes app). share reports a share link.
+func normalizeURL(raw, user string) (u *url.URL, share bool, err error) {
 	raw = strings.TrimSpace(raw)
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
-	u, err := url.Parse(raw)
+	u, err = url.Parse(raw)
 	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("invalid URL: %q", raw)
+		return nil, false, fmt.Errorf("invalid URL: %q", raw)
 	}
 	if u.Scheme != "https" && u.Scheme != "http" {
-		return nil, fmt.Errorf("URL must start with https://")
+		return nil, false, fmt.Errorf("URL must start with https://")
 	}
-	if strings.Trim(u.Path, "/") == "" {
+	if m := shareLink.FindStringSubmatch(u.Path); m != nil {
+		u.Path = "/public.php/dav/files/" + m[1] + "/" // Nextcloud ≥ 29
+		u.RawPath = ""
+		u.RawQuery, u.Fragment = "", ""
+		share = true
+	} else if strings.Trim(u.Path, "/") == "" {
 		u.Path = "/remote.php/dav/files/" + url.PathEscape(user) + "/Notes/"
 		u.RawPath = ""
 	}
@@ -45,13 +58,16 @@ func normalizeURL(raw, user string) (*url.URL, error) {
 			u.RawPath += "/"
 		}
 	}
-	return u, nil
+	return u, share, nil
 }
 
 func newDav(rawURL, user, pass string) (*dav, error) {
-	u, err := normalizeURL(rawURL, user)
+	u, share, err := normalizeURL(rawURL, user)
 	if err != nil {
 		return nil, err
+	}
+	if share {
+		user = shareUser
 	}
 	return &dav{base: u, user: user, pass: pass, http: &http.Client{
 		Timeout: 60 * time.Second,
@@ -89,7 +105,9 @@ func (d *dav) do(ctx context.Context, method, target string, hdr map[string]stri
 	if err != nil {
 		return nil, err
 	}
-	req.SetBasicAuth(d.user, d.pass)
+	if d.pass != "" || d.user != shareUser { // a share without password needs no login
+		req.SetBasicAuth(d.user, d.pass)
+	}
 	req.Header.Set("User-Agent", "MacOsWithBlackjackAndHookers")
 	for k, v := range hdr {
 		req.Header.Set(k, v)

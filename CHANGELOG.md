@@ -2,6 +2,13 @@
 
 Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible changes, MINOR for new features.
 
+## Unreleased
+
+- Notes: a Nextcloud share link (…/s/…, also password-protected) can be used as a notes server –
+  leave the user empty, the password is the share's.
+- Timer & alarm item: always placed right next to the date again after it was hidden or a display
+  was disconnected.
+
 ## 0.0.2
 
 New modules – turn them on or off under Settings → Advanced Settings… (takes effect after a restart).

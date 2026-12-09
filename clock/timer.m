@@ -131,7 +131,6 @@ static NSString *formatDuration(NSTimeInterval s) {
             it.duration = [d[@"duration"] doubleValue];
             if (it.ident && it.fire) [_items addObject:it];
         }
-        [self setupItem];
         __weak TMController *weakSelf = self;
         mb_hotkey_register(kHotKeyKey, ^{ [weakSelf editPanel:TMTimer]; });
         [self registerPower];
@@ -228,14 +227,18 @@ static NSString *formatDuration(NSTimeInterval s) {
 
 // ---------- Menu bar item ----------
 
-- (void)setupItem {
-    // First launch: right next to the date (not on the far left = hidden part of the menu bar).
-    NSString *posKey = @"NSStatusItem Preferred Position tbx.timer";
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    if (![d objectForKey:posKey]) {
-        double date = [d doubleForKey:@"NSStatusItem Preferred Position tbx.date"];
-        [d setDouble:(date > 0 ? date : 100) + 1 forKey:posKey];
+// Created when needed, removed when nothing is set. macOS moves an item that was hidden (or had
+// width 0) to the far left when it comes back – so it is always placed anew, right next to the date.
+- (void)showItem:(BOOL)show {
+    if (!show) {
+        if (_item) [NSStatusBar.systemStatusBar removeStatusItem:_item];
+        _item = nil;
+        return;
     }
+    if (_item) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    double date = [d doubleForKey:@"NSStatusItem Preferred Position tbx.date"];
+    [d setDouble:(date > 0 ? date : 100) + 1 forKey:@"NSStatusItem Preferred Position tbx.timer"];
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _item.autosaveName = @"tbx.timer";
     _item.button.target = self;
@@ -253,10 +256,9 @@ static NSString *formatDuration(NSTimeInterval s) {
         if (it.kind == TMTimer && !timer) timer = it;
         alarm |= it.kind == TMAlarm;
     }
-    // Hidden by width 0, not .visible: macOS forgets the position of an invisible item.
     BOOL show = timer || alarm || !module_enabled(kModuleCalendarKey);
-    CGFloat length = show ? NSVariableStatusItemLength : 0;
-    if (_item.length != length) _item.length = length;
+    [self showItem:show];
+    if (!show) return;
     static NSFont *font, *mono;
     static NSImage *alarmIcon, *timerIcon;
     if (!font) {
@@ -276,7 +278,7 @@ static NSString *formatDuration(NSTimeInterval s) {
     }
     if (s.length && alarm) // a little air before the alarm clock
         [s appendAttributedString:[[NSAttributedString alloc] initWithString:@" " attributes:@{NSFontAttributeName : font}]];
-    NSImage *img = alarm ? alarmIcon : timer || !show ? nil : timerIcon;
+    NSImage *img = alarm ? alarmIcon : timer ? nil : timerIcon;
     if (_item.button.image != img) _item.button.image = img;
     _item.button.imagePosition = s.length ? NSImageTrailing : NSImageOnly;
     _item.button.attributedTitle = s;

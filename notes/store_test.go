@@ -400,3 +400,19 @@ func TestStampsAndDirty(t *testing.T) {
 		t.Fatal("change not seen")
 	}
 }
+
+func TestNormalizeURLShareLink(t *testing.T) {
+	for _, in := range []string{
+		"https://cloud.example.com/s/HS7K4dKXoX5YydF",
+		"cloud.example.com/index.php/s/HS7K4dKXoX5YydF/",
+	} {
+		u, share, err := normalizeURL(in, "")
+		if err != nil || !share || u.String() != "https://cloud.example.com/public.php/dav/files/HS7K4dKXoX5YydF/" {
+			t.Errorf("%s → %v %v %v", in, u, share, err)
+		}
+	}
+	u, share, _ := normalizeURL("https://cloud.example.com", "bob")
+	if share || u.Path != "/remote.php/dav/files/bob/Notes/" {
+		t.Errorf("server address → %v %v", u, share)
+	}
+}
