@@ -15,6 +15,10 @@ New modules – turn them on or off under Settings → Advanced Settings… (tak
 
 **Timer & alarm**
 - Quick timers (editable presets), custom timers and alarms in the date menu.
+- Own menu bar item next to the date: countdown of the next timer with its name, an alarm clock while
+  alarms are set; click for the list of all timers and alarms. Hidden while nothing is set.
+- Timers and alarms can be named. One window for both (Timer/Alarm switch), also via a global shortcut
+  (Advanced Settings → Timer & Alarm, none by default).
 - Wakes the Mac from sleep shortly before the deadline (wake lead adjustable in ms) – also with the lid
   closed. On the lock screen, the power/Touch ID key or closing the lid stops the alarm.
 

@@ -908,7 +908,6 @@ static CKSubsPanel *openSubsPanel;
 
 @implementation CKController {
     BOOL _calendar, _timer; // modules
-    NSString *_dateTitle;   // date part of the menu bar title (cached, see updateTitle)
     NSMenu *_menu;          // open menu
     CKMonthView *_monthView;
     NSDate *_selected;
@@ -921,12 +920,14 @@ static CKSubsPanel *openSubsPanel;
     _timer = module_enabled(kModuleTimerKey);
     [self loadFormats];
     _timeFormat = formatter(@"HH:mm");
-    _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    _item.autosaveName = @"tbx.date";
-    _item.button.target = self;
-    _item.button.action = @selector(clicked:);
-    [_item.button sendActionOn:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown];
-    _item.button.toolTip = _calendar ? @"Calendar · Right-click: Settings" : @"Timer & Alarm · Right-click: Settings";
+    if (_calendar) { // timers and alarms have their own item (timer.m)
+        _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+        _item.autosaveName = @"tbx.date";
+        _item.button.target = self;
+        _item.button.action = @selector(clicked:);
+        [_item.button sendActionOn:NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown];
+        _item.button.toolTip = @"Calendar · Right-click: Settings";
+    }
     [self updateTitle];
 
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -977,35 +978,14 @@ static CKSubsPanel *openSubsPanel;
     _dayFormat = templateFormatter(@"EEEEMMMd");
 }
 
-// Day/time zone/format changes rebuild the date part; the timer tick (every second) only
-// appends the countdown to the cached date.
+// Day/time zone/format changes.
 - (void)updateTitle {
+    if (!_calendar) return;
     _barFormat.timeZone = _dayFormat.timeZone = _timeFormat.timeZone = NSTimeZone.localTimeZone;
-    _dateTitle = _calendar ? [_barFormat stringFromDate:NSDate.date] : nil;
-    [self updateTimerTitle];
-}
-
-- (void)updateTimerTitle {
-    NSString *timer = _timer ? timer_bar_text() : nil;
-    static NSFont *font, *mono;
-    if (!font) {
-        font = [NSFont menuBarFontOfSize:0];
-        mono = [NSFont monospacedDigitSystemFontOfSize:font.pointSize weight:NSFontWeightRegular];
-    }
-    NSMutableAttributedString *s = [NSMutableAttributedString new];
-    if (_dateTitle)
-        [s appendAttributedString:[[NSAttributedString alloc] initWithString:_dateTitle attributes:@{NSFontAttributeName : font}]];
-    if (timer.length) {
-        [s appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@⏱ %@", s.length ? @"  " : @"", timer]
-                                                                  attributes:@{NSFontAttributeName : mono}]];
-    }
-    if (s.length) {
-        _item.button.image = nil;
-        _item.button.attributedTitle = s;
-    } else { // timer only, none running
-        _item.button.title = @"";
-        _item.button.image = [NSImage imageWithSystemSymbolName:@"timer" accessibilityDescription:@"Timer"];
-    }
+    static NSFont *font;
+    if (!font) font = [NSFont menuBarFontOfSize:0];
+    _item.button.attributedTitle = [[NSAttributedString alloc] initWithString:[_barFormat stringFromDate:NSDate.date]
+                                                                   attributes:@{NSFontAttributeName : font}];
 }
 
 - (void)clicked:(NSStatusBarButton *)sender {
@@ -1206,7 +1186,7 @@ static CKSubsPanel *openSubsPanel;
 }
 
 - (void)popUpIn:(NSView *)view {
-    NSMenu *menu = [self buildMenu];
+    NSMenu *menu = _calendar ? [self buildMenu] : timer_list_menu();
     [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, view.isFlipped ? 0 : NSHeight(view.bounds)) inView:view];
 }
 @end
@@ -1219,7 +1199,6 @@ void clock_start(void) {
     [controller start];
 }
 
-void clock_bar_changed(void) { [controller updateTimerTitle]; }
 
 void clock_popup_menu(NSView *view) { [controller popUpIn:view]; }
 

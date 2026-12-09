@@ -7,7 +7,7 @@ package notes
 
 /*
 #cgo CFLAGS: -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa -framework Carbon -framework UserNotifications -framework QuartzCore
+#cgo LDFLAGS: -framework Cocoa -framework UserNotifications -framework QuartzCore
 #include <stdlib.h>
 #include "notes.h"
 */

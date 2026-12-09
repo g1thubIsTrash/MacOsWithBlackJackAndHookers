@@ -6,7 +6,6 @@
 // when the notes open or close (or lose focus) and on the sync button – never in the background.
 // Several servers can be set up, one is active.
 #import <Cocoa/Cocoa.h>
-#import <Carbon/Carbon.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UserNotifications/UserNotifications.h>
 #import "notes.h"
@@ -871,9 +870,6 @@ static NSRange styleRange(NSString *str, NSRange edited) {
 @end
 
 static NSString *const kHotKeyKey = @"notes.hotKey"; // combo:<keyCode>:<NSEventModifierFlags>:<display>, none = off
-static EventHotKeyRef hotKey;
-static EventHandlerRef hotKeyHandler;
-static const OSType kHotKeySignature = 'tbnt';
 
 static NSString *modeSymbol(NTMode m) {
     switch (m) {
@@ -917,7 +913,6 @@ static NTController *controller;
     NSString *_baseText;                 // file content the editor started from (conflict check)
     NSString *_forcedMarkdown;           // new Markdown note: raw editor although it looks like text
     id _resignObserver;
-    id _recordMonitor;                   // recording the global shortcut
     NSTimer *_disarm;                    // “delete” confirmation runs out
     NSDateFormatter *_time, *_date;
 }
@@ -948,7 +943,8 @@ static NTController *controller;
     configureSync();
     [self loadExpanded];
     if (NSBundle.mainBundle.bundleIdentifier) UNUserNotificationCenter.currentNotificationCenter.delegate = self;
-    [self applyHotKey]; // each module's handler only takes its own hot key (by signature)
+    __weak NTController *weakSelf = self;
+    mb_hotkey_register(kHotKeyKey, ^{ [weakSelf toggle]; });
     return self;
 }
 
@@ -1976,126 +1972,6 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
 }
 
-// ---------- Global shortcut (Carbon hot key: no polling, costs nothing while idle) ----------
-
-static OSStatus hotKeyPressed(EventHandlerCallRef ref, EventRef e, void *ctx) {
-    EventHotKeyID hid;
-    if (GetEventParameter(e, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof hid, NULL, &hid) != noErr ||
-        hid.signature != kHotKeySignature)
-        return eventNotHandledErr; // another module's hot key
-    dispatch_async(dispatch_get_main_queue(), ^{ [controller toggle]; });
-    return noErr;
-}
-
-// (Re)installs the handler and registers the key.
-- (void)applyHotKey {
-    if (hotKey) UnregisterEventHotKey(hotKey);
-    if (hotKeyHandler) RemoveEventHandler(hotKeyHandler);
-    hotKey = NULL;
-    hotKeyHandler = NULL;
-    NSArray<NSString *> *parts = [[NSUserDefaults.standardUserDefaults stringForKey:kHotKeyKey] componentsSeparatedByString:@":"];
-    if (parts.count < 3 || ![parts[0] isEqualToString:@"combo"]) return;
-    EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
-    InstallApplicationEventHandler(hotKeyPressed, 1, &spec, NULL, &hotKeyHandler);
-    NSEventModifierFlags f = (NSEventModifierFlags)parts[2].longLongValue;
-    UInt32 mods = ((f & NSEventModifierFlagCommand) ? cmdKey : 0) | ((f & NSEventModifierFlagOption) ? optionKey : 0) |
-                  ((f & NSEventModifierFlagControl) ? controlKey : 0) | ((f & NSEventModifierFlagShift) ? shiftKey : 0);
-    EventHotKeyID hid = {kHotKeySignature, 1};
-    RegisterEventHotKey((UInt32)parts[1].intValue, mods, hid, GetApplicationEventTarget(), 0, &hotKey);
-}
-
-static NSString *hotKeyDisplay(void) {
-    NSArray<NSString *> *parts = [[NSUserDefaults.standardUserDefaults stringForKey:kHotKeyKey] componentsSeparatedByString:@":"];
-    return parts.count >= 4 && [parts[0] isEqualToString:@"combo"] ? parts[3] : nil;
-}
-
-static NSString *keyName(NSEvent *e) {
-    switch (e.keyCode) {
-    case 49: return @"Space";
-    case 36: return @"↩";
-    case 48: return @"⇥";
-    case 51: return @"⌫";
-    case 123: return @"←";
-    case 124: return @"→";
-    case 125: return @"↓";
-    case 126: return @"↑";
-    }
-    NSString *c = e.charactersIgnoringModifiers;
-    if (c.length == 1 && [c characterAtIndex:0] >= NSF1FunctionKey && [c characterAtIndex:0] <= NSF20FunctionKey)
-        return [NSString stringWithFormat:@"F%d", [c characterAtIndex:0] - NSF1FunctionKey + 1];
-    return c.uppercaseString;
-}
-
-// Settings control: button that records a key combination, and one that clears it.
-- (NSView *)hotKeyControl {
-    NSString *display = hotKeyDisplay();
-    NSButton *rec = [NSButton buttonWithTitle:_recordMonitor ? @"Type a shortcut… (Esc cancels)" : display ?: @"Record Shortcut…"
-                                       target:self
-                                       action:@selector(recordHotKey)];
-    NSButton *clear = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:@"Clear"]
-                                         target:self
-                                         action:@selector(clearHotKey)];
-    clear.bordered = NO;
-    clear.toolTip = @"No shortcut";
-    clear.hidden = display == nil;
-    NSStackView *s = [NSStackView stackViewWithViews:@[ rec, clear ]];
-    s.spacing = 4;
-    return s;
-}
-
-- (void)hotKeyChanged {
-    [self applyHotKey];
-    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil];
-}
-
-- (void)clearHotKey {
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:kHotKeyKey];
-    [self hotKeyChanged];
-}
-
-- (void)recordHotKey {
-    if (_recordMonitor) return;
-    __weak NTController *weakSelf = self;
-    _recordMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskLeftMouseDown
-                                                           handler:^NSEvent *(NSEvent *e) {
-                                                             return [weakSelf recordEvent:e] ? nil : e;
-                                                           }];
-    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil]; // "Type a shortcut…"
-}
-
-- (void)stopRecording {
-    if (_recordMonitor) [NSEvent removeMonitor:_recordMonitor];
-    _recordMonitor = nil;
-    [self hotKeyChanged];
-}
-
-// While recording: the next key combination with ⌘, ⌥ or ⌃ (Esc or a click cancels).
-- (BOOL)recordEvent:(NSEvent *)e {
-    if (e.type == NSEventTypeLeftMouseDown) {
-        [self stopRecording];
-        return NO;
-    }
-    NSEventModifierFlags f = e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
-                                                NSEventModifierFlagControl | NSEventModifierFlagShift);
-    if (e.keyCode == 53 && !f) {
-        [self stopRecording];
-        return YES;
-    }
-    if (!(f & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl))) {
-        NSBeep();
-        return YES;
-    }
-    NSString *mods = [NSString stringWithFormat:@"%@%@%@%@", (f & NSEventModifierFlagControl) ? @"⌃" : @"",
-                                                (f & NSEventModifierFlagOption) ? @"⌥" : @"",
-                                                (f & NSEventModifierFlagShift) ? @"⇧" : @"",
-                                                (f & NSEventModifierFlagCommand) ? @"⌘" : @""];
-    NSString *display = [[mods stringByAppendingString:keyName(e)] stringByReplacingOccurrencesOfString:@":" withString:@""];
-    [NSUserDefaults.standardUserDefaults setObject:[NSString stringWithFormat:@"combo:%u:%lu:%@", e.keyCode, (unsigned long)f, display]
-                                            forKey:kHotKeyKey];
-    [self stopRecording];
-    return YES;
-}
-
 // ---------- Advanced Settings ----------
 
 - (NSPopUpButton *)settingsPopup {
@@ -2146,7 +2022,7 @@ void notes_add_settings(SettingsSection section, SettingsRow row) {
     row(@"Notes on", s,
         @"Where the notes are: only on this Mac, or synced with a WebDAV server (Nextcloud …). "
         @"Switch any time; each server keeps its own notes.");
-    row(@"Shortcut", [controller hotKeyControl],
+    row(@"Shortcut", mb_hotkey_control(kHotKeyKey),
         @"Opens and closes the notes from anywhere. None by default (⌘⇧N is taken by Finder and browsers).");
     NSString *st = take(notesStatus());
     if (st.length) {

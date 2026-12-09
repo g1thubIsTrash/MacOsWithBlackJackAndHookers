@@ -29,6 +29,11 @@ NSString *mb_keychain_get(NSString *service, NSString *account);
 // pass nil/"" deletes; label is shown in Keychain Access.
 void mb_keychain_set(NSString *service, NSString *account, NSString *pass, NSString *label);
 
+// Global shortcuts (macapp/hotkey.m). key: user-defaults key of the combination (empty = none);
+// action runs on the main thread. mb_hotkey_control is the record/clear control for Advanced Settings.
+void mb_hotkey_register(NSString *key, dispatch_block_t action);
+NSView *mb_hotkey_control(NSString *key);
+
 // Adds the settings of the loaded clock modules (calendar, timer).
 void clock_add_settings(SettingsSection section, SettingsRow row);
 void clock_popup_menu(NSView *view);    // calendar/timer menu below a view (clock in the Linux taskbar)
