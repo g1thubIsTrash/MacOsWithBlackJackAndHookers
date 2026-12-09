@@ -40,7 +40,6 @@ static NSUInteger topApps(void) {
     return n ? MIN(MAX(n, kTopAppsMin), kTopAppsMax) : kTopAppsDefault;
 }
 static const CGFloat kRowWidth = 300, kRowHeight = 24, kAccessoryX = 64;
-static const NSTimeInterval kOpenInterval = 2; // refresh interval of the temperature menu while open
 static const NSTimeInterval kKeepBaseline = 30; // how long after closing the last measurement serves as baseline
 
 // ---------- Menu row ----------
@@ -174,7 +173,19 @@ static const int kShowBits[3] = {TB_READ_CPUGPU, TB_READ_RAM, TB_READ_POWER};
 
 // Only read the battery while the power menu is open (and shortly after, for menu switching).
 static _Atomic double gBatteryUntil; // system uptime in s; INFINITY = menu open
-static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows unsmoothed values
+static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (menu bar then shows raw values)
+
+// Everything one measurement tick produced. The menu bar, the header line and every row of the
+// open menu are drawn from the same instance, so the numbers always belong together.
+@interface TBMeasurement : NSObject
+@property tb_metrics metrics;
+@property(strong) NSArray<NSString *> *lines; // header lines from Go (RAM, battery)
+@property(strong) TBProcSample *procs;        // RAM or energy menu open, otherwise nil
+@property tb_temps temps;
+@property BOOL hasTemps;
+@end
+@implementation TBMeasurement
+@end
 
 @interface TBController : NSObject <NSMenuDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle, *separator;
@@ -190,11 +201,9 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     NSView *_advDetail;
     NSFont *_smallFont, *_largeFont;
     CGFloat _smallPctWidth, _largePctWidth, _gbWidth, _wattWidth;
-    NSArray<NSString *> *_lines;        // header lines from Go (RAM, battery)
+    TBMeasurement *_last;               // latest measurement (lines always set)
     NSMapTable<NSMenu *, NSArray<TBRow *> *> *_rows; // rows per menu, in display order
     NSMenu *_openMenu;
-    NSTimer *_timer;
-    NSDate *_lastSample;
     NSSegmentedControl *_fanSwitch;
     TBRow *_otherRow;              // energy menu: rest of the apps
     TBRow *_otherMemRow;           // RAM menu: rest of the apps
@@ -218,7 +227,8 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     // Minimum width for single-digit values (on battery) – from 10 W on it gets one digit wider.
     _wattWidth = [self width:@"8.8W" font:_largeFont];
 
-    _lines = @[ @"…", @"…" ];
+    _last = [TBMeasurement new];
+    _last.lines = @[ @"…", @"…" ];
     _rows = [NSMapTable strongToStrongObjectsMapTable];
     _menus = [NSMapTable strongToStrongObjectsMapTable];
     _shown = @[ @"", @"", @"" ];
@@ -950,7 +960,11 @@ static NSString *keyName(NSEvent *e) {
         }
     } else {
         TBRow *head = [[TBRow alloc] initApp:NO];
-        [menu addItem:[self itemWithRow:head]];
+        NSMenuItem *headItem = [self itemWithRow:head];
+        if (kind == TBMenuPower)
+            headItem.toolTip = @"AC: what the power adapter delivers (the Mac plus battery charging). "
+                               @"The menu bar shows what the Mac itself uses.";
+        [menu addItem:headItem];
         [rows addObject:head];
         [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"Share of App Energy (CPU + GPU)"
@@ -1011,9 +1025,10 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 - (void)fillMenu:(NSMenu *)menu {
     NSArray<TBRow *> *rows = [_rows objectForKey:menu];
     TBMenuKind kind = menu.identifier.integerValue;
+    TBMeasurement *ms = _last;
     if (kind == TBMenuTemps) {
-        tb_temps t;
-        tb_read_temps(&t);
+        if (!ms.hasTemps) return; // the first measurement is on its way
+        tb_temps t = ms.temps;
         NSMutableArray *fans = [NSMutableArray array];
         for (int i = 0; i < t.fanCount; i++)
             [fans addObject:t.fanRPM[i] < 1 ? @"off" : [NSString stringWithFormat:@"%.0f RPM", t.fanRPM[i]]];
@@ -1034,12 +1049,13 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
         return;
     }
 
-    rows[0].label = kind == TBMenuPower ? _lines[1] : _lines[0];
+    rows[0].label = kind == TBMenuPower ? ms.lines[1] : ms.lines[0];
     rows[0].needsDisplay = YES;
+    TBProcSample *procs = ms.procs;
     TBProcSort sort = kind == TBMenuPower ? TBProcSortEnergy : TBProcSortMemory;
-    BOOL waiting = sort == TBProcSortEnergy && !procs_energy_ready();
-    NSArray<TBProc *> *top = waiting ? @[] : procs_top(sort, topApps());
-    double apps = procs_total_watts();
+    BOOL waiting = !procs || (sort == TBProcSortEnergy && !procs.energyReady);
+    NSArray<TBProc *> *top = waiting ? @[] : [procs top:sort count:topApps()];
+    double apps = sort == TBProcSortEnergy ? procs.totalWatts : procs.totalMemory;
     for (NSUInteger i = 1; i < rows.count; i++) {
         TBRow *r = rows[i];
         TBProc *p = i - 1 < top.count ? top[i - 1] : nil;
@@ -1068,17 +1084,16 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     TBRow *other = kind == TBMenuPower ? _otherRow : _otherMemRow;
     other.value = kind == TBMenuPower
                       ? formatShare(MAX(apps - topSum, 0), apps)
-                      : [NSByteCountFormatter stringFromByteCount:(long long)MAX(procs_total_memory() - topSum, 0)
+                      : [NSByteCountFormatter stringFromByteCount:(long long)MAX(apps - topSum, 0)
                                                        countStyle:NSByteCountFormatterCountStyleMemory];
     other.enclosingMenuItem.hidden = waiting;
     other.needsDisplay = YES;
     if (kind != TBMenuPower) {
-        tb_metrics m;
-        tb_read(&m, TB_READ_RAM);
-        double apps = procs_total_memory(), used = m.ramUsedGB * 1024.0 * 1024 * 1024;
+        // Same measurement as the header line, so top apps + other apps + System = used.
+        double used = ms.metrics.ramUsedGB * 1024.0 * 1024 * 1024;
         _sysMemRow.value = [NSByteCountFormatter stringFromByteCount:(long long)MAX(used - apps, 0)
                                                           countStyle:NSByteCountFormatterCountStyleMemory];
-        _sysMemRow.enclosingMenuItem.hidden = waiting || m.ramUsedGB < 0;
+        _sysMemRow.enclosingMenuItem.hidden = waiting || ms.metrics.ramUsedGB < 0;
         _sysMemRow.needsDisplay = YES;
     }
 }
@@ -1098,55 +1113,27 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 
 - (void)quit:(pid_t)pid {
     procs_quit(pid);
-    // Wait briefly until the app is gone, then measure the list again.
+    // Wait briefly until the app is gone, then measure again.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      if (!self->_openMenu) return;
-      [self sample];
-      [self fillMenu:self->_openMenu];
+      if (self->_openMenu) topbarKick();
     });
 }
 
-- (void)sample {
-    procs_sample();
-    _lastSample = [NSDate date];
-}
-
-// Temperature menu only. The RAM and energy menus are refreshed by updateLines:, i.e. at
-// the same moment as the menu bar, so the menu and the menu bar show matching values.
-- (void)tick {
-    if (_openMenu) [self fillMenu:_openMenu];
-}
-
+// All menus are filled by measurement:, i.e. from the measurement the menu bar shows.
+// Opening a menu triggers a measurement right away.
 - (void)menuWillOpen:(NSMenu *)menu {
     _openMenu = menu;
     if (menu.identifier.integerValue == TBMenuPower) gBatteryUntil = INFINITY;
-    if (menu.identifier.integerValue != TBMenuTemps) {
-        gStatsMenuOpen = 1;
-        if (!_lastSample || -_lastSample.timeIntervalSinceNow > kKeepBaseline) procs_reset();
-        [self sample];
-        [self fillMenu:menu];
-        return; // further updates come with each measurement (updateLines:)
-    }
-    [self fillMenu:menu];
-    [_timer invalidate];
-    _timer = [[NSTimer alloc] initWithFireDate:[NSDate dateWithTimeIntervalSinceNow:kOpenInterval]
-                                      interval:kOpenInterval
-                                        target:self
-                                      selector:@selector(tick)
-                                      userInfo:nil
-                                       repeats:YES];
-    _timer.tolerance = 0.2;
-    // Common modes: also runs while the menu is open (event tracking mode).
-    [NSRunLoop.mainRunLoop addTimer:_timer forMode:NSRunLoopCommonModes];
+    gOpenKind = (int)menu.identifier.integerValue;
+    [self fillMenu:menu]; // last values until the new measurement arrives (ms later)
+    topbarKick();
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
     if (_openMenu != menu) return;
     _openMenu = nil;
-    gStatsMenuOpen = 0;
+    gOpenKind = -1;
     if (menu.identifier.integerValue == TBMenuPower) gBatteryUntil = NSProcessInfo.processInfo.systemUptime + kKeepBaseline;
-    [_timer invalidate];
-    _timer = nil;
 }
 
 // ---------- Hiding ----------
@@ -1285,13 +1272,9 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 }
 
 
-- (void)updateLines:(NSArray<NSString *> *)lines {
-    _lines = lines;
-    if (_openMenu && _openMenu.identifier.integerValue != TBMenuTemps) {
-        // Same moment as the menu bar: per-app values cover the same interval as the bar.
-        [self sample];
-        [self fillMenu:_openMenu];
-    }
+- (void)measurement:(TBMeasurement *)ms {
+    _last = ms;
+    if (_openMenu) [self fillMenu:_openMenu];
 }
 @end
 
@@ -1306,7 +1289,7 @@ int mb_live_mode(void) { return [NSUserDefaults.standardUserDefaults boolForKey:
 
 int mb_ram_gb(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kRamGBKey] ? 1 : 0; }
 
-int mb_menu_open(void) { return gStatsMenuOpen; }
+int mb_menu_open(void) { return gOpenKind >= 0; }
 
 NSMenu *mb_settings_menu(void) { return [controller settingsMenu]; }
 
@@ -1319,12 +1302,30 @@ int mb_shown(void) {
     return what;
 }
 
-void mb_update(const char **bar, const char **lines) {
+// Runs on the measurement thread, right after tb_read: the per-app values and temperatures
+// for the open menu are measured here, in the same tick as the menu bar values.
+void mb_update(const char **bar, const char **lines, const tb_metrics *m) {
+    static double lastProcs = -INFINITY; // uptime of the last per-app measurement
     NSMutableArray *b = [NSMutableArray array], *l = [NSMutableArray array];
     for (int i = 0; i < MB_BAR_COLS; i++) [b addObject:@(bar[i])];
     for (int i = 0; i < MB_MENU_LINES; i++) [l addObject:@(lines[i])];
+    TBMeasurement *ms = [TBMeasurement new];
+    ms.metrics = *m;
+    ms.lines = l;
+    int kind = gOpenKind;
+    if (kind == TBMenuMemory || kind == TBMenuPower) {
+        double now = NSProcessInfo.processInfo.systemUptime;
+        if (now - lastProcs > kKeepBaseline) procs_reset(); // energy baseline too old
+        ms.procs = procs_sample();
+        lastProcs = now;
+    } else if (kind == TBMenuTemps) {
+        tb_temps t;
+        tb_read_temps(&t);
+        ms.temps = t;
+        ms.hasTemps = YES;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
       [controller updateBar:b];
-      [controller updateLines:l];
+      [controller measurement:ms];
     });
 }

@@ -41,11 +41,17 @@ func refreshLoop() {
 	var m C.tb_metrics
 	C.tb_read(&m, C.mb_shown()) // first measurement as the baseline for the CPU delta
 	for {
-		live := C.mb_live_mode() != 0 // setting in the right-click menu
-		if live {
-			time.Sleep(liveInterval)
-		} else {
-			time.Sleep(refreshInterval)
+		// While a menu is open: every second and unsmoothed, so the menu bar and the menu show
+		// the same numbers (they come from the same measurement, see mb_update).
+		interval := refreshInterval
+		if C.mb_live_mode() != 0 || C.mb_menu_open() != 0 {
+			interval = liveInterval
+		}
+		wait := time.NewTimer(interval)
+		select {
+		case <-wait.C:
+		case <-kick: // a menu was opened: measure right away
+			wait.Stop()
 		}
 		what := C.mb_shown()
 		if what == 0 {
@@ -54,9 +60,19 @@ func refreshLoop() {
 			continue
 		}
 		C.tb_read(&m, what)
-		// While the RAM or energy menu is open, show raw values like live mode,
-		// so the menu bar matches the numbers in the menu.
-		publish(m, what, live || C.mb_menu_open() != 0)
+		open := C.mb_menu_open() != 0
+		publish(m, what, C.mb_live_mode() != 0 || open, open)
+	}
+}
+
+// kick triggers a measurement immediately (topbarKick: a menu was opened).
+var kick = make(chan struct{}, 1)
+
+//export topbarKick
+func topbarKick() {
+	select {
+	case kick <- struct{}{}:
+	default:
 	}
 }
 
@@ -77,7 +93,7 @@ var (
 	lastLines       [C.MB_MENU_LINES]string
 )
 
-func publish(m C.tb_metrics, what C.int, live bool) {
+func publish(m C.tb_metrics, what C.int, live, menuOpen bool) {
 	ramPct := -1.0
 	if m.ramTotalGB > 0 && m.ramUsedGB >= 0 {
 		ramPct = float64(m.ramUsedGB / m.ramTotalGB * 100)
@@ -109,11 +125,12 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 		lastBatteryLine = batteryLine(m) // otherwise the battery wasn't read: keep the last line
 	}
 	lines := [C.MB_MENU_LINES]string{lastLines[0], lastBatteryLine}
-	if C.mb_menu_open() != 0 || lastLines[0] == "" {
+	if menuOpen || lastLines[0] == "" {
 		lines[0] = ramLine(m) // changes every tick – only needed while a menu shows it
 	}
 	// Nothing changed (the usual case thanks to the hysteresis): don't wake the main thread.
-	if bar == lastBar && lines == lastLines {
+	// With a menu open every tick goes through: the menu's per-app values are measured in mb_update.
+	if !menuOpen && bar == lastBar && lines == lastLines {
 		return
 	}
 	lastBar, lastLines = bar, lines
@@ -126,7 +143,7 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 	for i, s := range lines {
 		cLines[i] = C.CString(s)
 	}
-	C.mb_update(&cBar[0], &cLines[0]) // copies the strings synchronously
+	C.mb_update(&cBar[0], &cLines[0], &m) // copies everything synchronously
 	for _, p := range cBar {
 		C.free(unsafe.Pointer(p))
 	}
@@ -167,13 +184,13 @@ func ramLine(m C.tb_metrics) string {
 func batteryLine(m C.tb_metrics) string {
 	if m.hasBattery == 0 {
 		if m.adapterW >= 0 {
-			return watt(float64(m.adapterW))
+			return "Power adapter: " + watt(float64(m.adapterW))
 		}
 		return "No battery"
 	}
-	s := fmt.Sprintf("Battery: %d%%", int(m.batteryPct))
+	s := fmt.Sprintf("Battery %d%%", int(m.batteryPct))
 	if m.batteryWh >= 0 {
-		s += fmt.Sprintf(" (%.1f Wh)", float64(m.batteryWh))
+		s += fmt.Sprintf(" (%.0f Wh)", float64(m.batteryWh))
 	}
 	switch {
 	case m.charging != 0:
@@ -184,7 +201,8 @@ func batteryLine(m C.tb_metrics) string {
 		s += " · discharging"
 	}
 	if m.onAC != 0 && m.adapterW >= 0 {
-		s += " · " + watt(float64(m.adapterW))
+		// What the adapter delivers (system + charging) – not the system power in the menu bar.
+		s += " · AC " + barWatt(float64(m.adapterW))
 	}
 	return s
 }

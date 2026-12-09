@@ -32,6 +32,36 @@ extern CFStringRef IOReportChannelGetUnitLabel(CFDictionaryRef channel);
 @implementation TBProc
 @end
 
+static NSArray<TBProc *> *topOf(NSArray<TBProc *> *groups, TBProcSort sort, NSUInteger n);
+
+@implementation TBProcSample {
+    NSArray<TBProc *> *_groups;
+    BOOL _energyReady;
+}
+- (instancetype)initWithGroups:(NSArray<TBProc *> *)groups energyReady:(BOOL)ready {
+    if ((self = [super init])) {
+        _groups = groups;
+        _energyReady = ready;
+    }
+    return self;
+}
+- (NSArray<TBProc *> *)groups { return _groups; }
+- (BOOL)energyReady { return _energyReady; }
+- (double)totalWatts {
+    double w = 0;
+    for (TBProc *g in _groups) w += g.watts;
+    return w;
+}
+- (double)totalMemory {
+    double b = 0;
+    for (TBProc *g in _groups) b += g.memoryBytes;
+    return b;
+}
+- (NSArray<TBProc *> *)top:(TBProcSort)sort count:(NSUInteger)n {
+    return topOf(_groups, sort, n);
+}
+@end
+
 typedef struct {
     pid_t pid;
     uint64_t start;  // ri_proc_start_abstime – detects reused PIDs
@@ -41,11 +71,9 @@ typedef struct {
 static sample_t *prev;
 static int prevCount;
 static uint64_t prevTime;
-static NSArray<TBProc *> *groups = @[];
 static NSMutableDictionary<NSString *, NSImage *> *iconCache;
 static NSDictionary<NSNumber *, NSNumber *> *prevGPUTime; // pid → accumulatedGPUTime (ns)
 static double prevGPUEnergy = -1;                         // joules, counter value
-static BOOL energyReady;                                  // last measurement had a predecessor
 
 // ---------- GPU ----------
 
@@ -164,13 +192,11 @@ void procs_reset(void) {
     prevTime = 0;
     prevGPUTime = nil;
     prevGPUEnergy = -1;
-    energyReady = NO;
-    groups = @[];
 }
 
-void procs_sample(void) {
+TBProcSample *procs_sample(void) {
     int cap = proc_listallpids(NULL, 0) + 64;
-    if (cap <= 64) return;
+    if (cap <= 64) return [[TBProcSample alloc] initWithGroups:@[] energyReady:NO];
     pid_t *pids = malloc(sizeof(pid_t) * cap);
     int n = proc_listallpids(pids, sizeof(pid_t) * cap);
     if (n < 0) n = 0;
@@ -227,25 +253,10 @@ void procs_sample(void) {
     prev = cur;
     prevCount = count;
     prevTime = now;
-    energyReady = seconds > 0;
-    groups = byApp.allValues;
+    return [[TBProcSample alloc] initWithGroups:byApp.allValues energyReady:seconds > 0];
 }
 
-BOOL procs_energy_ready(void) { return energyReady; }
-
-double procs_total_watts(void) {
-    double w = 0;
-    for (TBProc *g in groups) w += g.watts;
-    return w;
-}
-
-double procs_total_memory(void) {
-    double b = 0;
-    for (TBProc *g in groups) b += g.memoryBytes;
-    return b;
-}
-
-NSArray<TBProc *> *procs_top(TBProcSort sort, NSUInteger n) {
+static NSArray<TBProc *> *topOf(NSArray<TBProc *> *groups, TBProcSort sort, NSUInteger n) {
     NSArray *sorted = [groups sortedArrayUsingComparator:^NSComparisonResult(TBProc *a, TBProc *b) {
       double x = sort == TBProcSortEnergy ? a.watts : a.memoryBytes;
       double y = sort == TBProcSortEnergy ? b.watts : b.memoryBytes;

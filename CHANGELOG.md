@@ -33,6 +33,7 @@ New modules – turn them on or off under Settings → Advanced Settings… (tak
 - Advanced Settings is a window with a page list: modules, menu bar (RAM unit, number of top apps 3–20),
   dock, calendar, date, timer, notes.
 - RAM menu also shows “Other apps” and “System” (kernel, macOS services, shared memory), so the rows add up to “Used”.
+- Statistics menus: the menu bar, header line and every row come from one and the same measurement (opening a menu measures immediately, then every second). The energy header shows the adapter input as “AC”.
 - Dock: the screen edge reacts again when the dock got stuck after a selection, a drag or a menu.
 
 **Performance and fixes**
