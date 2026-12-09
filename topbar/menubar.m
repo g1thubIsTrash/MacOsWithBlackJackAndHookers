@@ -12,6 +12,7 @@
 // is kept as a baseline for 30 s afterwards so that switching menus shows values immediately.
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
 #include "menubar.h"
 #include "metrics.h"
 #import "procs.h"
@@ -32,7 +33,12 @@ static NSString *const kDockPositionKey = @"dock.position"; // bottom | left | r
 static NSString *const kDockModeKey = @"dock.mode";         // dock | linux
 static NSString *const kDockThemeKey = @"dock.theme";       // default | terminal
 static NSString *const kDockSettingsNotification = @"local.topbar.dockSettingsChanged";
-static const NSUInteger kTopApps = 5;
+static NSString *const kTopAppsKey = @"menu.topApps"; // apps listed in the RAM and energy menus
+static const NSInteger kTopAppsMin = 3, kTopAppsMax = 20, kTopAppsDefault = 5;
+static NSUInteger topApps(void) {
+    NSInteger n = [NSUserDefaults.standardUserDefaults integerForKey:kTopAppsKey];
+    return n ? MIN(MAX(n, kTopAppsMin), kTopAppsMax) : kTopAppsDefault;
+}
 static const CGFloat kRowWidth = 300, kRowHeight = 24, kAccessoryX = 64;
 static const NSTimeInterval kOpenInterval = 2; // refresh interval of the temperature menu while open
 static const NSTimeInterval kKeepBaseline = 30; // how long after closing the last measurement serves as baseline
@@ -170,14 +176,18 @@ static const int kShowBits[3] = {TB_READ_CPUGPU, TB_READ_RAM, TB_READ_POWER};
 static _Atomic double gBatteryUntil; // system uptime in s; INFINITY = menu open
 static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows unsmoothed values
 
-@interface TBController : NSObject <NSMenuDelegate, NSWindowDelegate>
+@interface TBController : NSObject <NSMenuDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
 @property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle, *separator;
 @property BOOL collapsed;
 @end
 
 @implementation TBController {
     NSWindow *_advanced; // Advanced Settings window
-    NSStackView *_advStack;
+    NSStackView *_advStack;                      // page being filled by section()/row()
+    NSMutableArray<NSArray *> *_advPages;          // @[title, stack]
+    NSString *_advPage;                            // selected page title
+    NSTableView *_advList;
+    NSView *_advDetail;
     NSFont *_smallFont, *_largeFont;
     CGFloat _smallPctWidth, _largePctWidth, _gbWidth, _wattWidth;
     NSArray<NSString *> *_lines;        // header lines from Go (RAM, battery)
@@ -187,6 +197,7 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     NSDate *_lastSample;
     NSSegmentedControl *_fanSwitch;
     TBRow *_otherRow;              // energy menu: rest of the apps
+    TBRow *_otherMemRow;           // RAM menu: rest of the apps
     NSMapTable<NSStatusBarButton *, NSMenu *> *_menus; // detail menu per display
     NSArray<NSString *> *_shown;     // last drawn texts (CPU/GPU, RAM, power)
     NSArray<NSString *> *_values;    // last values from Go
@@ -351,18 +362,21 @@ static BOOL isRightClick(void) {
 // Modules (optional components, on/off for the next launch – the menu bar stats and hiding of
 // icons are the core and always loaded) and the settings of the loaded modules.
 
-static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
+static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 
 - (void)showAdvanced {
     if (!_advanced) {
-        _advanced = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, kAdvWidth, 400)
-                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+        _advanced = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, kAdvListW + kAdvWidth, 400)
+                                                styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                                          NSWindowStyleMaskFullSizeContentView
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
         _advanced.title = @"Advanced Settings";
+        _advanced.titlebarAppearsTransparent = YES;
         _advanced.releasedWhenClosed = NO;
         _advanced.hidesOnDeactivate = NO;
         _advanced.delegate = self;
+        _advPage = @"Modules";
         [NSNotificationCenter.defaultCenter addObserver:self
                                                selector:@selector(advancedChanged)
                                                    name:kDockSettingsNotification
@@ -383,13 +397,10 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
     if (_advanced.isVisible) [self buildAdvanced];
 }
 
+// Collects the pages (every section() starts one), then shows the list on the left and the
+// selected page on the right. The window is as tall as the tallest page, so it doesn't jump.
 - (void)buildAdvanced {
-    NSStackView *stack = [NSStackView stackViewWithViews:@[]];
-    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    stack.alignment = NSLayoutAttributeLeading;
-    stack.spacing = 6;
-    stack.edgeInsets = NSEdgeInsetsMake(16, 20, 20, 20);
-    _advStack = stack;
+    _advPages = [NSMutableArray array];
     __weak TBController *weakSelf = self;
     SettingsSection section = ^(NSString *title) { [weakSelf advSection:title]; };
     SettingsRow row = ^(NSString *title, NSView *control, NSString *tip) { [weakSelf advRow:title control:control tip:tip]; };
@@ -412,6 +423,7 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
     row(@"RAM in",
         [self segments:@[ @"%", @"GB" ] selected:[NSUserDefaults.standardUserDefaults boolForKey:kRamGBKey] ? 1 : 0 action:@selector(ramUnitChosen:)],
         @"RAM display in the menu bar: percentage or gigabytes used");
+    row(@"Top apps", [self topAppsControl], @"How many apps the RAM and energy menus list (3–20)");
 
     if (module_enabled(kModuleDockKey)) {
         section(@"Dock");
@@ -420,38 +432,166 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150;
     }
     clock_add_settings(section, row);
     notes_add_settings(section, row);
+    _advStack = nil;
 
+    // Left: list of pages.
+    if (!_advList) {
+        _advList = [NSTableView new];
+        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"page"];
+        [_advList addTableColumn:col];
+        _advList.headerView = nil;
+        _advList.style = NSTableViewStyleSourceList;
+        _advList.rowHeight = 28;
+        _advList.dataSource = self;
+        _advList.delegate = self;
+    }
+    NSScrollView *listScroll = [NSScrollView new];
+    listScroll.documentView = _advList;
+    listScroll.drawsBackground = NO;
+    listScroll.hasVerticalScroller = NO;
+    listScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    NSVisualEffectView *sidebar = [NSVisualEffectView new];
+    sidebar.material = NSVisualEffectMaterialSidebar;
+    sidebar.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    sidebar.translatesAutoresizingMaskIntoConstraints = NO;
+    [sidebar addSubview:listScroll];
+
+    _advDetail = [NSView new];
+    _advDetail.translatesAutoresizingMaskIntoConstraints = NO;
     NSView *content = [NSView new];
-    stack.translatesAutoresizingMaskIntoConstraints = NO;
-    [content addSubview:stack];
+    [content addSubview:sidebar];
+    [content addSubview:_advDetail];
+
+    CGFloat height = 300;
+    for (NSArray *page in _advPages) {
+        NSStackView *st = page[1];
+        st.translatesAutoresizingMaskIntoConstraints = NO;
+        height = MAX(height, st.fittingSize.height + 28); // 28: transparent title bar
+    }
     [NSLayoutConstraint activateConstraints:@[
-        [stack.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-        [stack.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-        [stack.topAnchor constraintEqualToAnchor:content.topAnchor],
-        [stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-        [content.widthAnchor constraintEqualToConstant:kAdvWidth],
+        [sidebar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
+        [sidebar.topAnchor constraintEqualToAnchor:content.topAnchor],
+        [sidebar.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [sidebar.widthAnchor constraintEqualToConstant:kAdvListW],
+        [listScroll.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor],
+        [listScroll.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
+        [listScroll.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:38],
+        [listScroll.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor],
+        [_advDetail.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
+        [_advDetail.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
+        [_advDetail.topAnchor constraintEqualToAnchor:content.topAnchor constant:28],
+        [_advDetail.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
+        [content.widthAnchor constraintEqualToConstant:kAdvListW + kAdvWidth],
+        [content.heightAnchor constraintEqualToConstant:height],
     ]];
     NSRect old = _advanced.frame;
     _advanced.contentView = content;
-    [content layoutSubtreeIfNeeded];
-    NSSize size = content.fittingSize;
-    NSRect r = [_advanced frameRectForContentRect:NSMakeRect(0, 0, size.width, size.height)];
-    r.origin = NSMakePoint(old.origin.x, NSMaxY(old) - r.size.height); // keep the top edge
+    [_advList reloadData];
+    NSUInteger sel = [self advPageIndex:_advPage];
+    if (sel == NSNotFound) sel = 0;
+    [_advList selectRowIndexes:[NSIndexSet indexSetWithIndex:sel] byExtendingSelection:NO];
+    [self showAdvPage:sel];
+    NSRect r = [_advanced frameRectForContentRect:NSMakeRect(0, 0, kAdvListW + kAdvWidth, height)];
+    if (_advanced.isVisible) r.origin = NSMakePoint(old.origin.x, NSMaxY(old) - r.size.height); // keep the top edge
     [_advanced setFrame:r display:YES];
 }
 
-- (void)advSection:(NSString *)title {
-    if (_advStack.arrangedSubviews.count) {
-        NSBox *line = [NSBox new];
-        line.boxType = NSBoxSeparator;
-        [_advStack addArrangedSubview:line];
-        [line.widthAnchor constraintEqualToConstant:kAdvWidth - 40].active = YES;
-        [_advStack setCustomSpacing:10 afterView:line];
+- (NSUInteger)advPageIndex:(NSString *)title {
+    for (NSUInteger i = 0; i < _advPages.count; i++)
+        if ([_advPages[i][0] isEqualToString:title]) return i;
+    return NSNotFound;
+}
+
+- (void)showAdvPage:(NSUInteger)i {
+    if (i >= _advPages.count) return;
+    _advPage = _advPages[i][0];
+    for (NSView *v in [_advDetail.subviews copy]) [v removeFromSuperview];
+    NSStackView *st = _advPages[i][1];
+    [_advDetail addSubview:st];
+    [NSLayoutConstraint activateConstraints:@[
+        [st.leadingAnchor constraintEqualToAnchor:_advDetail.leadingAnchor],
+        [st.trailingAnchor constraintEqualToAnchor:_advDetail.trailingAnchor],
+        [st.topAnchor constraintEqualToAnchor:_advDetail.topAnchor],
+    ]];
+}
+
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)t { return (NSInteger)_advPages.count; }
+
+- (NSView *)tableView:(NSTableView *)t viewForTableColumn:(NSTableColumn *)c row:(NSInteger)row {
+    static NSDictionary<NSString *, NSString *> *icons;
+    if (!icons)
+        icons = @{@"Modules" : @"square.grid.2x2", @"Menu Bar" : @"menubar.rectangle", @"Dock" : @"dock.rectangle",
+                  @"Calendar" : @"calendar", @"Date" : @"textformat", @"Timer & Alarm" : @"timer", @"Notes" : @"note.text"};
+    NSTableCellView *cell = [t makeViewWithIdentifier:@"cell" owner:self];
+    if (!cell) {
+        cell = [NSTableCellView new];
+        cell.identifier = @"cell";
+        NSImageView *iv = [NSImageView new];
+        NSTextField *tf = [NSTextField labelWithString:@""];
+        iv.translatesAutoresizingMaskIntoConstraints = tf.translatesAutoresizingMaskIntoConstraints = NO;
+        [cell addSubview:iv];
+        [cell addSubview:tf];
+        cell.imageView = iv;
+        cell.textField = tf;
+        [NSLayoutConstraint activateConstraints:@[
+            [iv.leadingAnchor constraintEqualToAnchor:cell.leadingAnchor constant:4],
+            [iv.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+            [iv.widthAnchor constraintEqualToConstant:18],
+            [tf.leadingAnchor constraintEqualToAnchor:iv.trailingAnchor constant:6],
+            [tf.trailingAnchor constraintEqualToAnchor:cell.trailingAnchor],
+            [tf.centerYAnchor constraintEqualToAnchor:cell.centerYAnchor],
+        ]];
     }
+    NSString *title = _advPages[row][0];
+    cell.textField.stringValue = title;
+    cell.imageView.image = [NSImage imageWithSystemSymbolName:icons[title] ?: @"gearshape" accessibilityDescription:nil];
+    return cell;
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification *)n {
+    if (_advList.selectedRow >= 0) [self showAdvPage:(NSUInteger)_advList.selectedRow];
+}
+
+- (NSStackView *)newAdvPage {
+    NSStackView *stack = [NSStackView stackViewWithViews:@[]];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment = NSLayoutAttributeLeading;
+    stack.spacing = 6;
+    stack.edgeInsets = NSEdgeInsetsMake(12, 20, 20, 20);
+    return stack;
+}
+
+- (void)advSection:(NSString *)title {
+    _advStack = [self newAdvPage];
+    [_advPages addObject:@[ title, _advStack ]];
     NSTextField *t = [NSTextField labelWithString:title];
-    t.font = [NSFont boldSystemFontOfSize:NSFont.systemFontSize];
+    t.font = [NSFont systemFontOfSize:17 weight:NSFontWeightSemibold];
     [_advStack addArrangedSubview:t];
-    [_advStack setCustomSpacing:8 afterView:t];
+    [_advStack setCustomSpacing:14 afterView:t];
+}
+
+// Number of apps in the RAM and energy menus: field + stepper (3–20).
+- (NSView *)topAppsControl {
+    NSInteger n = (NSInteger)topApps();
+    NSTextField *field = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld", (long)n]];
+    field.font = [NSFont monospacedDigitSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
+    NSStepper *st = [NSStepper new];
+    st.minValue = kTopAppsMin;
+    st.maxValue = kTopAppsMax;
+    st.integerValue = n;
+    st.valueWraps = NO;
+    st.target = self;
+    st.action = @selector(topAppsStepped:);
+    objc_setAssociatedObject(st, "field", field, OBJC_ASSOCIATION_ASSIGN);
+    NSStackView *box = [NSStackView stackViewWithViews:@[ field, st ]];
+    box.spacing = 6;
+    return box;
+}
+
+- (void)topAppsStepped:(NSStepper *)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.integerValue forKey:kTopAppsKey];
+    NSTextField *field = objc_getAssociatedObject(sender, "field");
+    field.stringValue = [NSString stringWithFormat:@"%ld", (long)sender.integerValue];
 }
 
 - (void)advRow:(NSString *)title control:(NSView *)control tip:(NSString *)tip {
@@ -813,19 +953,19 @@ static NSString *keyName(NSEvent *e) {
                               @"memory belong to no app and aren't included.";
         [menu addItem:section];
         __weak TBController *weakSelf = self;
-        for (NSUInteger i = 0; i < kTopApps; i++) {
+        for (NSInteger i = 0; i < kTopAppsMax; i++) { // shown: topApps() (setting), the rest hidden
             TBRow *r = [[TBRow alloc] initApp:YES];
             r.onQuit = ^(pid_t pid) { [weakSelf quit:pid]; };
             [menu addItem:[self itemWithRow:r]];
             [rows addObject:r];
         }
-        if (kind == TBMenuPower) {
-            // The rest, so the shares add up to 100 %.
-            _otherRow = [[TBRow alloc] initApp:NO];
-            _otherRow.label = @"Other apps";
-            [menu addItem:NSMenuItem.separatorItem];
-            [menu addItem:[self itemWithRow:_otherRow]];
-        }
+        // The rest, so the list adds up (energy: to 100 %).
+        TBRow *other = [[TBRow alloc] initApp:NO];
+        other.label = @"Other apps";
+        [menu addItem:NSMenuItem.separatorItem];
+        [menu addItem:[self itemWithRow:other]];
+        if (kind == TBMenuPower) _otherRow = other;
+        else _otherMemRow = other;
     }
     [_rows setObject:rows forKey:menu];
 
@@ -882,7 +1022,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     rows[0].needsDisplay = YES;
     TBProcSort sort = kind == TBMenuPower ? TBProcSortEnergy : TBProcSortMemory;
     BOOL waiting = sort == TBProcSortEnergy && !procs_energy_ready();
-    NSArray<TBProc *> *top = waiting ? @[] : procs_top(sort, kTopApps);
+    NSArray<TBProc *> *top = waiting ? @[] : procs_top(sort, topApps());
     double apps = procs_total_watts();
     for (NSUInteger i = 1; i < rows.count; i++) {
         TBRow *r = rows[i];
@@ -907,13 +1047,15 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
                                                        countStyle:NSByteCountFormatterCountStyleMemory];
         r.needsDisplay = YES;
     }
-    if (kind == TBMenuPower) {
-        double topSum = 0;
-        for (TBProc *p in top) topSum += p.watts;
-        _otherRow.value = formatShare(MAX(apps - topSum, 0), apps);
-        _otherRow.enclosingMenuItem.hidden = waiting;
-        _otherRow.needsDisplay = YES;
-    }
+    double topSum = 0;
+    for (TBProc *p in top) topSum += kind == TBMenuPower ? p.watts : p.memoryBytes;
+    TBRow *other = kind == TBMenuPower ? _otherRow : _otherMemRow;
+    other.value = kind == TBMenuPower
+                      ? formatShare(MAX(apps - topSum, 0), apps)
+                      : [NSByteCountFormatter stringFromByteCount:(long long)MAX(procs_total_memory() - topSum, 0)
+                                                       countStyle:NSByteCountFormatterCountStyleMemory];
+    other.enclosingMenuItem.hidden = waiting;
+    other.needsDisplay = YES;
 }
 
 - (void)fanSwitched:(NSSegmentedControl *)sender {

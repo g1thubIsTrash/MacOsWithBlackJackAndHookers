@@ -198,8 +198,13 @@ static NSString *formatDuration(NSTimeInterval s) {
     BOOL need = timerRuns || _menuLabels.count;
     if (need && !_tick) {
         _tick = [NSTimer timerWithTimeInterval:1 repeats:YES block:^(NSTimer *t) { [tm tick]; }];
-        _tick.tolerance = 0.05;
         // Fire just after the full second of the next deadline, so 0:01 → 0:00 matches the bell.
+        TMItem *first = _items.firstObject;
+        if (first) {
+            NSTimeInterval left = first.fire.timeIntervalSinceNow;
+            _tick.fireDate = [NSDate dateWithTimeIntervalSinceNow:fmod(MAX(left, 0), 1) + 0.02];
+        }
+        _tick.tolerance = 0.1;
         [NSRunLoop.mainRunLoop addTimer:_tick forMode:NSRunLoopCommonModes];
     } else if (!need && _tick) {
         [_tick invalidate];

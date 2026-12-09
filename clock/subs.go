@@ -35,7 +35,6 @@ type subscription struct {
 
 // subCache is the cache file of a subscription.
 type subCache struct {
-	URL     string    `json:"url"`
 	ETag    string    `json:"etag"`
 	LastMod string    `json:"lastModified"`
 	Fetched time.Time `json:"fetched"`
@@ -106,6 +105,7 @@ func (s *store) loadSubs() {
 		os.MkdirAll(s.subDir, 0o700)
 	}
 	keep := map[string]bool{}
+	var cals []*calendar
 	for _, sub := range s.subList {
 		var sc subCache
 		if s.subDir != "" {
@@ -115,10 +115,13 @@ func (s *store) loadSubs() {
 				json.Unmarshal(data, &sc)
 			}
 		}
-		s.subs = append(s.subs, subCalendar(sub, sc.Raw))
+		cals = append(cals, subCalendar(sub, sc.Raw))
 		sc.hasData, sc.Raw = sc.Raw != "", ""
-		s.subMeta = append(s.subMeta, sc)
+		s.subMeta = append(s.subMeta, sc) // only used by the sync loop (same goroutine)
 	}
+	s.mu.Lock()
+	s.subs = cals
+	s.mu.Unlock()
 	// Remove the caches of subscriptions that were deleted.
 	files, _ := filepath.Glob(filepath.Join(s.subDir, "*.json"))
 	for _, f := range files {
@@ -147,22 +150,17 @@ func (s *store) syncSubs(ctx context.Context) []error {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 			continue
 		}
-		sc.URL, sc.Fetched = sub.URL, time.Now()
-		if raw == "" { // not modified: the cache file still has the text
-			var old subCache
-			if data, err := os.ReadFile(f); err == nil {
-				json.Unmarshal(data, &old)
-			}
-			raw = old.Raw
-		} else {
-			c := subCalendar(sub, raw)
-			s.mu.Lock()
-			if i < len(s.subs) {
-				s.subs[i] = c
-			}
-			s.mu.Unlock()
-			changed = true
+		sc.Fetched = time.Now()
+		if raw == "" { // not modified: keep the file – after a restart that costs one more 304
+			continue
 		}
+		c := subCalendar(sub, raw)
+		s.mu.Lock()
+		if i < len(s.subs) {
+			s.subs[i] = c
+		}
+		s.mu.Unlock()
+		changed = true
 		sc.Raw, sc.hasData = raw, true
 		if data, err := json.Marshal(sc); err == nil {
 			tmp := f + ".tmp"

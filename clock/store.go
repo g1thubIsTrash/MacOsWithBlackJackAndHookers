@@ -119,17 +119,25 @@ func startStore(rawURL, user, pass string, subs []subscription) {
 	var err error
 	if rawURL != "" {
 		s.client, err = newDavClient(rawURL, user, pass)
-		s.loadCache()
 	}
-	s.loadSubs()
 	current = s
-	notify(nil)
 	if err != nil {
 		s.setStatus(err)
 	}
-	if s.client != nil || len(subs) > 0 {
-		go s.loop(ctx)
-	}
+	// Reading and parsing the caches (subscriptions up to 20 MB) happens off the main thread.
+	go func() {
+		if rawURL != "" {
+			s.loadCache()
+		}
+		s.loadSubs()
+		if ctx.Err() != nil {
+			return
+		}
+		notify(nil)
+		if s.client != nil || len(subs) > 0 {
+			s.loop(ctx)
+		}
+	}()
 }
 
 func stopStore() {
@@ -659,7 +667,9 @@ func (s *store) loadCache() {
 		cals = append(cals, &c)
 	}
 	sort.Slice(cals, func(i, j int) bool { return strings.ToLower(cals[i].Name) < strings.ToLower(cals[j].Name) })
+	s.mu.Lock()
 	s.cals = cals
+	s.mu.Unlock()
 }
 
 func (s *store) saveCache(c *calendar) {

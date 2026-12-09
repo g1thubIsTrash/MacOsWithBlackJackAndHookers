@@ -239,6 +239,12 @@ double procs_total_watts(void) {
     return w;
 }
 
+double procs_total_memory(void) {
+    double b = 0;
+    for (TBProc *g in groups) b += g.memoryBytes;
+    return b;
+}
+
 NSArray<TBProc *> *procs_top(TBProcSort sort, NSUInteger n) {
     NSArray *sorted = [groups sortedArrayUsingComparator:^NSComparisonResult(TBProc *a, TBProc *b) {
       double x = sort == TBProcSortEnergy ? a.watts : a.memoryBytes;
@@ -248,8 +254,8 @@ NSArray<TBProc *> *procs_top(TBProcSort sort, NSUInteger n) {
     NSMutableArray *top = [NSMutableArray array];
     for (TBProc *g in sorted) {
         if (top.count == n) break;
+        NSRunningApplication *app = g.name && g.icon ? nil : [NSRunningApplication runningApplicationWithProcessIdentifier:g.pid];
         if (!g.name) {
-            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:g.pid];
             NSString *name = app.localizedName;
             if (!name.length) {
                 char buf[2 * MAXCOMLEN + 1] = {0};
@@ -258,7 +264,7 @@ NSArray<TBProc *> *procs_top(TBProcSort sort, NSUInteger n) {
             }
             g.name = name;
         }
-        if (!g.icon) g.icon = iconFor(g.pid, [NSRunningApplication runningApplicationWithProcessIdentifier:g.pid]);
+        if (!g.icon) g.icon = iconFor(g.pid, app);
         [top addObject:g];
     }
     return top;

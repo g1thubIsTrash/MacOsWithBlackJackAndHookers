@@ -908,6 +908,7 @@ static CKSubsPanel *openSubsPanel;
 
 @implementation CKController {
     BOOL _calendar, _timer; // modules
+    NSString *_dateTitle;   // date part of the menu bar title (cached, see updateTitle)
     NSMenu *_menu;          // open menu
     CKMonthView *_monthView;
     NSDate *_selected;
@@ -976,16 +977,25 @@ static CKSubsPanel *openSubsPanel;
     _dayFormat = templateFormatter(@"EEEEMMMd");
 }
 
+// Day/time zone/format changes rebuild the date part; the timer tick (every second) only
+// appends the countdown to the cached date.
 - (void)updateTitle {
     _barFormat.timeZone = _dayFormat.timeZone = _timeFormat.timeZone = NSTimeZone.localTimeZone;
+    _dateTitle = _calendar ? [_barFormat stringFromDate:NSDate.date] : nil;
+    [self updateTimerTitle];
+}
+
+- (void)updateTimerTitle {
     NSString *timer = _timer ? timer_bar_text() : nil;
-    NSFont *font = [NSFont menuBarFontOfSize:0];
+    static NSFont *font, *mono;
+    if (!font) {
+        font = [NSFont menuBarFontOfSize:0];
+        mono = [NSFont monospacedDigitSystemFontOfSize:font.pointSize weight:NSFontWeightRegular];
+    }
     NSMutableAttributedString *s = [NSMutableAttributedString new];
-    if (_calendar)
-        [s appendAttributedString:[[NSAttributedString alloc] initWithString:[_barFormat stringFromDate:NSDate.date]
-                                                                  attributes:@{NSFontAttributeName : font}]];
+    if (_dateTitle)
+        [s appendAttributedString:[[NSAttributedString alloc] initWithString:_dateTitle attributes:@{NSFontAttributeName : font}]];
     if (timer.length) {
-        NSFont *mono = [NSFont monospacedDigitSystemFontOfSize:font.pointSize weight:NSFontWeightRegular];
         [s appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@⏱ %@", s.length ? @"  " : @"", timer]
                                                                   attributes:@{NSFontAttributeName : mono}]];
     }
@@ -1209,7 +1219,7 @@ void clock_start(void) {
     [controller start];
 }
 
-void clock_bar_changed(void) { [controller updateTitle]; }
+void clock_bar_changed(void) { [controller updateTimerTitle]; }
 
 void clock_popup_menu(NSView *view) { [controller popUpIn:view]; }
 
