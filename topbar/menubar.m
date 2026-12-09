@@ -198,6 +198,7 @@ static _Atomic int gStatsMenuOpen;   // RAM or energy menu open: menu bar shows 
     NSSegmentedControl *_fanSwitch;
     TBRow *_otherRow;              // energy menu: rest of the apps
     TBRow *_otherMemRow;           // RAM menu: rest of the apps
+    TBRow *_sysMemRow;             // RAM menu: kernel, system services, shared memory
     NSMapTable<NSStatusBarButton *, NSMenu *> *_menus; // detail menu per display
     NSArray<NSString *> *_shown;     // last drawn texts (CPU/GPU, RAM, power)
     NSArray<NSString *> *_values;    // last values from Go
@@ -971,7 +972,16 @@ static NSString *keyName(NSEvent *e) {
         [menu addItem:NSMenuItem.separatorItem];
         [menu addItem:[self itemWithRow:other]];
         if (kind == TBMenuPower) _otherRow = other;
-        else _otherMemRow = other;
+        else {
+            _otherMemRow = other;
+            // macOS doesn't let a normal app read other users' processes (WindowServer, Spotlight, …);
+            // together with the kernel (wired) this makes up the rest of “used”.
+            _sysMemRow = [[TBRow alloc] initApp:NO];
+            _sysMemRow.label = @"System";
+            NSMenuItem *sys = [self itemWithRow:_sysMemRow];
+            sys.toolTip = @"Kernel, macOS services and shared memory – the part of “used” no app accounts for";
+            [menu addItem:sys];
+        }
     }
     [_rows setObject:rows forKey:menu];
 
@@ -1062,6 +1072,15 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
                                                        countStyle:NSByteCountFormatterCountStyleMemory];
     other.enclosingMenuItem.hidden = waiting;
     other.needsDisplay = YES;
+    if (kind != TBMenuPower) {
+        tb_metrics m;
+        tb_read(&m, TB_READ_RAM);
+        double apps = procs_total_memory(), used = m.ramUsedGB * 1024.0 * 1024 * 1024;
+        _sysMemRow.value = [NSByteCountFormatter stringFromByteCount:(long long)MAX(used - apps, 0)
+                                                          countStyle:NSByteCountFormatterCountStyleMemory];
+        _sysMemRow.enclosingMenuItem.hidden = waiting || m.ramUsedGB < 0;
+        _sysMemRow.needsDisplay = YES;
+    }
 }
 
 - (void)fanSwitched:(NSSegmentedControl *)sender {

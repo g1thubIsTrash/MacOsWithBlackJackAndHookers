@@ -32,7 +32,7 @@ New modules – turn them on or off under Settings → Advanced Settings… (tak
 - Energy menu shows each app's share of the CPU and GPU energy, battery charge in Wh.
 - Advanced Settings is a window with a page list: modules, menu bar (RAM unit, number of top apps 3–20),
   dock, calendar, date, timer, notes.
-- RAM menu also shows “Other apps”.
+- RAM menu also shows “Other apps” and “System” (kernel, macOS services, shared memory), so the rows add up to “Used”.
 - Dock: the screen edge reacts again when the dock got stuck after a selection, a drag or a menu.
 
 **Performance and fixes**
