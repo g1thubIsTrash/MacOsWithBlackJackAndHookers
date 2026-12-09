@@ -5,9 +5,44 @@
 
 static NSDictionary<NSString *, NSNumber *> *atLaunch; // module settings as read at launch
 
+static NSMenuItem *menuItem(NSString *title, SEL action, NSString *key, NSEventModifierFlags mods) {
+    NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:key];
+    it.keyEquivalentModifierMask = mods;
+    return it;
+}
+
+// An accessory app shows no menu bar of its own, but ⌘C/⌘V/⌘X/⌘A/⌘Z, ⌘W … only reach text fields and
+// windows through the main menu's key equivalents – without it they do nothing.
+static void installMainMenu(void) {
+    const NSEventModifierFlags cmd = NSEventModifierFlagCommand, shiftCmd = cmd | NSEventModifierFlagShift;
+    NSMenu *main = [NSMenu new];
+    NSMenu *app = [[NSMenu alloc] initWithTitle:@"App"];
+    [app addItem:menuItem(@"Quit", @selector(terminate:), @"q", cmd)];
+    NSMenu *edit = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [edit addItem:menuItem(@"Undo", NSSelectorFromString(@"undo:"), @"z", cmd)];
+    [edit addItem:menuItem(@"Redo", NSSelectorFromString(@"redo:"), @"z", shiftCmd)];
+    [edit addItem:NSMenuItem.separatorItem];
+    [edit addItem:menuItem(@"Cut", @selector(cut:), @"x", cmd)];
+    [edit addItem:menuItem(@"Copy", @selector(copy:), @"c", cmd)];
+    [edit addItem:menuItem(@"Paste", @selector(paste:), @"v", cmd)];
+    [edit addItem:menuItem(@"Paste and Match Style", @selector(pasteAsPlainText:), @"v", shiftCmd | NSEventModifierFlagOption)];
+    [edit addItem:menuItem(@"Delete", @selector(delete:), @"", 0)];
+    [edit addItem:menuItem(@"Select All", @selector(selectAll:), @"a", cmd)];
+    NSMenu *window = [[NSMenu alloc] initWithTitle:@"Window"];
+    [window addItem:menuItem(@"Close", @selector(performClose:), @"w", cmd)];
+    [window addItem:menuItem(@"Minimize", @selector(performMiniaturize:), @"m", cmd)];
+    for (NSMenu *m in @[ app, edit, window ]) {
+        NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:m.title action:nil keyEquivalent:@""];
+        top.submenu = m;
+        [main addItem:top];
+    }
+    NSApp.mainMenu = main;
+}
+
 void app_init(void) {
     [NSApplication sharedApplication];
     NSApp.activationPolicy = NSApplicationActivationPolicyAccessory; // no Dock icon
+    installMainMenu();
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d registerDefaults:@{kModuleDockKey : @YES, kModuleCalendarKey : @YES, kModuleTimerKey : @YES, kModuleNotesKey : @YES}];
     NSMutableDictionary *m = [NSMutableDictionary dictionary];

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -699,6 +700,9 @@ func (s *store) loop(ctx context.Context, d *dav, trigger chan struct{}) {
 		if ctx.Err() != nil {
 			return
 		}
+		if err != nil {
+			syncLog(d.base.Redacted(), err)
+		}
 		what := changeSync
 		if s.setStatus(err) {
 			what |= changeStatus
@@ -779,6 +783,7 @@ type syncRun struct {
 	ctx     context.Context
 	remote  *listing
 	haveDir map[string]bool // remote folders known to exist (incl. created now)
+	local   map[string]bool // local note files at the start, exact names as on disk
 	changed bool            // local files changed → refresh the UI
 }
 
@@ -827,6 +832,7 @@ func (s *store) sync(ctx context.Context, d *dav) (bool, error) {
 	}
 	s.mu.Lock()
 	files, localDirs := s.localTree()
+	r.local = maps.Clone(files)
 	for n := range remote.files {
 		files[n] = true
 	}
@@ -856,7 +862,10 @@ func (s *store) sync(ctx context.Context, d *dav) (bool, error) {
 func (r *syncRun) syncFile(name string) error {
 	s, d, ctx := r.s, r.d, r.ctx
 	s.mu.Lock()
-	lh := s.quickHash(name)
+	lh := ""
+	if !r.otherCase(name) {
+		lh = s.quickHash(name)
+	}
 	prev, known := s.state.Files[name]
 	s.mu.Unlock()
 	rf, onServer := r.remote.files[name]
@@ -977,6 +986,21 @@ func (r *syncRun) syncFile(name string) error {
 		s.mu.Unlock()
 		return nil
 	}
+}
+
+// otherCase: the Mac's file system ignores case, the server doesn't. After renaming “NOTES” to
+// “Notes” the old name still opens the renamed file here – it must count as gone, or it stays on
+// the server next to the new one.
+func (r *syncRun) otherCase(name string) bool {
+	if r.local[name] {
+		return false
+	}
+	for n := range r.local {
+		if strings.EqualFold(n, name) {
+			return true
+		}
+	}
+	return false
 }
 
 // under: does anything in set lie inside folder f?

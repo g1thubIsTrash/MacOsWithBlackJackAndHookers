@@ -416,3 +416,24 @@ func TestNormalizeURLShareLink(t *testing.T) {
 		t.Errorf("server address → %v %v", u, share)
 	}
 }
+
+// Renaming only the case must not leave the old name on the (case-sensitive) server.
+func TestSyncCaseOnlyRename(t *testing.T) {
+	srv := httptest.NewServer(&webdav.Handler{FileSystem: webdav.NewMemFS(), LockSystem: webdav.NewMemLS()}) // case-sensitive like Nextcloud
+	t.Cleanup(srv.Close)
+	s := newTestStore(t, srv.URL+"/Notes/")
+	p, _ := s.write(mustCreate(t, s), "foo\nbody")
+	syncOK(t, s)
+	syncOK(t, s)
+	if _, err := s.write(p, "Foo\nbody"); err != nil {
+		t.Fatal(err)
+	}
+	syncOK(t, s)
+	l, err := s.dav.list(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(l.files) != 1 || l.files["Foo.md"].etag == "" {
+		t.Fatalf("server has %v", l.files)
+	}
+}

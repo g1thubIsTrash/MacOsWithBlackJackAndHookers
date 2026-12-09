@@ -227,18 +227,29 @@ static NSString *formatDuration(NSTimeInterval s) {
 
 // ---------- Menu bar item ----------
 
-// Created when needed, removed when nothing is set. macOS moves an item that was hidden (or had
-// width 0) to the far left when it comes back – so it is always placed anew, right next to the date.
+// Created when needed, removed when nothing is set (a hidden or zero-width item still takes space
+// or gets moved by macOS). The position – wherever the user dragged it – is kept across that;
+// only the very first time it goes right next to the date.
+static NSString *const kPosKey = @"NSStatusItem Preferred Position tbx.timer";
+static NSString *const kSavedPosKey = @"clock.timerItemPosition"; // own copy: macOS deletes kPosKey on removal
+
 - (void)showItem:(BOOL)show {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     if (!show) {
-        if (_item) [NSStatusBar.systemStatusBar removeStatusItem:_item];
+        if (!_item) return;
+        id pos = [d objectForKey:kPosKey]; // where it is now (possibly dragged there)
+        if (pos) [d setObject:pos forKey:kSavedPosKey];
+        [NSStatusBar.systemStatusBar removeStatusItem:_item];
         _item = nil;
         return;
     }
     if (_item) return;
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    double date = [d doubleForKey:@"NSStatusItem Preferred Position tbx.date"];
-    [d setDouble:(date > 0 ? date : 100) + 1 forKey:@"NSStatusItem Preferred Position tbx.timer"];
+    id saved = [d objectForKey:kSavedPosKey];
+    if (saved) [d setObject:saved forKey:kPosKey];
+    else if (![d objectForKey:kPosKey]) {
+        double date = [d doubleForKey:@"NSStatusItem Preferred Position tbx.date"];
+        [d setDouble:(date > 0 ? date : 100) + 1 forKey:kPosKey];
+    }
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     _item.autosaveName = @"tbx.timer";
     _item.button.target = self;
