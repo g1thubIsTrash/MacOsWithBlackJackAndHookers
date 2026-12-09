@@ -166,3 +166,30 @@ func TestPreview(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+// Changing only the case of the title must not delete the note (APFS is case-insensitive).
+func TestRenameCaseOnly(t *testing.T) {
+	d := t.TempDir()
+	s := &store{base: d, dir: filepath.Join(d, "acc")}
+	os.MkdirAll(s.dir, 0o700)
+	p, err := s.write(mustCreate(t, s), "foo\nbody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.write(p, "Foo\nbody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(s.abs(p))
+	if err != nil || string(b) != "Foo\nbody" {
+		t.Fatalf("note lost: %q %v", b, err)
+	}
+}
+
+func mustCreate(t *testing.T, s *store) string {
+	p, err := s.create("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}

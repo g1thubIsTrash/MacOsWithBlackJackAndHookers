@@ -21,7 +21,6 @@
 
 static const CGFloat kCollapsedLength = 10000;
 static const CGFloat kHeight = 22;
-static const CGFloat kItemPadding = 0; // no padding of our own – macOS handles the spacing (NSStatusItemSpacing)
 static NSString *const kCollapsedKey = @"collapsed";
 // Settings (right-click on a menu bar icon). The dock reads its settings from the same
 // defaults; after a change it receives kDockSettingsNotification.
@@ -1115,7 +1114,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 // Fixed length instead of NSVariableStatusItemLength: avoids the wide default margin of macOS.
 - (void)setImage:(NSImage *)img of:(NSStatusItem *)item {
     item.button.image = img;
-    item.length = img.size.width + kItemPadding;
+    item.length = img.size.width; // spacing comes from macOS
 }
 
 

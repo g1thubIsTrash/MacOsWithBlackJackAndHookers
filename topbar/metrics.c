@@ -15,10 +15,16 @@
 
 static unsigned long long prevBusy, prevTotal;
 
+static mach_port_t host(void) { // one send right, not one per call
+    static mach_port_t h;
+    if (!h) h = mach_host_self();
+    return h;
+}
+
 static double readCPU(void) {
     host_cpu_load_info_data_t info;
     mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
-    if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS)
+    if (host_statistics(host(), HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) != KERN_SUCCESS)
         return -1;
     unsigned long long busy = (unsigned long long)info.cpu_ticks[CPU_STATE_USER] +
                               info.cpu_ticks[CPU_STATE_SYSTEM] + info.cpu_ticks[CPU_STATE_NICE];
@@ -34,15 +40,18 @@ static double readCPU(void) {
 // ---------- RAM ----------
 
 static void readRAM(double *usedGB, double *totalGB) {
-    *usedGB = *totalGB = -1;
-    uint64_t mem = 0;
-    size_t len = sizeof mem;
-    if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0)
-        *totalGB = (double)mem / (1024.0 * 1024 * 1024);
+    *usedGB = -1;
+    static double total = -1; // constant
+    if (total < 0) {
+        uint64_t mem = 0;
+        size_t len = sizeof mem;
+        if (sysctlbyname("hw.memsize", &mem, &len, NULL, 0) == 0) total = (double)mem / (1024.0 * 1024 * 1024);
+    }
+    *totalGB = total;
 
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS)
+    if (host_statistics64(host(), HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS)
         return;
     uint64_t pages = (uint64_t)vm.internal_page_count - vm.purgeable_count +
                      vm.wire_count + vm.compressor_page_count;
@@ -51,38 +60,30 @@ static void readRAM(double *usedGB, double *totalGB) {
 
 // ---------- GPU ----------
 
-static long long numberFromDict(CFDictionaryRef d, const char *key, int *ok) {
+static long long numberFromDict(CFDictionaryRef d, CFStringRef key, int *ok) {
     long long v = 0;
     *ok = 0;
     if (!d) return 0;
-    CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
-    CFTypeRef n = CFDictionaryGetValue(d, k);
-    CFRelease(k);
+    CFTypeRef n = CFDictionaryGetValue(d, key);
     if (n && CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberSInt64Type, &v))
         *ok = 1;
     return v;
 }
 
+// The GPU (IOAccelerator) is looked up once; Apple silicon has exactly one.
 static double readGPU(void) {
-    io_iterator_t it;
-    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it) != KERN_SUCCESS)
-        return -1;
-    double best = -1;
-    io_object_t svc;
-    while ((svc = IOIteratorNext(it))) {
-        CFTypeRef stats = IORegistryEntryCreateCFProperty(svc, CFSTR("PerformanceStatistics"), NULL, 0);
-        if (stats) {
-            if (CFGetTypeID(stats) == CFDictionaryGetTypeID()) {
-                int ok;
-                long long v = numberFromDict(stats, "Device Utilization %", &ok);
-                if (ok && v > best) best = (double)v;
-            }
-            CFRelease(stats);
-        }
-        IOObjectRelease(svc);
+    static io_service_t gpu;
+    if (!gpu) gpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+    if (!gpu) return -1;
+    double pct = -1;
+    CFTypeRef stats = IORegistryEntryCreateCFProperty(gpu, CFSTR("PerformanceStatistics"), NULL, 0);
+    if (stats) {
+        int ok;
+        long long v = CFGetTypeID(stats) == CFDictionaryGetTypeID() ? numberFromDict(stats, CFSTR("Device Utilization %"), &ok) : 0;
+        if (CFGetTypeID(stats) == CFDictionaryGetTypeID() && ok) pct = (double)v;
+        CFRelease(stats);
     }
-    IOObjectRelease(it);
-    return best;
+    return pct;
 }
 
 // ---------- SMC (total power, temperatures) ----------
@@ -263,7 +264,7 @@ static void readBattery(tb_metrics *m) {
 
     CFTypeRef v;
     if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("CurrentCapacity"), NULL, 0))) {
-        CFNumberGetValue(v, kCFNumberIntType, &m->batteryPct);
+        if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, &m->batteryPct);
         CFRelease(v);
     }
     // Wh = charge (mAh) × voltage (mV)
@@ -276,20 +277,20 @@ static void readBattery(tb_metrics *m) {
         }
     if (raw >= 0 && mv > 0) m->batteryWh = raw * (double)mv / 1e6;
     if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("ExternalConnected"), NULL, 0))) {
-        m->onAC = CFBooleanGetValue(v);
+        m->onAC = CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
         CFRelease(v);
     }
     if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("IsCharging"), NULL, 0))) {
-        m->charging = CFBooleanGetValue(v);
+        m->charging = CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
         CFRelease(v);
     }
     if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("PowerTelemetryData"), NULL, 0))) {
         if (CFGetTypeID(v) == CFDictionaryGetTypeID()) {
             int ok;
-            long long mw = numberFromDict(v, "SystemPowerIn", &ok);
+            long long mw = numberFromDict(v, CFSTR("SystemPowerIn"), &ok);
             if (ok) m->adapterW = mw / 1000.0;
             // Fallback if the SMC sensor is missing: SystemLoad = system consumption
-            mw = numberFromDict(v, "SystemLoad", &ok);
+            mw = numberFromDict(v, CFSTR("SystemLoad"), &ok);
             if (ok && m->systemW < 0) m->systemW = mw / 1000.0;
         }
         CFRelease(v);

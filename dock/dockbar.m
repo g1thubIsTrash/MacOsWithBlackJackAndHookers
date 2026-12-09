@@ -1161,7 +1161,9 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 
 // Taskbar: highlight the active app.
 - (void)activeAppChanged {
-    [self refreshWindowApps]; // a menu bar app may have opened a window
+    BOOL anyShown = _alwaysVisible;
+    for (DKDockWindow *w in _windows) anyShown |= w.shown;
+    if (anyShown) [self refreshWindowApps]; // a menu bar app may have opened a window (hidden: done on show)
     if (!gLinux) return;
     for (DKDockWindow *w in _windows)
         for (DKItemView *v in [(DKContentView *)w.contentView itemViews]) v.needsDisplay = YES;

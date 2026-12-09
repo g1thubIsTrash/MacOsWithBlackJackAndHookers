@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -125,6 +126,8 @@ func (d *dav) folderURL(rel string) string {
 
 // list walks the folder tree with Depth 1 requests (Nextcloud refuses Depth infinity);
 // creates the base folder if missing.
+var errNoRoot = errors.New("notes: sync folder missing on the server")
+
 func (d *dav) list(ctx context.Context) (*listing, error) {
 	l := &listing{files: map[string]remoteFile{}, folders: map[string]bool{}}
 	queue := []string{""}
@@ -148,7 +151,7 @@ func (d *dav) listOne(ctx context.Context, rel string, l *listing) ([]string, er
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound && rel == "" {
-		return nil, d.mkcol(ctx, "")
+		return nil, errNoRoot
 	}
 	if resp.StatusCode != http.StatusMultiStatus {
 		return nil, &httpError{resp.StatusCode, "listing"}

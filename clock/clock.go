@@ -83,11 +83,11 @@ func calQuery(from, to C.longlong, n *C.int) *C.cal_event {
 	if current == nil {
 		return nil
 	}
-	occ, _ := current.query(time.Unix(int64(from), 0), time.Unix(int64(to), 0))
+	occ := current.query(time.Unix(int64(from), 0), time.Unix(int64(to), 0))
 	if len(occ) == 0 {
 		return nil
 	}
-	arr := (*[1 << 24]C.cal_event)(C.malloc(C.size_t(len(occ)) * C.size_t(unsafe.Sizeof(C.cal_event{}))))[:len(occ):len(occ)]
+	arr := unsafe.Slice((*C.cal_event)(C.malloc(C.size_t(len(occ))*C.size_t(unsafe.Sizeof(C.cal_event{})))), len(occ))
 	for i, o := range occ {
 		arr[i] = C.cal_event{
 			start:     C.longlong(o.start.Unix()),
@@ -118,7 +118,7 @@ func calCalendars(n *C.int) *C.cal_info {
 	if len(cals) == 0 {
 		return nil
 	}
-	arr := (*[1 << 16]C.cal_info)(C.malloc(C.size_t(len(cals)) * C.size_t(unsafe.Sizeof(C.cal_info{}))))[:len(cals):len(cals)]
+	arr := unsafe.Slice((*C.cal_info)(C.malloc(C.size_t(len(cals))*C.size_t(unsafe.Sizeof(C.cal_info{})))), len(cals))
 	for i, c := range cals {
 		arr[i] = C.cal_info{name: C.CString(c.Name), href: C.CString(c.Href), color: C.uint(c.Color), writable: cbool(c.Writable)}
 	}

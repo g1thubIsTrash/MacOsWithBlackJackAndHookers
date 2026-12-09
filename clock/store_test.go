@@ -26,7 +26,7 @@ func TestQuery(t *testing.T) {
 	}
 	s.cals = []*calendar{{Href: "/c/", Name: "c", Objects: map[string]*object{"/c/a.ics": o1, "/c/b.ics": o2}}}
 	from := time.Date(2026, 11, 1, 0, 0, 0, 0, time.Local)
-	occ, _ := s.query(from, from.AddDate(0, 3, 0))
+	occ := s.query(from, from.AddDate(0, 3, 0))
 	for _, o := range occ {
 		t.Logf("%s  %s – %s  allDay=%v rec=%v", o.ev.title, o.start.Format(time.RFC3339), o.end.Format(time.RFC3339), o.ev.allDay, o.recurring)
 	}
@@ -35,11 +35,11 @@ func TestQuery(t *testing.T) {
 		t.Fatalf("want 5 occurrences, got %d", len(occ))
 	}
 	day := time.Date(2026, 12, 25, 0, 0, 0, 0, time.Local)
-	if occ, _ := s.query(day, day.AddDate(0, 0, 1)); len(occ) != 1 || occ[0].ev.title != "Holiday" {
+	if occ := s.query(day, day.AddDate(0, 0, 1)); len(occ) != 1 || occ[0].ev.title != "Holiday" {
 		t.Fatalf("all-day span: %v", occ)
 	}
 	day = time.Date(2026, 12, 27, 0, 0, 0, 0, time.Local)
-	if occ, _ := s.query(day, day.AddDate(0, 0, 1)); len(occ) != 0 {
+	if occ := s.query(day, day.AddDate(0, 0, 1)); len(occ) != 0 {
 		t.Fatalf("all-day end is exclusive: %v", len(occ))
 	}
 }

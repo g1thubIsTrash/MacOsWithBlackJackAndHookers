@@ -11,8 +11,7 @@ BOOL fan_is_max(void) { return isMax; }
 
 void fan_set_max(BOOL on, void (^done)(BOOL ok)) {
     if (!on) {
-        helper_send(&fd, "auto\n");
-        helper_close(&fd);
+        helper_close(&fd); // closing the connection already means “automatic”
         isMax = NO;
         if (done) done(YES);
         return;

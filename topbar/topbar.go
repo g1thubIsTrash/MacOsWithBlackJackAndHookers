@@ -35,7 +35,9 @@ func Start() {
 }
 
 func refreshLoop() {
-	C.tb_prepare_temps() // sensor discovery once here, so the CPU/GPU menu opens instantly
+	if C.mb_shown()&C.TB_READ_CPUGPU != 0 {
+		C.tb_prepare_temps() // sensor discovery once here, so the CPU/GPU menu opens instantly
+	}
 	var m C.tb_metrics
 	C.tb_read(&m, C.mb_shown()) // first measurement as the baseline for the CPU delta
 	for {
@@ -69,7 +71,11 @@ func topbarResume() {
 	}
 }
 
-var lastBatteryLine = "…"
+var (
+	lastBatteryLine = "…"
+	lastBar         [C.MB_BAR_COLS]string
+	lastLines       [C.MB_MENU_LINES]string
+)
 
 func publish(m C.tb_metrics, what C.int, live bool) {
 	ramPct := -1.0
@@ -102,10 +108,15 @@ func publish(m C.tb_metrics, what C.int, live bool) {
 	if what&C.TB_READ_BATTERY != 0 {
 		lastBatteryLine = batteryLine(m) // otherwise the battery wasn't read: keep the last line
 	}
-	lines := [C.MB_MENU_LINES]string{
-		ramLine(m),
-		lastBatteryLine,
+	lines := [C.MB_MENU_LINES]string{lastLines[0], lastBatteryLine}
+	if C.mb_menu_open() != 0 || lastLines[0] == "" {
+		lines[0] = ramLine(m) // changes every tick – only needed while a menu shows it
 	}
+	// Nothing changed (the usual case thanks to the hysteresis): don't wake the main thread.
+	if bar == lastBar && lines == lastLines {
+		return
+	}
+	lastBar, lastLines = bar, lines
 
 	var cBar [C.MB_BAR_COLS]*C.char
 	var cLines [C.MB_MENU_LINES]*C.char
@@ -156,7 +167,7 @@ func ramLine(m C.tb_metrics) string {
 func batteryLine(m C.tb_metrics) string {
 	if m.hasBattery == 0 {
 		if m.adapterW >= 0 {
-			return "Input " + watt(float64(m.adapterW))
+			return watt(float64(m.adapterW))
 		}
 		return "No battery"
 	}
@@ -173,7 +184,7 @@ func batteryLine(m C.tb_metrics) string {
 		s += " · discharging"
 	}
 	if m.onAC != 0 && m.adapterW >= 0 {
-		s += " · Input " + watt(float64(m.adapterW))
+		s += " · " + watt(float64(m.adapterW))
 	}
 	return s
 }

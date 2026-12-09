@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	syncInterval = 5 * time.Minute
+	syncInterval = 30 * time.Minute // opening the menu and waking up sync anyway
 	minSyncGap   = 30 * time.Second // syncs on request (menu opened) at most this often
 )
 
@@ -39,6 +39,25 @@ type event struct {
 	dur             time.Duration
 	allDay          bool
 	set             *rrule.Set // nil = single event
+	// Series: starts expanded once for a window around today (rrule iterates from DTSTART
+	// on every call – years of a daily series per query otherwise). Main thread only.
+	occFrom, occTo time.Time
+	occ            []time.Time
+}
+
+// occurrences returns the series' starts in [from, to].
+func (e *event) occurrences(from, to time.Time) []time.Time {
+	if e.occTo.IsZero() {
+		now := time.Now()
+		e.occFrom, e.occTo = now.AddDate(-1, 0, 0), now.AddDate(2, 0, 0)
+		e.occ = e.set.Between(e.occFrom, e.occTo, true)
+	}
+	if from.Before(e.occFrom) || to.After(e.occTo) {
+		return e.set.Between(from, to, true)
+	}
+	i := sort.Search(len(e.occ), func(k int) bool { return !e.occ[k].Before(from) })
+	j := sort.Search(len(e.occ), func(k int) bool { return e.occ[k].After(to) })
+	return e.occ[i:j]
 }
 
 type object struct {
@@ -147,14 +166,17 @@ func (s *store) loop(ctx context.Context) {
 }
 
 func (s *store) setStatus(err error) {
-	s.mu.Lock()
+	st := ""
 	if err != nil {
-		s.status = err.Error()
-	} else {
-		s.status = ""
+		st = err.Error()
 	}
+	s.mu.Lock()
+	same := s.status == st
+	s.status = st
 	s.mu.Unlock()
-	notify(nil) // sync errors are shown in the menu (calStatus), not as an alert
+	if !same { // data changes notify by themselves
+		notify(nil) // sync errors are shown in the menu (calStatus), not as an alert
+	}
 }
 
 // ---------- Sync ----------
@@ -226,6 +248,9 @@ func (s *store) syncAccount(ctx context.Context) error {
 	s.cals = next
 	s.mu.Unlock()
 	if len(changed) == 0 && !removed {
+		return nil
+	}
+	if ctx.Err() != nil { // stopped meanwhile: the cache folder may belong to a new account now
 		return nil
 	}
 	for _, c := range next {
@@ -433,7 +458,7 @@ type occurrence struct {
 }
 
 // query returns all occurrences that overlap [from, to), sorted (all-day first, then by time).
-func (s *store) query(from, to time.Time) ([]occurrence, []*calendar) {
+func (s *store) query(from, to time.Time) []occurrence {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []occurrence
@@ -454,7 +479,7 @@ func (s *store) query(from, to time.Time) ([]occurrence, []*calendar) {
 					add(e.start)
 					continue
 				}
-				for _, st := range e.set.Between(from.Add(-e.dur), to, true) {
+				for _, st := range e.occurrences(from.Add(-e.dur), to) {
 					add(st)
 				}
 			}
@@ -470,7 +495,7 @@ func (s *store) query(from, to time.Time) ([]occurrence, []*calendar) {
 		}
 		return a.ev.title < b.ev.title
 	})
-	return out, s.all()
+	return out
 }
 
 // all: main account first, then the subscriptions (lock held by the caller).

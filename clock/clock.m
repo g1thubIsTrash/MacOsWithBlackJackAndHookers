@@ -97,7 +97,7 @@ static NSString *colorHex(NSColor *c) {
                                       (int)lround(s.blueComponent * 255)];
 }
 
-static NSCalendar *cal(void) { return NSCalendar.currentCalendar; } // week start of the user's region
+static NSCalendar *cal(void) { static NSCalendar *c; if (!c) c = NSCalendar.autoupdatingCurrentCalendar; return c; } // week start of the user's region
 
 static NSDate *dayStart(NSDate *d) { return [cal() startOfDayForDate:d]; }
 
@@ -434,8 +434,16 @@ static const CGFloat kNumShift = 5, kMarkTop = 4, kMarkSize = 4;
 
 - (void)drawRect:(NSRect)dirty {
     NSCalendar *c = cal();
-    NSDateFormatter *title = templateFormatter(@"MMMMyyyy");
-    NSArray *symbols = templateFormatter(@"E").veryShortStandaloneWeekdaySymbols;
+    // The view is rebuilt every time the menu opens, so caching per view is enough.
+    static NSDateFormatter *title;
+    static NSArray *symbols;
+    static NSString *loc;
+    NSString *now = dateLocale().localeIdentifier;
+    if (![now isEqualToString:loc]) {
+        loc = now;
+        title = templateFormatter(@"MMMMyyyy");
+        symbols = templateFormatter(@"E").veryShortStandaloneWeekdaySymbols;
+    }
     NSDictionary *ta = @{NSFontAttributeName : [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold],
                          NSForegroundColorAttributeName : NSColor.labelColor};
     NSDictionary *wa = @{NSFontAttributeName : [NSFont systemFontOfSize:10 weight:NSFontWeightMedium],
@@ -557,8 +565,9 @@ static NSTextField *label(NSString *s, NSRect r) {
         BOOL mine = occ && [href isEqualToString:occ.calHref];
         if (!infos[i].writable && !mine) continue;
         [_calendar addItemWithTitle:str(infos[i].name)];
+        NSColor *col = rgb(infos[i].color); // infos is freed before the image draws
         NSImage *dot = [NSImage imageWithSize:NSMakeSize(10, 10) flipped:NO drawingHandler:^BOOL(NSRect r) {
-          [rgb(infos[i].color) setFill];
+          [col setFill];
           [[NSBezierPath bezierPathWithOvalInRect:r] fill];
           return YES;
         }];

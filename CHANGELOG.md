@@ -1,0 +1,45 @@
+# Changelog
+
+Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible changes, MINOR for new features.
+
+## 0.0.2
+
+New modules – turn them on or off under Settings → Advanced Settings… (takes effect after a restart).
+
+**Calendar**
+- Weekday and date in the menu bar (language and format selectable, incl. German); macOS keeps showing the time.
+- Month view with marks right of each day: dots for events with a time, squares for all-day events, bars for
+  events over several days, placed by time of day. Two months side by side; opens as it was closed.
+- Own CalDAV client (Nextcloud …): create, edit and delete events. Read-only subscriptions (webcal/ICS),
+  e.g. public holidays in one click. Colors per calendar. Double-click a day for a new event.
+
+**Timer & alarm**
+- Quick timers (editable presets), custom timers and alarms in the date menu.
+- Wakes the Mac from sleep shortly before the deadline (wake lead adjustable in ms) – also with the lid
+  closed. On the lock screen, the power/Touch ID key or closing the lid stops the alarm.
+
+**Notes**
+- Notes in the menu bar: folder tree, text, to-do lists (like Google Keep) and plain lists with indenting.
+- Stored as Markdown; optionally synced with WebDAV servers (Nextcloud Notes), switchable per server.
+
+**Menu bar and dock**
+- Energy menu shows each app's share of the CPU and GPU energy, battery charge in Wh.
+- Advanced Settings is a window: modules, RAM unit, dock file manager and shortcut, calendar, timer, notes.
+- Dock: the screen edge no longer stops showing the dock after a selection.
+
+**Performance and fixes**
+- Idle: the menu bar only wakes the main thread when a shown value changes (~10× fewer wakeups);
+  GPU, RAM size and host port are looked up once; calendar and notes sync every 30 min in the background
+  (opening them syncs right away); recurring events are expanded once instead of on every query.
+- Notes: changing only the case of a title no longer deletes the note; a sync folder missing on the server
+  no longer deletes the local notes; switching servers waits for a running sync.
+- Fixed crashes: today pulse in the calendar, calendar dots in the event dialog.
+- Dock: a failed window capture no longer offers “Quit” for an app that has windows.
+
+**Helper**
+- The root helper (fans) now also schedules wake events and keeps the Mac awake while an alarm rings.
+  Update it once via “Update Wake Helper…” in the date menu (asks for the administrator password).
+
+## 0.0.1
+
+First release: CPU/GPU, RAM and energy in the menu bar, hiding menu bar icons, custom dock.

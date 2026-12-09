@@ -143,7 +143,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
 - (instancetype)init {
     self = [super init];
     _thumbs = [NSCache new];
-    _thumbs.countLimit = 60;
+    _thumbs.countLimit = 16; // ~0.5 MB each at Retina size
     if (!CGPreflightScreenCaptureAccess()) CGRequestScreenCaptureAccess();
 
     _panel = [[DPPanel alloc] initWithContentRect:NSMakeRect(0, 0, 100, 100)
@@ -208,8 +208,10 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
                                        [windows addObject:w];
                                        if (windows.count == kMaxTiles) break;
                                    }
+                                   BOOL failed = error || !content; // e.g. no screen recording permission
                                    dispatch_async(dispatch_get_main_queue(), ^{
                                      if (gen != self->_generation) return;
+                                     if (failed) { [self hide]; return; } // never offer “Quit” on a failed capture
                                      [self present:windows app:app generation:gen];
                                    });
                                  }];

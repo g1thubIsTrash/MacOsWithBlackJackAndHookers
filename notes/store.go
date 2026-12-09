@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -54,7 +55,8 @@ type store struct {
 	state   syncState
 	dav     *dav
 	status  string
-	trigger chan struct{}
+	trigger atomic.Pointer[chan struct{}] // read without the lock by kick
+	done    chan struct{}                 // closed when the sync loop has ended
 	cancel  context.CancelFunc
 }
 
@@ -334,11 +336,14 @@ func (s *store) write(rel, text string) (string, error) {
 	if want := titleOf(text); want != strings.TrimSuffix(file, ext) {
 		name = uniqueName(filepath.Dir(old), want, ext, file)
 	}
-	if err := writeAtomic(filepath.Join(filepath.Dir(old), name), []byte(text)); err != nil {
+	// Write in place, then rename: also safe when only the case changes (APFS is case-insensitive).
+	if err := writeAtomic(old, []byte(text)); err != nil {
 		return "", err
 	}
 	if name != file {
-		os.Remove(old)
+		if err := os.Rename(old, filepath.Join(filepath.Dir(old), name)); err != nil {
+			name = file
+		}
 	}
 	s.kick()
 	return join(folder, name), nil
@@ -445,23 +450,26 @@ func (s *store) remove(rel string) error {
 // ---------- Sync ----------
 
 func (s *store) kick() {
-	if s.trigger != nil {
+	if t := s.trigger.Load(); t != nil {
 		select {
-		case s.trigger <- struct{}{}:
+		case *t <- struct{}{}:
 		default:
 		}
 	}
 }
 
 func (s *store) setStatus(err error) {
-	s.mu.Lock()
+	st := ""
 	if err != nil {
-		s.status = err.Error()
-	} else {
-		s.status = ""
+		st = err.Error()
 	}
+	s.mu.Lock()
+	same := s.status == st
+	s.status = st
 	s.mu.Unlock()
-	notify()
+	if !same { // changed files notify by themselves (sync)
+		notify()
+	}
 }
 
 func (s *store) getStatus() string {
@@ -479,8 +487,14 @@ func (s *store) configure(id, rawURL, user, pass string) {
 	if s.cancel != nil {
 		s.cancel()
 		s.cancel = nil
+		// Wait for the old loop: a running sync must not write into the new account's folder/state.
+		done := s.done
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
 	}
-	s.dav, s.trigger, s.status = nil, nil, ""
+	s.trigger.Store(nil)
+	s.dav, s.status = nil, ""
 	s.dir = filepath.Join(s.base, id)
 	os.MkdirAll(s.dir, 0o700)
 	if rawURL == "" {
@@ -500,9 +514,11 @@ func (s *store) configure(id, rawURL, user, pass string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
 	trigger := make(chan struct{}, 1)
-	s.trigger = trigger
+	s.trigger.Store(&trigger)
+	done := make(chan struct{})
+	s.done = done
 	s.mu.Unlock()
-	go s.loop(ctx, d, trigger)
+	go func() { defer close(done); s.loop(ctx, d, trigger) }()
 	s.kick()
 	notify()
 }
@@ -530,9 +546,9 @@ func (s *store) saveState() {
 }
 
 // loop: sync when triggered (after a short pause, so typing bundles into one upload)
-// and every 5 minutes.
+// and every 30 minutes (opening the notes syncs anyway).
 func (s *store) loop(ctx context.Context, d *dav, trigger chan struct{}) {
-	tick := time.NewTicker(5 * time.Minute)
+	tick := time.NewTicker(30 * time.Minute)
 	defer tick.Stop()
 	for {
 		select {
@@ -619,6 +635,17 @@ func (r *syncRun) ensureDir(folder string) error {
 // Folders: files first, then folders – a folder is deleted only if nothing new is left in it.
 func (s *store) sync(ctx context.Context, d *dav) error {
 	remote, err := d.list(ctx)
+	if errors.Is(err, errNoRoot) {
+		s.mu.Lock()
+		known := len(s.state.Files)
+		s.mu.Unlock()
+		if known > 0 { // folder renamed/deleted on the server: don't take that as “delete everything”
+			return fmt.Errorf("notes: the folder is missing on the server – nothing was deleted here")
+		}
+		if err = d.mkcol(ctx, ""); err == nil {
+			remote, err = d.list(ctx)
+		}
+	}
 	if err != nil {
 		return err
 	}

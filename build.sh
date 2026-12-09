@@ -3,6 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 APP=MacOsWithBlackjackAndHookers
+VERSION=0.0.2
 rm -rf "$APP.app"
 mkdir -p "$APP.app/Contents/MacOS" "$APP.app/Contents/Resources"
 CGO_ENABLED=1 go build -ldflags="-s -w" -o "$APP.app/Contents/MacOS/$APP" .
@@ -20,6 +21,8 @@ cat > "$APP.app/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>$APP</string>
   <key>CFBundleDisplayName</key><string>$APP</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
+  <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>
@@ -36,4 +39,10 @@ else
   codesign --force --sign - "$APP.app/Contents/Resources/fanhelper"
   codesign --force --sign - "$APP.app"
 fi
-echo "Done: $(pwd)/$APP.app"
+echo "Done: $(pwd)/$APP.app ($VERSION)"
+# Release ZIP: ./build.sh zip
+if [ "$1" = zip ]; then
+  rm -f "$APP.zip"
+  ditto -c -k --keepParent "$APP.app" "$APP.zip"
+  echo "ZIP: $(pwd)/$APP.zip"
+fi

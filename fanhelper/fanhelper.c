@@ -75,7 +75,7 @@ static int readKey(const char *key, unsigned char *bytes, unsigned *size) {
     in.key = fourcc(key);
     in.keyInfo.dataSize = info.dataSize;
     in.data8 = 5;
-    if (!smcCall(&in, &out)) return 0;
+    if (info.dataSize > sizeof out.bytes || !smcCall(&in, &out)) return 0;
     memcpy(bytes, out.bytes, info.dataSize);
     *size = info.dataSize;
     return 1;
