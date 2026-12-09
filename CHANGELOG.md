@@ -9,6 +9,9 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 - Timer & alarm item keeps the position it was dragged to, also after it was hidden; the first time it
   appears next to the date.
 - ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z, ⌘W work in all text fields and windows of the app.
+- Battery Wh in the energy menu no longer jumps with the load: voltage without load (internal
+  resistance from the battery gauge, self-calibrated from load jumps – also for aged batteries),
+  energy counted down with the measured system power and drawn slowly towards the gauge.
 - Notes: renaming a note only in upper/lower case no longer leaves the old name on the server
   (duplicates from this are removed on the next sync). Sync errors are logged to
   ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.

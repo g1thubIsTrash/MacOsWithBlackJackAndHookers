@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <time.h>
 
 // ---------- CPU ----------
 
@@ -251,6 +252,75 @@ void tb_prepare_temps(void) {
 
 static io_service_t battery;
 
+// ---- Battery energy ----
+// Energy in the battery, without the jitter of the raw numbers. The drop when unplugging stays.
+// - The gauge's figure (charge × voltage) jumps with the load: the voltage sags under load (the
+//   more, the older the battery), and the remaining capacity is lowered under load by what can't
+//   be drawn at that load (and raised again later). Its voltage is therefore taken without load,
+//   V₀ = V − I·R, with R (internal resistance) from what the gauge has learned (WeightedRa per
+//   cell), calibrated from load jumps (ΔV/ΔI) – also for batteries that don't report it, kept
+//   across launches.
+// - On battery the energy is counted down with the measured system power (the gauge's current
+//   lags up to a minute) and drawn towards the gauge's figure over ~10 minutes, so errors don't
+//   add up and an aged battery is followed. On AC it follows the gauge (lightly smoothed).
+// It is only shown anew when it moved by at least 0.6 Wh.
+
+static CFStringRef const kOhmKey = CFSTR("battery.internalResistance"); // Ω, user defaults of the app
+
+static double gaugeResistance(void) { // Ω, 0 = not reported
+    CFTypeRef d = IORegistryEntryCreateCFProperty(battery, CFSTR("BatteryData"), NULL, 0);
+    double ohm = 0;
+    if (d && CFGetTypeID(d) == CFDictionaryGetTypeID()) {
+        CFTypeRef ra = CFDictionaryGetValue(d, CFSTR("WeightedRa"));
+        if (ra && CFGetTypeID(ra) == CFArrayGetTypeID())
+            for (CFIndex i = 0; i < CFArrayGetCount(ra); i++) { // cells in series: add up (mΩ)
+                CFTypeRef n = CFArrayGetValueAtIndex(ra, i);
+                long long mo = 0;
+                if (CFGetTypeID(n) == CFNumberGetTypeID() && CFNumberGetValue(n, kCFNumberSInt64Type, &mo) && mo > 0) ohm += mo / 1000.0;
+            }
+    }
+    if (d) CFRelease(d);
+    return ohm;
+}
+
+// mAh, mV, mA: the gauge's figures; watts: system power (< 0 unknown); onAC: power adapter.
+static double batteryEnergy(int mAh, int mV, int mA, double watts, int onAC) {
+    static double ohm = -1, energy = -1, shown = -1, lastT;
+    static int lastMV, lastMA, lastMAh, lastAC;
+    double now = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+    if (ohm < 0) {
+        CFNumberRef saved = CFPreferencesCopyAppValue(kOhmKey, kCFPreferencesCurrentApplication);
+        if (saved && CFGetTypeID(saved) == CFNumberGetTypeID()) CFNumberGetValue(saved, kCFNumberDoubleType, &ohm);
+        if (saved) CFRelease(saved);
+        if (!(ohm > 0)) ohm = gaugeResistance();
+        if (!(ohm > 0)) ohm = 0.15; // typical 3-cell pack until calibrated
+    }
+    // Calibration: the gauge's voltage and current changed together (a load jump); 150 mAh ≈ 2 % charge
+    // changes the voltage without load by only a few mV.
+    if (lastT > 0 && now - lastT < 5 && mV != lastMV && abs(mA - lastMA) >= 400 && abs(mAh - lastMAh) <= 150) {
+        double r = (double)(mV - lastMV) / (mA - lastMA); // V = V₀ + I·R
+        if (r > 0.02 && r < 1.0) {
+            ohm += (r - ohm) * 0.1;
+            CFNumberRef n = CFNumberCreate(NULL, kCFNumberDoubleType, &ohm);
+            CFPreferencesSetAppValue(kOhmKey, n, kCFPreferencesCurrentApplication);
+            CFRelease(n);
+        }
+    }
+    double dt = lastT > 0 ? now - lastT : 1e9;
+    int plugged = onAC != lastAC;
+    lastT = now, lastMV = mV, lastMA = mA, lastMAh = mAh, lastAC = onAC;
+
+    double gauge = mAh * (mV - mA * ohm) / 1e6;
+    if (energy < 0 || dt > 120 || plugged) energy = gauge; // start, after a pause, (un)plugged
+    else if (onAC) energy += (gauge - energy) * fmin(1, dt / 30);
+    else {
+        if (watts > 0) energy -= watts * dt / 3600;
+        energy += (gauge - energy) * fmin(1, dt / 600);
+    }
+    if (shown < 0 || dt > 120 || plugged || fabs(energy - shown) >= 0.6) shown = energy;
+    return shown;
+}
+
 static void readBattery(tb_metrics *m) {
     m->hasBattery = 0;
     m->batteryPct = -1;
@@ -267,15 +337,21 @@ static void readBattery(tb_metrics *m) {
         if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, &m->batteryPct);
         CFRelease(v);
     }
-    // Wh = charge (mAh) × voltage (mV)
     int raw = -1, mv = -1;
-    const struct { CFStringRef key; int *out; } caps[] = {{CFSTR("AppleRawCurrentCapacity"), &raw}, {CFSTR("Voltage"), &mv}};
-    for (int i = 0; i < 2; i++)
-        if ((v = IORegistryEntryCreateCFProperty(battery, caps[i].key, NULL, 0))) {
-            if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, caps[i].out);
-            CFRelease(v);
-        }
-    if (raw >= 0 && mv > 0) m->batteryWh = raw * (double)mv / 1e6;
+    long long ma = 0; // signed: < 0 discharging (stored as an unsigned 64-bit value)
+    if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("AppleRawCurrentCapacity"), NULL, 0))) {
+        if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, &raw);
+        CFRelease(v);
+    }
+    if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("Voltage"), NULL, 0))) {
+        if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberIntType, &mv);
+        CFRelease(v);
+    }
+    if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("InstantAmperage"), NULL, 0)) ||
+        (v = IORegistryEntryCreateCFProperty(battery, CFSTR("Amperage"), NULL, 0))) {
+        if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue(v, kCFNumberSInt64Type, &ma);
+        CFRelease(v);
+    }
     if ((v = IORegistryEntryCreateCFProperty(battery, CFSTR("ExternalConnected"), NULL, 0))) {
         m->onAC = CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue(v);
         CFRelease(v);
@@ -295,6 +371,7 @@ static void readBattery(tb_metrics *m) {
         }
         CFRelease(v);
     }
+    if (raw >= 0 && mv > 0) m->batteryWh = batteryEnergy(raw, mv, (int)(int32_t)ma, m->systemW, m->onAC);
 }
 
 void tb_read(tb_metrics *m, int what) {
