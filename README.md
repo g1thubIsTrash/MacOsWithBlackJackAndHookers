@@ -12,6 +12,8 @@ A lightweight macOS menu bar app that bundles several small tools into one proce
 - **Menu bar tidying** – hide the menu bar icons you don't need
 
 <p align="center"><img src="docs/images/menubar.png" alt="Menu bar with CPU/GPU, RAM, notes, power and date" width="475"></p>
+<p align="center"><img src="docs/images/menubar-collapsed.png" alt="The same menu bar collapsed: icons left of the arrow are hidden" width="475"><br>
+<sub>Expanded (top) and collapsed (bottom): one click on the arrow hides the icons to its left.</sub></p>
 
 Written in Go with cgo and Objective-C/Cocoa. Go dependencies: `go-ical` and `rrule-go` (calendar) and
 `goldmark` (notes preview).
