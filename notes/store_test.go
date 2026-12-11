@@ -526,6 +526,15 @@ func TestKindStays(t *testing.T) {
 	if k := s.kind("todo.md", "todo\n- [ ] a"); k != kindTodo {
 		t.Fatalf("derived kind %d", k)
 	}
+	// a to-do list rewritten as plain text elsewhere: shown as text, nothing hidden
+	if k := s.kind("todo.md", "todo\nsome prose"); k != kindText {
+		t.Fatalf("list turned prose: kind %d, want text", k)
+	}
+	// an empty new list stays a list
+	r, _ := s.create("", kindTodo)
+	if k := s.kind(r, "New Note\n"); k != kindTodo {
+		t.Fatalf("empty list: kind %d", k)
+	}
 }
 
 // The server briefly answers with an older version (new ETag, old content): no download over the

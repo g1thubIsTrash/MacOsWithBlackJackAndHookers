@@ -37,11 +37,13 @@ func (s *store) saveKinds() {
 
 // kindOf: the note's kind – stored, or derived from text and stored. Locked.
 func (s *store) kindOf(rel, text string) int {
-	k, items := analyze(text)
+	k, _ := analyze(text)
 	if stored, ok := s.kinds[rel]; ok {
-		// A list editor shows only items: if the note now holds more (changed elsewhere), it
-		// is shown as what it is, so nothing gets lost – without changing the stored kind.
-		if (stored == kindTodo || stored == kindList) && k != stored && len(items) > 0 {
+		// A list editor shows only items: if the note now holds something else (changed
+		// elsewhere, also plain text), it is shown as what it is, so nothing gets lost – without
+		// changing the stored kind. An empty new list stays a list.
+		_, body, _ := strings.Cut(text, "\n")
+		if (stored == kindTodo || stored == kindList) && k != stored && strings.TrimSpace(body) != "" {
 			return k
 		}
 		return stored

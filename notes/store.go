@@ -48,7 +48,7 @@ type fileState struct {
 	Seen []string `json:"seen,omitempty"`
 }
 
-const maxSeen = 50
+const maxSeen = 20
 
 // knows: content hash h was synced from this Mac at some point.
 func (f fileState) knows(h string) bool { return h == f.Hash || slices.Contains(f.Seen, h) }
@@ -1059,6 +1059,7 @@ func (r *syncRun) syncFile(name string) error {
 			s.mu.Lock()
 			os.Remove(s.abs(name))
 			delete(s.state.Files, name)
+			s.movedKinds(name, "")
 			s.mu.Unlock()
 			r.changed = true
 			return nil

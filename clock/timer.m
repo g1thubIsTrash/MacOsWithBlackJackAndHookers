@@ -121,7 +121,7 @@ static NSString *formatDuration(NSTimeInterval s) {
     NSTimer *_tick;           // 1 s: countdown in the menu bar / open menu
     int _helperFd;
     int _helperVersion;       // -1 = not checked yet
-    IOPMAssertionID _noIdleSleep, _awake;
+    IOPMAssertionID _noIdleSleep, _awake, _activity;
     BOOL _remoteCommands; // play/pause key while ringing
     AVAudioPlayer *_player; // alarm sound, looped while ringing
     NSTextField *_leadField; // Advanced Settings
@@ -167,6 +167,13 @@ static NSString *formatDuration(NSTimeInterval s) {
         __weak TMController *weakSelf = self;
         mb_hotkey_register(kHotKeyKey, ^{ [weakSelf editPanel:TMTimer]; });
         [self registerPower];
+        mb_notifications_route(@"alarm.", ^(NSString *ident, NSString *action, NSDictionary *info) {
+          [weakSelf notificationAction:action];
+        });
+        // The notification is only for the lock screen (unlocked, the ring window is enough).
+        NSDistributedNotificationCenter *dc = NSDistributedNotificationCenter.defaultCenter;
+        [dc addObserver:self selector:@selector(lockChanged) name:@"com.apple.screenIsLocked" object:nil];
+        [dc addObserver:self selector:@selector(lockChanged) name:@"com.apple.screenIsUnlocked" object:nil];
         [self changed]; // missed while the app wasn't running: rings right away
     }
     return self;
@@ -210,6 +217,9 @@ static NSString *formatDuration(NSTimeInterval s) {
     [self scheduleWakes];
     [self updateTick];
     [self updateBar];
+    // Kept awake for a deadline that was deleted meanwhile: let the Mac sleep again.
+    TMItem *next = _items.firstObject;
+    if (!_ringTimer && !(next && next.fire.timeIntervalSinceNow < 60)) [self stayAwake:NO];
 }
 
 - (void)schedule {
@@ -433,15 +443,20 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 
 - (void)stayAwake:(BOOL)on {
     if (on) {
-        IOPMAssertionID activity = 0;
-        IOPMAssertionDeclareUserActivity(CFSTR("Timer/alarm"), kIOPMUserActiveLocal, &activity); // display on
+        [self userActive]; // display on
         if (!_awake)
             IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep, kIOPMAssertionLevelOn,
                                         CFSTR("Timer/alarm ringing"), &_awake);
-    } else if (_awake) {
-        IOPMAssertionRelease(_awake);
-        _awake = 0;
+    } else {
+        if (_awake) IOPMAssertionRelease(_awake);
+        if (_activity) IOPMAssertionRelease(_activity);
+        _awake = _activity = 0;
     }
+}
+
+// One user-activity assertion, renewed (the API wants the same ID passed again).
+- (void)userActive {
+    IOPMAssertionDeclareUserActivity(CFSTR("Timer/alarm"), kIOPMUserActiveLocal, &_activity);
 }
 
 // ---------- Ringing ----------
@@ -460,8 +475,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
           else {
               if (!self->_player.playing) [self playSound]; // e.g. after the output device changed
               // Keep the display on: on the lock screen it would otherwise go dark after a minute.
-              IOPMAssertionID a = 0;
-              IOPMAssertionDeclareUserActivity(CFSTR("Timer/alarm"), kIOPMUserActiveLocal, &a);
+              [self userActive];
           }
         }];
         [NSRunLoop.mainRunLoop addTimer:_ringTimer forMode:NSRunLoopCommonModes];
@@ -533,24 +547,33 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     _ringPanel.delegate = self;
     [self stayAwake:NO];
     [self remoteCommands:NO];
-    if (NSBundle.mainBundle.bundleIdentifier)
-        [UNUserNotificationCenter.currentNotificationCenter removeDeliveredNotificationsWithIdentifiers:@[ kAlarmNote ]];
+    [self removeNotification];
+}
+
+- (void)removeNotification {
+    if (!NSBundle.mainBundle.bundleIdentifier) return;
+    UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
+    [center removePendingNotificationRequestsWithIdentifiers:@[ kAlarmNote ]];
+    [center removeDeliveredNotificationsWithIdentifiers:@[ kAlarmNote ]];
+}
+
+- (void)lockChanged {
+    dispatch_async(dispatch_get_main_queue(), ^{ // the lock state is read after the switch
+      if (self->_ringTimer) [self notifyRinging];
+    });
 }
 
 // ---------- Notification ----------
 
-// A notification while ringing: shows on the lock screen too (the ring window doesn't), with
+// A notification while ringing on the lock screen (the ring window doesn't show there), with
 // Snooze and Stop buttons. Stop on the lock screen snoozes (stopping needs a login there).
 - (void)notifyRinging {
     if (!NSBundle.mainBundle.bundleIdentifier) return;
+    if (!screenLocked()) {
+        [self removeNotification];
+        return;
+    }
     UNUserNotificationCenter *center = UNUserNotificationCenter.currentNotificationCenter;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-      __weak TMController *weakSelf = self;
-      mb_notifications_route(@"alarm.", ^(NSString *ident, NSString *action, NSDictionary *info) {
-        [weakSelf notificationAction:action];
-      });
-    });
     // Buttons: with the alert style (Info.plist default, System Settings → Notifications) they show
     // on the notification; with banners only on hover.
     UNNotificationAction *snooze = [UNNotificationAction actionWithIdentifier:@"snooze" title:[self snoozeTitle] options:0];
@@ -569,8 +592,10 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:kAlarmNote content:c trigger:nil];
     [center requestAuthorizationWithOptions:UNAuthorizationOptionAlert
                           completionHandler:^(BOOL granted, NSError *err) {
-                            NSLog(@"[Timer] notification allowed %d %@", granted, err ?: @"");
-                            if (granted) [center addNotificationRequest:req withCompletionHandler:nil];
+                            if (!granted) return;
+                            dispatch_async(dispatch_get_main_queue(), ^{ // may have stopped meanwhile
+                              if (self->_ringTimer && screenLocked()) [center addNotificationRequest:req withCompletionHandler:nil];
+                            });
                           }];
 }
 
@@ -632,7 +657,10 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         };
         np.playbackState = MPNowPlayingPlaybackStatePlaying;
     } else {
-        for (MPRemoteCommand *c in cmds) [c removeTarget:self];
+        for (MPRemoteCommand *c in cmds) {
+            [c removeTarget:self];
+            c.enabled = NO; // the key goes back to other players
+        }
         np.playbackState = MPNowPlayingPlaybackStateStopped;
         np.nowPlayingInfo = nil;
     }
@@ -658,17 +686,20 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 }
 
 - (void)snooze {
-    for (TMItem *r in _ringing) {
+    NSArray<TMItem *> *ringing = [_ringing copy];
+    [self stopRinging]; // first: adding may ring another due item, which must not be stopped
+    for (TMItem *r in ringing) {
         TMItem *it = [TMItem new];
+        it.ident = NSUUID.UUID.UUIDString;
         it.kind = r.kind;
         it.label = r.label;
         it.snooze = r.snooze;
         it.duration = [r snoozeMinutes] * 60;
         it.fire = [NSDate dateWithTimeIntervalSinceNow:it.duration];
         if (it.kind == TMAlarm) it.kind = TMTimer; // snoozed alarm counts down like a timer
-        [self add:it];
+        [_items addObject:it];
     }
-    [self stopRinging];
+    [self changed];
 }
 
 - (void)windowWillClose:(NSNotification *)n {
@@ -790,10 +821,15 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 }
 
 - (void)startTimer:(NSTimeInterval)secs label:(NSString *)label {
+    [self startTimer:secs label:label snooze:0];
+}
+
+- (void)startTimer:(NSTimeInterval)secs label:(NSString *)label snooze:(double)snooze {
     TMItem *it = [TMItem new];
     it.kind = TMTimer;
     it.duration = secs;
     it.label = label;
+    it.snooze = snooze;
     it.fire = [NSDate dateWithTimeIntervalSinceNow:secs];
     [self add:it];
 }
@@ -870,6 +906,13 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     sn.action = @selector(snoozeChosen:);
     row(@"Snooze", sn, @"How long Snooze (button, notification, play/pause on the lock screen) postpones the ringing. "
                        @"Can be set per timer or alarm when creating it. Default: 5 min");
+    NSTextField *keys = [NSTextField wrappingLabelWithString:
+        @"While a timer or alarm rings, the play/pause key (F8) stops it. On the lock screen it snoozes it "
+        @"instead – stopping needs a login there. A notification on the lock screen has Stop and Snooze too."];
+    keys.textColor = NSColor.secondaryLabelColor;
+    keys.preferredMaxLayoutWidth = 270;
+    [keys.widthAnchor constraintEqualToConstant:270].active = YES;
+    row(@"Play/pause key", keys, nil);
     row(@"Shortcut", mb_hotkey_control(kHotKeyKey), @"Opens a window to start a timer or an alarm. Default: none");
     row(@"Timer presets (min)", pf,
         @"Quick timer buttons in the clock menu: minutes separated by ; (up to 8). 0.5 = 30 seconds, 90 = 1.5 hours. "
@@ -1006,9 +1049,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
             NSBeep();
             return;
         }
-        [self startTimer:secs label:label];
-        _items.lastObject.snooze = [_editSnooze.selectedItem.representedObject doubleValue];
-        [self save];
+        [self startTimer:secs label:label snooze:[_editSnooze.selectedItem.representedObject doubleValue]];
     } else {
         NSCalendar *c = NSCalendar.currentCalendar;
         NSDateComponents *hm = [c components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:_editPicker.dateValue];

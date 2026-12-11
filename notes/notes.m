@@ -1020,14 +1020,6 @@ static NTController *controller;
     _textScroll.documentView = _text;
     [root addSubview:_textScroll];
 
-    WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
-    cfg.defaultWebpagePreferences.allowsContentJavaScript = NO;
-    _preview = [[WKWebView alloc] initWithFrame:editor configuration:cfg];
-    _preview.navigationDelegate = self;
-    [_preview setValue:@NO forKey:@"drawsBackground"];
-    _preview.hidden = YES;
-    [root addSubview:_preview];
-
     _list = [[NTListView alloc] initWithFrame:editor];
     _list.hidden = YES;
     __weak NTController *weakSelf = self;
@@ -1055,6 +1047,7 @@ static NTController *controller;
 }
 
 - (void)popoverDidShow:(NSNotification *)n {
+    if (self.previewing) [self updatePreview]; // the web view is dropped while closed
     NSWindow *w = _popover.contentViewController.view.window;
     if (_resignObserver || !w) return;
     __weak NTController *weakSelf = self;
@@ -1068,6 +1061,8 @@ static NTController *controller;
     if (_resignObserver) [NSNotificationCenter.defaultCenter removeObserver:_resignObserver];
     _resignObserver = nil;
     [self leave];
+    [_preview removeFromSuperview]; // ends its WebContent process
+    _preview = nil;
 }
 
 // Closed or lost focus: save, and push local changes (sync only if there are any).
@@ -1591,9 +1586,20 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
     else [_list focusTitle];
 }
 
+// The preview's web view (and its WebContent process) exists only while the preview is shown.
 - (void)updatePreview {
-    BOOL on = self.previewing;
-    _preview.hidden = !on;
+    BOOL on = self.previewing && _current;
+    if (on && !_preview) {
+        WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
+        cfg.defaultWebpagePreferences.allowsContentJavaScript = NO;
+        _preview = [[WKWebView alloc] initWithFrame:_textScroll.frame configuration:cfg];
+        _preview.navigationDelegate = self;
+        [_preview setValue:@NO forKey:@"drawsBackground"];
+        [_textScroll.superview addSubview:_preview];
+    } else if (!on && _preview) {
+        [_preview removeFromSuperview];
+        _preview = nil;
+    }
     _textScroll.hidden = on || !textual(_mode);
     _list.hidden = on || textual(_mode);
     _insertButton.hidden = on || _mode != NTModeText || !_current;
@@ -1751,7 +1757,6 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
     [_outline reloadItem:node];
 }
 
-// Type menu: text, to-do list (checkboxes, Google Keep style) or list (bullets) – converts the note.
 // Plus button: menu of the note types; ⌘N makes a text note.
 - (void)addClicked:(NSButton *)sender {
     if (NSApp.currentEvent.type == NSEventTypeKeyDown) {

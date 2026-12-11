@@ -1,53 +1,51 @@
 # Changelog
 
-Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible changes, MINOR for new features.
+Versions follow MAJOR.MID.MINOR (from 0.1.0 on): MAJOR for breaking changes, MID for new features,
+MINOR for fixes. Up to 0.0.2 the parts were counted differently (MID for incompatible changes, MINOR
+for new features).
 
-## Unreleased
+## 0.1.0
 
-- Timer & alarm: snooze length adjustable (Advanced Settings → Snooze, default 5 min) and per timer
-  or alarm in the “New Timer or Alarm” window. The ringing notification shows Stop and Snooze as
-  buttons (alert style by default) and says “'Pause' to stop (if the Mac is locked, this will snooze)”.
-- Timer & alarm: while it rings, a notification with Snooze and Stop buttons – the only thing that
-  shows on the lock screen (Stop there snoozes, stopping needs a login). Notifications of notes and
-  alarm now go through one shared handler.
-- Timer & alarm: while it rings, the play/pause key (F8) stops it; on the lock screen it snoozes it
-  for 5 minutes. The alarm sound is real looped playback, so the app is the “now playing” app
-  meanwhile: the key reaches only the alarm (not a paused video in the browser), and the controls
-  show on the lock screen.
-- Timer & alarm: no more ringing with the lid closed – macOS doesn't allow sound there. The helper
-  no longer disables sleep (protocol 4, the “hold” command is gone), and display off no longer
-  stops the alarm on the lock screen (it didn't work). The helper's install text says so.
-- Notes: the caret no longer jumps to the start of the next line while typing: the text styling
-  (bold title, grey list marks) runs after an edit instead of inside it.
-- Notes: typing no longer produces conflict copies and the caret no longer jumps to the next
-  line: the editor kept a reference to its live text as “last saved version”, so every save
-  looked like a change from elsewhere.
-- Notes: no conflicts and no jumping caret when the server briefly answers with an older version
-  of a note (Nextcloud shares): the sync remembers which versions this Mac had; such an answer is
-  no change elsewhere, the current text goes up again instead of being overwritten.
-- Notes: “Take the server's” keeps your own version in the conflict copy, nothing is lost.
-- Notes: the # button at the top right switches every note between editing and a rendered preview
-  (headings, lists, to-dos, tables, code; links open in the browser). Remembered; a new note
-  opens for editing. The type symbols are gone.
-- Notes: in text notes, + at the top right offers “Insert To-do List” and “Insert List”.
-- Notes: no more conflict copies while typing. Servers that re-tag a file after an upload
-  (Nextcloud shares) made every next edit look like a conflict; now a new ETag with unchanged
-  content is no change. A note has at most one conflict copy, a further conflict updates it.
-- Notes: the caret stays where it is when the sync changes the open note – only the changed part
-  is replaced.
-- Notes: the type (text, to-do list, list, Markdown) is chosen when the note is created and stays;
-  typing a “#” or a checkbox no longer switches the editor. The type button only shows the type.
-- Notes: a Nextcloud share link (…/s/…, also password-protected) can be used as a notes server –
-  leave the user empty, the password is the share's.
-- Timer & alarm item keeps the position it was dragged to, also after it was hidden; the first time it
+**Timer & alarm**
+- Play/pause key (F8) while it rings: stops it; on the lock screen it snoozes it (stopping needs a
+  login there). The alarm sound is real looped playback, so the key reaches only the alarm (not a
+  paused video in the browser). Explained in Advanced Settings.
+- Snooze length adjustable: Advanced Settings → Snooze (default 5 min) and per timer or alarm in the
+  “New Timer or Alarm” window.
+- On the lock screen a notification with Stop and Snooze buttons (Stop there snoozes); unlocked, the
+  ring window is enough.
+- Fixes: snoozing while another alarm becomes due no longer loses it; the snooze length chosen for a
+  new timer no longer lands on another timer; a deleted timer no longer keeps the Mac awake; the
+  play/pause key goes back to other players after ringing. Notifications of notes and alarm go through one shared handler.
+- No more ringing with the lid closed – macOS allows no sound there. The helper no longer disables
+  sleep (protocol 4, the “hold” command is gone); the install text explains both limits.
+- The timer item keeps the position it was dragged to, also after it was hidden; the first time it
   appears next to the date.
+
+**Notes**
+- Typing works like in other notes apps: the caret stays where it is (also when the sync changes the
+  open note – only the changed part is replaced), and no more conflict copies while typing.
+  Causes fixed: a live reference as “last saved version”, styling inside the edit, servers that
+  re-tag files after an upload, and servers briefly answering with an older version (Nextcloud
+  shares) – the sync remembers which versions this Mac had.
+- A note has at most one conflict copy. “Take the server's” keeps your own version in it.
+- The # button at the top right switches every note between editing and a rendered Markdown preview
+  (headings, lists, to-dos, tables, code; links open in the browser). The type symbols are gone.
+- The type (text, to-do list, list, Markdown) is chosen when the note is created and stays. In text
+  notes, + at the top right offers “Insert To-do List” and “Insert List”.
+- A Nextcloud share link (…/s/…, also password-protected) can be used as a notes server – leave the
+  user empty, the password is the share's.
+- A to-do list or list rewritten as plain text elsewhere is shown as text instead of hiding it (and
+  losing it on the next edit); a note deleted on the server forgets its kind.
+- The preview's web view exists only while the preview is shown (less memory).
+- Renaming a note only in upper/lower case no longer leaves the old name on the server. Sync errors
+  are logged to ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.
+
+**Other**
 - ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z, ⌘W work in all text fields and windows of the app.
 - Battery Wh in the energy menu no longer jumps with the load: voltage without load (internal
   resistance from the battery gauge, self-calibrated from load jumps – also for aged batteries),
   energy counted down with the measured system power and drawn slowly towards the gauge.
-- Notes: renaming a note only in upper/lower case no longer leaves the old name on the server
-  (duplicates from this are removed on the next sync). Sync errors are logged to
-  ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.
 
 ## 0.0.2
 

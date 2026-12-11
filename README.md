@@ -112,6 +112,11 @@ At the top you switch between “On this Mac” and WebDAV servers (add, edit, r
 Settings). For Nextcloud the server address is enough: the notes live in the “Notes” folder and show up in
 the Nextcloud Notes app. Each server keeps its own notes; changed on both sides → both versions are kept.
 
+## Versions
+
+MAJOR.MID.MINOR: MAJOR for breaking changes, MID for new features, MINOR for fixes (from 0.1.0 on).
+Changes per version: [CHANGELOG.md](CHANGELOG.md).
+
 ## Contributing
 
 This repository is publicly readable but does not accept issues or pull requests.
