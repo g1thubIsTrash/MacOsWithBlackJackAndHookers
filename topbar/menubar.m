@@ -4,8 +4,8 @@
 // Default order (left to right):
 //   [hidden icons] [CPU/GPU]  │›  [RAM] [W]
 // Every item can be moved with ⌘-drag; its position is saved.
-// Everything left of the arrow “│›” is hidden by widening the arrow's item to 10,000 pt,
-// which pushes the icons off screen (see “Hiding”). Holding ⌘ shows them, to drag icons in.
+// Everything left of the arrow “│›” is hidden by widening an invisible 2 pt separator right next to
+// it to 10,000 pt, which pushes the icons off screen (see “Hiding”). Holding ⌘ shows them.
 //
 // Menus: power → battery + most energy-hungry apps, RAM → usage + most memory-hungry apps,
 // CPU/GPU → temperatures. Apps are measured while a menu is open; for the energy shares over
@@ -22,27 +22,8 @@
 
 static const CGFloat kCollapsedLength = 10000;
 static const CGFloat kHeight = 22;
-static const CGFloat kToggleWidth = 22; // “│›”
+static const CGFloat kToggleWidth = 22, kSeparatorWidth = 2; // arrow “│›”, invisible separator
 
-// Draws a template image in the menu bar's text color; clicks go through to the status button.
-@interface TBIconView : NSView
-@property(nonatomic, strong) NSImage *image;
-@end
-@implementation TBIconView
-- (void)setImage:(NSImage *)image {
-    _image = image;
-    self.needsDisplay = YES;
-}
-- (NSView *)hitTest:(NSPoint)p { return nil; }
-- (void)drawRect:(NSRect)r {
-    if (!_image) return;
-    NSRect f = NSMakeRect(NSWidth(self.bounds) - _image.size.width, round((NSHeight(self.bounds) - _image.size.height) / 2),
-                          _image.size.width, _image.size.height);
-    [_image drawInRect:f];
-    [NSColor.labelColor set];
-    NSRectFillUsingOperation(f, NSCompositingOperationSourceAtop);
-}
-@end
 static NSString *const kCollapsedKey = @"collapsed";
 // Settings (right-click on a menu bar icon). The dock reads its settings from the same
 // defaults; after a change it receives kDockSettingsNotification.
@@ -219,15 +200,15 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
 @end
 
 @interface TBController : NSObject <NSMenuDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
-@property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle;
+@property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle, *separator;
 @property BOOL collapsed;
 @end
 
 @implementation TBController {
     NSMenuItem *_energySection; // “App Energy · last 1 min”
-    TBIconView *_toggleIcon; // “│›” / “‹” at the right end of the toggle item
     id _flagsMonitor;
     BOOL _peeking;           // collapsed, shown while ⌘ is held
+    int _collapseTries;
     NSWindow *_advanced; // Advanced Settings window
     NSStackView *_advStack;                      // page being filled by section()/row()
     NSMutableArray<NSArray *> *_advPages;          // @[title, stack]
@@ -287,19 +268,13 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     self.ram = [self statsItem:@"tbx.ram" kind:TBMenuMemory bar:bar];
     self.toggle = [bar statusItemWithLength:kToggleWidth];
     self.toggle.autosaveName = @"tbx.toggle";
-    _toggleIcon = [TBIconView new];
-    _toggleIcon.translatesAutoresizingMaskIntoConstraints = NO;
-    NSStatusBarButton *tb = self.toggle.button;
-    [tb addSubview:_toggleIcon];
-    [NSLayoutConstraint activateConstraints:@[ // stays at the right end, however wide the item is
-        [_toggleIcon.trailingAnchor constraintEqualToAnchor:tb.trailingAnchor],
-        [_toggleIcon.centerYAnchor constraintEqualToAnchor:tb.centerYAnchor],
-        [_toggleIcon.widthAnchor constraintEqualToConstant:kToggleWidth],
-        [_toggleIcon.heightAnchor constraintEqualToConstant:kHeight],
-    ]];
+    // The separator always starts right next to the arrow (positions count from the right edge),
+    // so nothing stays between them; it is invisible, the arrow draws the bar.
+    id togglePos = [d objectForKey:@"NSStatusItem Preferred Position tbx.toggle"];
+    if (togglePos) [d setDouble:[togglePos doubleValue] + 1 forKey:@"NSStatusItem Preferred Position tbx.separator"];
+    self.separator = [bar statusItemWithLength:kSeparatorWidth];
+    self.separator.autosaveName = @"tbx.separator";
     self.cpuGpu = [self statsItem:@"tbx.cpugpu" kind:TBMenuTemps bar:bar];
-    [d removeObjectForKey:@"NSStatusItem Preferred Position tbx.separator"]; // before 0.1.0: own item
-    [d removeObjectForKey:@"NSStatusItem Visible tbx.separator"];
     [self applyVisibility];
 
     [self updateBar:_values];
@@ -310,7 +285,11 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     self.toggle.button.toolTip = @"Show/hide the icons left of here · Hold ⌘ to show them and ⌘-drag icons in · "
                                  @"Right-click: Settings";
 
-    [self applyCollapsed:[d boolForKey:kCollapsedKey]];
+    [self applyCollapsed:NO];
+    // Only once the items are placed can we check whether the separator is left of the arrow.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      [self applyCollapsed:[d boolForKey:kCollapsedKey]];
+    });
     // Holding ⌘ shows the hidden icons, so icons can be ⌘-dragged into (or out of) the hidden part.
     __weak TBController *weakSelf = self;
     _flagsMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
@@ -1049,11 +1028,12 @@ static NSString *keyName(NSEvent *e) {
         [menu addItem:headItem];
         [rows addObject:head];
         [menu addItem:NSMenuItem.separatorItem];
-        NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"Share of App Energy (CPU + GPU)"
+        NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"App Energy"
                                                                                     : @"Most Memory-Hungry Apps"];
         if (kind == TBMenuPower) _energySection = section;
         if (kind == TBMenuPower)
-            section.toolTip = @"Each app's share of the energy all apps use for CPU and GPU. Display, Wi-Fi, SSD and "
+            section.toolTip = @"Each app's share of the energy all apps use for CPU and GPU over the time shown "
+                              @"(Advanced Settings → Energy over). Display, Wi-Fi, SSD and "
                               @"memory belong to no app and aren't included.";
         [menu addItem:section];
         __weak TBController *weakSelf = self;
@@ -1138,8 +1118,8 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     TBProcSort sort = kind == TBMenuPower ? TBProcSortEnergy : TBProcSortMemory;
     BOOL waiting = !procs || (sort == TBProcSortEnergy && !procs.energyReady);
     if (kind == TBMenuPower)
-        _energySection.title = procs.energyReady ? [NSString stringWithFormat:@"App Energy · last %@ (CPU + GPU)", formatMinutes(procs.span)]
-                                                 : @"App Energy (CPU + GPU)";
+        _energySection.title = procs.energyReady ? [NSString stringWithFormat:@"App Energy · last %@", formatMinutes(procs.span)]
+                                                 : @"App Energy";
     NSArray<TBProc *> *top = waiting ? @[] : [procs top:sort count:topApps()];
     double apps = sort == TBProcSortEnergy ? procs.totalWatts : procs.totalMemory;
     for (NSUInteger i = 1; i < rows.count; i++) {
@@ -1223,8 +1203,8 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 }
 
 // ---------- Hiding ----------
-// One item “│›”: collapsed, it is 10,000 pt wide and pushes everything left of it off screen; the
-// arrow stays at its right end. One item, so nothing can end up between bar and arrow.
+// Collapsed, the invisible separator left of the arrow is 10,000 pt wide and pushes everything left
+// of it off screen. The arrow draws the bar “│›”, so the two look like one item.
 
 - (NSImage *)toggleImage:(BOOL)collapsed {
     NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightSemibold];
@@ -1232,16 +1212,23 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
                                   accessibilityDescription:@"Show/hide icons"] imageWithSymbolConfiguration:cfg];
     NSSize cs = chevron.size;
     NSImage *img = [NSImage imageWithSize:NSMakeSize(kToggleWidth, kHeight) flipped:NO drawingHandler:^BOOL(NSRect r) {
-      CGFloat x = kToggleWidth - cs.width - 3;
+      CGFloat x = kToggleWidth - cs.width - 5;
       [chevron drawInRect:NSMakeRect(x, round((kHeight - cs.height) / 2), cs.width, cs.height)];
-      if (!collapsed) { // the bar marks where the hidden part begins
+      if (!collapsed) { // the bar marks where the hidden part begins, right before the arrow
           [NSColor.blackColor setFill];
-          NSRectFill(NSMakeRect(x - 4, 3, 1, kHeight - 6));
+          NSRectFill(NSMakeRect(x - 4, 4, 1, kHeight - 8));
       }
       return YES;
     }];
     img.template = YES;
     return img;
+}
+
+// Safety check: if the separator is right of the arrow, the arrow itself would disappear.
+- (BOOL)separatorIsLeftOfToggle {
+    NSWindow *s = self.separator.button.window, *t = self.toggle.button.window;
+    if (!s || !t) return NO;
+    return NSMinX(s.frame) < NSMinX(t.frame);
 }
 
 - (void)applyCollapsed:(BOOL)collapsed {
@@ -1252,8 +1239,19 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 }
 
 - (void)showCollapsed:(BOOL)collapsed {
-    self.toggle.length = collapsed ? kCollapsedLength : kToggleWidth;
-    _toggleIcon.image = [self toggleImage:collapsed];
+    if (collapsed && ![self separatorIsLeftOfToggle]) {
+        // Not placed yet (app start) or the separator was dragged right of the arrow: show expanded,
+        // try again a few times without changing the setting.
+        collapsed = NO;
+        if (_collapseTries++ < 20)
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+              if (self.collapsed && !self->_peeking) [self showCollapsed:YES];
+            });
+    } else {
+        _collapseTries = 0;
+    }
+    self.separator.length = collapsed ? kCollapsedLength : kSeparatorWidth;
+    self.toggle.button.image = [self toggleImage:collapsed];
 }
 
 // ⌘ held while collapsed: show the hidden icons until ⌘ and the mouse are released.
@@ -1412,6 +1410,13 @@ int mb_shown(void) {
     return what;
 }
 
+void mb_record(void) {
+    int kind = gOpenKind;
+    if (kind == TBMenuMemory || kind == TBMenuPower) return; // mb_update measures
+    if (mb_shown() & TB_READ_POWER) procs_record(energyWindow()); // so the menu shows the whole window right away
+    else procs_reset();
+}
+
 // Runs on the measurement thread, right after tb_read: the per-app values and temperatures
 // for the open menu are measured here, in the same tick as the menu bar values.
 void mb_update(const char **bar, const char **lines, const tb_metrics *m) {
@@ -1422,15 +1427,9 @@ void mb_update(const char **bar, const char **lines, const tb_metrics *m) {
     ms.metrics = *m;
     ms.lines = l;
     int kind = gOpenKind;
-    double window = energyWindow();
     if (kind == TBMenuMemory || kind == TBMenuPower) {
-        ms.procs = procs_sample(window);
-    } else if (mb_shown() & TB_READ_POWER) {
-        procs_record(window); // energy history, so the menu shows the whole window right away
-    } else {
-        procs_reset();
-    }
-    if (kind == TBMenuTemps) {
+        ms.procs = procs_sample(energyWindow());
+    } else if (kind == TBMenuTemps) {
         tb_temps t;
         tb_read_temps(&t);
         ms.temps = t;

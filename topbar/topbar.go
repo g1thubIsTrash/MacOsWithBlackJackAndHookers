@@ -60,6 +60,7 @@ func refreshLoop() {
 			continue
 		}
 		C.tb_read(&m, what)
+		C.mb_record() // energy history every 30 s (no-op in between)
 		open := C.mb_menu_open() != 0
 		publish(m, what, C.mb_live_mode() != 0 || open, open)
 	}
