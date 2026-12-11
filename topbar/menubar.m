@@ -38,9 +38,16 @@ static NSString *const kDockVisibilityKey = @"dock.visibility"; // auto | always
 static NSString *const kDockThemeKey = @"dock.theme";       // default | terminal
 static NSString *const kDockSettingsNotification = @"local.topbar.dockSettingsChanged";
 static NSString *const kEnergyWindowKey = @"menu.energyWindow"; // s, default 60: energy shares over this time
+static const double kEnergyWindowMax = 3600; // 60 min
 static double energyWindow(void) {
     double v = [NSUserDefaults.standardUserDefaults doubleForKey:kEnergyWindowKey];
-    return v >= 30 ? MIN(v, 1800) : 60;
+    return v >= 30 ? MIN(v, kEnergyWindowMax) : 60;
+}
+// Time measured so far, while the energy history is shorter than the window: “40 s”, “1:05”.
+static NSString *formatSpan(double secs) {
+    long s = lround(secs);
+    if (s < 60) return [NSString stringWithFormat:@"%ld s", s];
+    return [NSString stringWithFormat:@"%ld:%02ld", s / 60, s % 60];
 }
 static NSString *formatMinutes(double secs) { // 30 s, 1 min, 1.5 min
     if (secs < 59.5) return [NSString stringWithFormat:@"%.0f s", secs];
@@ -290,16 +297,7 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     // showCollapsed waits until the items are placed (separator left of the arrow) before collapsing.
     self.collapsed = [d boolForKey:kCollapsedKey];
     [self showCollapsed:self.collapsed];
-    // Holding ⌘ shows the hidden icons, so icons can be ⌘-dragged into (or out of) the hidden part.
-    __weak TBController *weakSelf = self;
-    // Global: keys going to other apps; local: while this app is active (e.g. a settings window).
-    _flagsMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
-                                                           handler:^(NSEvent *e) { [weakSelf flagsChanged:e]; }];
-    _localFlagsMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
-                                                               handler:^NSEvent *(NSEvent *e) {
-                                                                 [weakSelf flagsChanged:e];
-                                                                 return e;
-                                                               }];
+    [self updateFlagsMonitor];
 }
 
 - (CGFloat)width:(NSString *)s font:(NSFont *)f {
@@ -395,7 +393,15 @@ static BOOL isRightClick(void) {
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *restart = [[NSMenuItem alloc] initWithTitle:@"Restart" action:@selector(restart) keyEquivalent:@""];
     restart.target = self;
-    restart.image = [NSImage imageWithSystemSymbolName:@"arrow.clockwise" accessibilityDescription:nil];
+    NSString *reason = mb_restart_reason();
+    if (reason) { // pending: orange icon, the reason below
+        NSImageSymbolConfiguration *orange = [NSImageSymbolConfiguration configurationWithHierarchicalColor:NSColor.systemOrangeColor];
+        restart.image = [[NSImage imageWithSystemSymbolName:@"arrow.clockwise.circle.fill" accessibilityDescription:@"Restart needed"]
+            imageWithSymbolConfiguration:orange];
+        restart.subtitle = [reason stringByAppendingString:@" – restart to apply"];
+    } else {
+        restart.image = [NSImage imageWithSystemSymbolName:@"arrow.clockwise" accessibilityDescription:nil];
+    }
     [menu addItem:restart];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
@@ -476,8 +482,9 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     row(@"⌘ shows hidden", [self switchFor:kPeekKey action:@selector(peekSwitched:) tag:0],
         @"Collapsed menu bar: holding ⌘ shows the hidden icons, so you can ⌘-drag icons in and out of the hidden part");
     row(@"Energy over", [self energyWindowControl],
-        @"The energy menu shows each app's share of the energy over this time, in half minutes (30 s – 30 min). "
-        @"The app keeps the counters every 10 s, so the menu shows the whole time right away. Default: 1 min");
+        @"The energy menu shows each app's share of the energy over this time, in half minutes (0.5 – 60 min): type "
+        @"a value (1.5 or 1:30) or use the arrows. The app keeps the counters as it goes, so the menu shows the "
+        @"whole time right away. Default: 1 min");
 
     if (module_enabled(kModuleDockKey)) {
         section(@"Dock");
@@ -632,34 +639,78 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     [_advStack setCustomSpacing:14 afterView:t];
 }
 
-// Number of apps in the RAM and energy menus: field + stepper (3–20).
+// Energy window: minutes typed freely (rounded to half minutes) or stepped by half minutes.
 - (NSView *)energyWindowControl {
-    NSTextField *field = [NSTextField labelWithString:formatMinutes(energyWindow())];
-    field.font = [NSFont monospacedDigitSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
+    NSTextField *field = [NSTextField textFieldWithString:[NSString stringWithFormat:@"%g", energyWindow() / 60]];
+    field.alignment = NSTextAlignmentRight;
+    field.target = self;
+    field.action = @selector(energyWindowTyped:);
+    field.toolTip = @"Minutes, e.g. 1.5 or 1:30 (0.5 – 60)";
+    [field.widthAnchor constraintEqualToConstant:56].active = YES;
     NSStepper *st = [NSStepper new];
     st.minValue = 30;
-    st.maxValue = 1800;
+    st.maxValue = kEnergyWindowMax;
     st.increment = 30;
     st.doubleValue = energyWindow();
     st.valueWraps = NO;
     st.target = self;
     st.action = @selector(energyWindowStepped:);
     objc_setAssociatedObject(st, "field", field, OBJC_ASSOCIATION_ASSIGN);
-    NSStackView *box = [NSStackView stackViewWithViews:@[ field, st ]];
-    box.spacing = 6;
+    objc_setAssociatedObject(field, "stepper", st, OBJC_ASSOCIATION_ASSIGN);
+    NSStackView *box = [NSStackView stackViewWithViews:@[ field, st, [NSTextField labelWithString:@"min"] ]];
+    box.spacing = 4;
     return box;
+}
+
+// “2”, “1.5”, “1,5” = minutes, “1:30” = minutes:seconds; rounded to half minutes, 0.5 – 60.
+- (void)energyWindowTyped:(NSTextField *)sender {
+    NSString *t = [sender.stringValue stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    t = [t stringByReplacingOccurrencesOfString:@"," withString:@"."];
+    double secs;
+    NSArray *parts = [t componentsSeparatedByString:@":"];
+    if (parts.count == 2) secs = [parts[0] doubleValue] * 60 + [parts[1] doubleValue];
+    else secs = t.doubleValue * 60;
+    if (!(secs > 0)) secs = energyWindow(); // nonsense: keep the old value
+    secs = MIN(kEnergyWindowMax, MAX(30, round(secs / 30) * 30));
+    NSStepper *st = objc_getAssociatedObject(sender, "stepper");
+    st.doubleValue = secs;
+    [self energyWindowStepped:st];
 }
 
 - (void)energyWindowStepped:(NSStepper *)sender {
     [NSUserDefaults.standardUserDefaults setDouble:sender.doubleValue forKey:kEnergyWindowKey];
     NSTextField *field = objc_getAssociatedObject(sender, "field");
-    field.stringValue = formatMinutes(sender.doubleValue);
+    field.stringValue = [NSString stringWithFormat:@"%g", sender.doubleValue / 60];
     [self updateValuesText];
 }
 
 - (void)peekSwitched:(NSSwitch *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:kPeekKey];
     [self updateToggleTip];
+    [self updateFlagsMonitor];
+}
+
+// Holding ⌘ shows the hidden icons, so icons can be ⌘-dragged into (or out of) the hidden part.
+// Watches the modifier keys only while that is turned on. Global: keys going to other apps;
+// local: while this app is active (e.g. a settings window).
+- (void)updateFlagsMonitor {
+    BOOL want = [NSUserDefaults.standardUserDefaults boolForKey:kPeekKey];
+    if (want == (_flagsMonitor != nil)) return;
+    if (!want) {
+        [NSEvent removeMonitor:_flagsMonitor];
+        [NSEvent removeMonitor:_localFlagsMonitor];
+        _flagsMonitor = _localFlagsMonitor = nil;
+        if (_peeking) [self endPeek];
+        return;
+    }
+    __weak TBController *weakSelf = self;
+    _flagsMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
+                                                           handler:^(NSEvent *e) { [weakSelf flagsChanged:e]; }];
+    _localFlagsMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
+                                                               handler:^NSEvent *(NSEvent *e) {
+                                                                 [weakSelf flagsChanged:e];
+                                                                 return e;
+                                                               }];
 }
 
 - (void)updateToggleTip {
@@ -717,13 +768,16 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     p(@"For every running program, macOS keeps a meter of how much energy its work on the processor has used – "
       @"like an electricity meter per program. For the graphics chip it only measures the total, plus how long "
       @"each program used the chip; the app divides the graphics energy by that time.");
-    p([NSString stringWithFormat:@"Every 10 seconds the app notes all meter readings. When you open the menu, it "
+    double step = procs_history_step(energyWindow());
+    NSString *every = step <= 10 ? @"10 seconds" : formatMinutes(step);
+    p([NSString stringWithFormat:@"Every %@ the app notes all meter readings. When you open the menu, it "
                                  @"compares the readings now with those from %@ ago: what an app used in between, "
                                  @"divided by what all apps used together, is its share. The shares (with "
-                                 @"“Other apps”) add up to 100 %%.", window]);
-    p([NSString stringWithFormat:@"The time is %@ (Energy over), give or take 5 seconds. Right after the app "
-                                 @"starts there are fewer readings – the title then shows the time measured so far, "
-                                 @"e.g. “last 40 s”.", window]);
+                                 @"“Other apps”) add up to 100 %%.", every, window]);
+    p([NSString stringWithFormat:@"The time is %@ (Energy over), give or take %@. Right after the app "
+                                 @"starts there are fewer readings – the title then counts up the time measured so "
+                                 @"far (“last 40 s”, “last 1:10”) until the whole %@ is there.",
+                                 window, formatSpan(step / 2), window]);
     p(@"Only processor and graphics chip count. Display, Wi-Fi, SSD and memory belong to no app, so the shares are "
       @"not shares of the watts in the menu bar.");
     p(@"Helpers that belong to an app (web content, background parts) are added to that app. Programs that ended "
@@ -1242,7 +1296,8 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     TBProcSort sort = kind == TBMenuPower ? TBProcSortEnergy : TBProcSortMemory;
     BOOL waiting = !procs || (sort == TBProcSortEnergy && !procs.energyReady);
     if (kind == TBMenuPower)
-        _energySection.title = procs.energyReady ? [NSString stringWithFormat:@"App Energy · last %@", formatMinutes(procs.span)]
+        _energySection.title = procs.energyReady && procs.span < energyWindow() - 0.5
+                                   ? [NSString stringWithFormat:@"App Energy · last %@", formatSpan(procs.span)]
                                                  : [NSString stringWithFormat:@"App Energy · last %@", formatMinutes(energyWindow())];
     NSArray<TBProc *> *top = waiting ? @[] : [procs top:sort count:topApps()];
     double apps = sort == TBProcSortEnergy ? procs.totalWatts : procs.totalMemory;
@@ -1381,7 +1436,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 // ⌘ held while collapsed: show the hidden icons until ⌘ and the mouse are released.
 - (void)flagsChanged:(NSEvent *)e {
     BOOL cmd = (e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask) == NSEventModifierFlagCommand;
-    if (cmd && self.collapsed && !_peeking && [NSUserDefaults.standardUserDefaults boolForKey:kPeekKey]) {
+    if (cmd && self.collapsed && !_peeking) {
         _peeking = YES;
         [self showCollapsed:NO];
     } else if (!cmd && _peeking) {

@@ -93,8 +93,10 @@ typedef struct {
 - (void)dealloc { free(samples); }
 @end
 
-static NSMutableArray<TBSnap *> *history; // oldest first, every kHistoryStep
-static const double kHistoryStep = 10;    // s
+static NSMutableArray<TBSnap *> *history; // oldest first, every historyStep()
+// Every 10 s; for long windows at most 60 snapshots (60 min: every minute), so the history stays
+// small – the baseline is then up to half a step off, under 1 % of the window.
+double procs_history_step(double window) { return MAX(10, window / 60); }
 static NSMutableDictionary<NSString *, NSImage *> *iconCache;
 
 // ---------- GPU ----------
@@ -234,17 +236,17 @@ static TBSnap *takeSnap(BOOL withFootprint) {
     return snap;
 }
 
-// Keeps a snapshot every kHistoryStep, as far back as the longest window.
+// Keeps a snapshot every historyStep, as far back as the longest window.
 static void remember(TBSnap *snap, double window) {
     if (!snap) return;
     if (!history) history = [NSMutableArray array];
-    if (history.count && (snap->time - history.lastObject->time) / 1e9 < kHistoryStep - 1) return;
+    if (history.count && (snap->time - history.lastObject->time) / 1e9 < procs_history_step(window) - 1) return;
     [history addObject:snap];
     while (history.count > 1 && (snap->time - history[1]->time) / 1e9 >= window) [history removeObjectAtIndex:0];
 }
 
 void procs_record(double window) {
-    if (history.count && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - history.lastObject->time) / 1e9 < kHistoryStep - 1)
+    if (history.count && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - history.lastObject->time) / 1e9 < procs_history_step(window) - 1)
         return;
     remember(takeSnap(NO), window);
 }
@@ -298,7 +300,7 @@ TBProcSample *procs_sample(double window) {
     cur.footprint = nil; // not needed in the history
     remember(cur, window);
     // Once the history reaches back the whole window, the menu says “last 1 min” – the baseline
-    // closest to it is up to kHistoryStep/2 off, which isn't worth a jumping title.
+    // closest to it is up to half a history step off, which isn't worth a jumping title.
     BOOL full = history.count && (cur->time - history.firstObject->time) / 1e9 >= window - 1;
     return [[TBProcSample alloc] initWithGroups:byApp.allValues energyReady:seconds > 0 span:full ? window : seconds];
 }

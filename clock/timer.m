@@ -298,8 +298,9 @@ static NSString *const kSavedPosKey = @"clock.timerItemPosition"; // own copy: m
     _item.button.toolTip = @"Timers & alarms · Right-click: Settings";
 }
 
-// Countdown of the next timer (with its name), an alarm clock while alarms are set. Without the
-// calendar the item is the only way in and stays visible; otherwise only while something is set.
+// Countdown of the next timer (with its name), an alarm clock while alarms are set. Otherwise
+// (nothing set) a timer symbol to start one – if turned on in Advanced Settings, and always
+// without the calendar, where the item is the only way in.
 - (void)updateBar {
     TMItem *timer = nil;
     BOOL alarm = NO;
@@ -307,7 +308,8 @@ static NSString *const kSavedPosKey = @"clock.timerItemPosition"; // own copy: m
         if (it.kind == TMTimer && !timer) timer = it;
         alarm |= it.kind == TMAlarm;
     }
-    BOOL show = timer || alarm || !module_enabled(kModuleCalendarKey);
+    BOOL show = timer || alarm || !module_enabled(kModuleCalendarKey) ||
+                [NSUserDefaults.standardUserDefaults boolForKey:kTimerIconKey];
     [self showItem:show];
     if (!show) return;
     static NSFont *font, *mono;
@@ -913,6 +915,17 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     keys.preferredMaxLayoutWidth = 270;
     [keys.widthAnchor constraintEqualToConstant:270].active = YES;
     row(@"Play/pause key", keys, nil);
+    NSSwitch *icon = [NSSwitch new];
+    icon.controlSize = NSControlSizeSmall;
+    BOOL calendar = module_enabled(kModuleCalendarKey);
+    icon.state = !calendar || [NSUserDefaults.standardUserDefaults boolForKey:kTimerIconKey] ? NSControlStateValueOn : NSControlStateValueOff;
+    icon.enabled = calendar; // without the calendar it's the only way in
+    icon.target = self;
+    icon.action = @selector(iconSwitched:);
+    row(@"Menu bar icon", icon,
+        calendar ? @"Always show the timer symbol in the menu bar – click it to start a timer or an alarm. Off: it only "
+                   @"shows while a timer or alarm is set; start them from the calendar menu"
+                 : @"Without the calendar module the timer symbol is always shown – it's the only way to start a timer");
     row(@"Shortcut", mb_hotkey_control(kHotKeyKey), @"Opens a window to start a timer or an alarm. Default: none");
     row(@"Timer presets (min)", pf,
         @"Quick timer buttons in the clock menu: minutes separated by ; (up to 8). 0.5 = 30 seconds, 90 = 1.5 hours. "
@@ -929,6 +942,11 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 
 - (void)snoozeChosen:(NSPopUpButton *)p {
     [NSUserDefaults.standardUserDefaults setDouble:[p.selectedItem.representedObject doubleValue] forKey:kSnoozeKey];
+}
+
+- (void)iconSwitched:(NSSwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.state == NSControlStateValueOn forKey:kTimerIconKey];
+    [self updateBar];
 }
 
 - (void)leadTyped:(NSTextField *)f { [self setLeadMs:f.integerValue]; }
@@ -1073,3 +1091,4 @@ void timer_add_menu_items(NSMenu *menu) { [tm addMenuItems:menu]; }
 void timer_menu_closed(void) { [tm menuClosed]; }
 NSMenu *timer_list_menu(void) { return [tm listMenu]; }
 void timer_add_settings(SettingsSection section, SettingsRow row) { [tm addSettings:section row:row]; }
+void timer_update_bar(void) { [tm updateBar]; }

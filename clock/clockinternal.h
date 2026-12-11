@@ -3,7 +3,15 @@
 #import <Cocoa/Cocoa.h>
 #import "../macapp/modules.h"
 
+static NSString *const kTimerIconKey = @"clock.timerIcon";              // timer item always in the menu bar
+static NSString *const kTimersInCalendarKey = @"clock.timersInCalendar"; // timer section in the calendar menu
+static inline BOOL timersInCalendar(void) {
+    id v = [NSUserDefaults.standardUserDefaults objectForKey:kTimersInCalendarKey];
+    return v ? [v boolValue] : YES;
+}
+
 // timer.m
+void timer_update_bar(void); // after kTimerIconKey / kTimersInCalendarKey changed
 void timer_init(void);
 void timer_add_menu_items(NSMenu *menu); // date menu: quick timers, new timer/alarm
 void timer_menu_closed(void);

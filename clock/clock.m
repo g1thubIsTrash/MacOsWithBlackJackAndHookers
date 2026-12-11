@@ -946,6 +946,15 @@ static CKSubsPanel *openSubsPanel;
 
 - (void)didWake { calSync(0); }
 
+- (void)timersSwitched:(NSSwitch *)sw {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL on = sw.state == NSControlStateValueOn;
+    [d setBool:on forKey:kTimersInCalendarKey];
+    if (!on) [d setBool:YES forKey:kTimerIconKey]; // keep a way to start timers
+    timer_update_bar();
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil]; // shows the icon switch on
+}
+
 - (void)colorChosen:(NSColorWell *)w {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSMutableDictionary *m = [[d dictionaryForKey:kCalColorsKey] mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -1045,7 +1054,7 @@ static CKSubsPanel *openSubsPanel;
             [menu addItem:err];
         }
     }
-    if (_timer) {
+    if (_timer && (!_calendar || timersInCalendar())) {
         if (_calendar) [menu addItem:NSMenuItem.separatorItem];
         timer_add_menu_items(menu);
     }
@@ -1219,6 +1228,16 @@ void clock_add_settings(SettingsSection section, SettingsRow row) {
         row(@"Subscriptions",
             settingsButton(n ? [NSString stringWithFormat:@"%lu – Edit…", (unsigned long)n] : @"Add…", @selector(subscriptions)),
             @"Read-only calendars from a URL, e.g. public holidays");
+        if (module_enabled(kModuleTimerKey)) {
+            NSSwitch *sw = [NSSwitch new];
+            sw.controlSize = NSControlSizeSmall;
+            sw.state = timersInCalendar() ? NSControlStateValueOn : NSControlStateValueOff;
+            sw.target = controller;
+            sw.action = @selector(timersSwitched:);
+            row(@"Timer & Alarm", sw,
+                @"Quick timers and “New Alarm” in the calendar menu. Turning this off turns on the timer symbol "
+                @"in the menu bar (Timer & Alarm → Menu bar icon), so timers can still be started");
+        }
 
         // Colors per calendar (main account and subscriptions).
         int cn = 0;

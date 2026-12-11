@@ -5,6 +5,12 @@
 #import <UserNotifications/UserNotifications.h>
 
 static NSDictionary<NSString *, NSNumber *> *atLaunch; // module settings as read at launch
+static NSDate *binaryAtLaunch;                          // modification date of the executable at launch
+
+static NSDate *binaryDate(void) {
+    NSDictionary *a = [NSFileManager.defaultManager attributesOfItemAtPath:NSBundle.mainBundle.executablePath error:nil];
+    return a.fileModificationDate;
+}
 
 // ---------- Notifications ----------
 
@@ -87,11 +93,21 @@ void app_init(void) {
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
     for (NSString *k in @[ kModuleDockKey, kModuleCalendarKey, kModuleTimerKey, kModuleNotesKey ]) m[k] = @([d boolForKey:k]);
     atLaunch = m;
+    binaryAtLaunch = binaryDate();
 }
 
 void app_run(void) { [NSApp run]; }
 
 BOOL module_enabled(NSString *key) { return atLaunch[key].boolValue; }
+
+NSString *mb_restart_reason(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    for (NSString *k in atLaunch)
+        if ([d boolForKey:k] != atLaunch[k].boolValue) return @"Modules were turned on or off";
+    NSDate *now = binaryDate();
+    if (binaryAtLaunch && now && ![now isEqualToDate:binaryAtLaunch]) return @"A new version is installed";
+    return nil;
+}
 
 // Restart: a shell waits until this process has quit, then opens the app again.
 void mb_restart(void) {

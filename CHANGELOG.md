@@ -19,19 +19,25 @@ for new features).
   play/pause key goes back to other players after ringing. Notifications of notes and alarm go through one shared handler.
 - No more ringing with the lid closed – macOS allows no sound there. The helper no longer disables
   sleep (protocol 4, the “hold” command is gone); the install text explains both limits.
+- Optional timer symbol in the menu bar (Advanced Settings → Timer & Alarm → Menu bar icon) to start
+  timers and alarms without the calendar menu; the timer section of the calendar menu can be turned
+  off (Advanced Settings → Calendar → Timer & Alarm, which turns the symbol on).
 - The timer item keeps the position it was dragged to, also after it was hidden; the first time it
   appears next to the date.
 
 **Menu bar and dock**
 - Energy menu: each app's share over the last x minutes (Advanced Settings → Menu Bar → Energy over,
-  30 s – 30 min in half minutes, default 1 min). The app keeps the energy counters every 10 s, so the
+  0.5 – 60 min, typed or in half-minute steps, default 1 min). The app keeps the energy counters every
+  10 s (long windows: 60 readings in all), so the
   menu shows the whole time right away instead of jumpy values from the last seconds.
-  Right after launch the title shows the time measured so far (“last 40 s”), from then on “last 1 min”.
+  Right after launch the title counts up the time measured so far (“last 40 s”, “last 1:10”), from
+  then on it stays at “last 1 min”.
 - Hiding icons: bar and arrow look like one item “│›” (an invisible separator placed right next to the
   arrow at every launch) – nothing can end up between them. Holding ⌘ shows
   the hidden icons, so icons can be ⌘-dragged into the hidden part also while it is collapsed.
   CPU/GPU starts in the hidden part on a new install. Showing them with ⌘ can be turned off (Advanced Settings → Menu Bar).
-- Settings menu: Restart above Quit.
+- Settings menu: Restart above Quit; orange with the reason when a restart is needed (modules turned
+  on or off, a new version installed). The ⌘ watch only runs while that option is on.
 - Advanced Settings → About the Values: how exact the values are and how the energy shares are
   calculated, in plain words; it follows the current settings.
 - Dock: Settings → Dock → Show “Always” keeps the dock visible on every screen all the time; “Auto”

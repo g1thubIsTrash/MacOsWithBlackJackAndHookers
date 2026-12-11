@@ -26,6 +26,7 @@ typedef NS_ENUM(NSInteger, TBProcSort) { TBProcSortEnergy, TBProcSortMemory };
 
 // New measurement; energy = average over the last `window` seconds (or since the oldest snapshot).
 TBProcSample *procs_sample(double window);
+double procs_history_step(double window); // seconds between snapshots for that window
 void procs_record(double window); // keeps a snapshot every 10 s for the window (cheap; no-op in between)
 void procs_reset(void);           // discard the history (power display hidden)
 void procs_quit(pid_t pid);                               // quit the app (gracefully; SIGTERM for processes without an app)

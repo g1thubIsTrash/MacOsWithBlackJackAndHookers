@@ -136,6 +136,8 @@ in the menu), the Mac wakes up shortly before the deadline (default 2000 ms, Adv
 and rings on time. With the lid closed nothing rings – macOS doesn't allow sound there. While it
 rings, the play/pause key (F8) stops it – on the lock screen it snoozes it (5 minutes, adjustable in Advanced Settings and per timer/alarm; stopping
 needs a login there). The quick timer buttons can be changed under Advanced Settings → Timer presets.
+Without the calendar – or with its timer section turned off – the timer symbol in the menu bar starts
+timers and alarms (Advanced Settings → Timer & Alarm → Menu bar icon).
 
 <p>
 <img src="docs/images/timer-menu.png" alt="Timer menu with a running timer" width="270">
