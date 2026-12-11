@@ -24,6 +24,7 @@ cat > "$APP.app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSUIElement</key><true/>
+  <key>NSUserNotificationAlertStyle</key><string>alert</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>
 EOF

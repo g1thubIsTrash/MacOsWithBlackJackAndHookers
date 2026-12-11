@@ -27,6 +27,14 @@
 
 static NSString *const kWakeLeadKey = @"clock.wakeLead"; // seconds before the deadline, default 2
 static NSString *const kPresetsKey = @"clock.presets";   // quick timers in minutes
+static NSString *const kSnoozeKey = @"clock.snooze";     // snooze length in minutes, default 5
+
+static double defaultSnooze(void) {
+    double v = [NSUserDefaults.standardUserDefaults doubleForKey:kSnoozeKey];
+    return v > 0 ? v : 5;
+}
+
+static NSArray<NSNumber *> *snoozeChoices(void) { return @[ @1, @2, @3, @5, @10, @15, @20, @30, @60 ]; }
 
 static NSTimeInterval wakeLead(void) {
     id v = [NSUserDefaults.standardUserDefaults objectForKey:kWakeLeadKey];
@@ -73,7 +81,7 @@ static NSString *const kHelperWhy =
     @"Please note:\n"
     @"• With the lid closed, nothing rings – macOS doesn't allow sound there.\n"
     @"• To stop a ringing alarm on the lock screen you have to log in – the play/pause key (F8) "
-    @"snoozes it there for 5 minutes. When unlocked, F8 stops it.\n\n"
+    @"snoozes it there (5 minutes, adjustable). When unlocked, F8 stops it.\n\n"
     @"Without the helper, the app only keeps the Mac from falling asleep by itself while a timer runs.";
 
 @interface TMItem : NSObject
@@ -81,8 +89,10 @@ static NSString *const kHelperWhy =
 @property(strong) NSDate *fire;
 @property TMKind kind;
 @property NSTimeInterval duration; // timer: total length
+@property double snooze;           // minutes; 0 = the default from Advanced Settings
 @end
 @implementation TMItem
+- (double)snoozeMinutes { return self.snooze > 0 ? self.snooze : defaultSnooze(); }
 @end
 
 @interface TMController : NSObject <NSWindowDelegate, NSMenuDelegate>
@@ -123,6 +133,8 @@ static NSString *formatDuration(NSTimeInterval s) {
     NSPanel *_ringPanel;
     NSTextField *_ringText;
     NSMutableArray<TMItem *> *_ringing;
+    NSButton *_ringSnooze;
+    NSPopUpButton *_editSnooze;
     NSTimer *_ringTimer;
     NSDate *_ringSince;
     // open menu
@@ -149,6 +161,7 @@ static NSString *formatDuration(NSTimeInterval s) {
             it.fire = d[@"fire"];
             it.kind = [d[@"kind"] integerValue];
             it.duration = [d[@"duration"] doubleValue];
+            it.snooze = [d[@"snooze"] doubleValue];
             if (it.ident && it.fire) [_items addObject:it];
         }
         __weak TMController *weakSelf = self;
@@ -175,7 +188,8 @@ static NSString *formatDuration(NSTimeInterval s) {
 - (void)save {
     NSMutableArray *a = [NSMutableArray array];
     for (TMItem *it in _items)
-        [a addObject:@{@"id" : it.ident, @"label" : it.label ?: @"", @"fire" : it.fire, @"kind" : @(it.kind), @"duration" : @(it.duration)}];
+        [a addObject:@{@"id" : it.ident, @"label" : it.label ?: @"", @"fire" : it.fire, @"kind" : @(it.kind), @"duration" : @(it.duration),
+                        @"snooze" : @(it.snooze)}];
     [NSUserDefaults.standardUserDefaults setObject:a forKey:kItemsKey];
 }
 
@@ -489,10 +503,11 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         NSButton *stop = [NSButton buttonWithTitle:@"Stop" target:self action:@selector(stopRinging)];
         stop.frame = NSMakeRect(360 - 16 - 120, 16, 120, 32);
         [v addSubview:stop];
-        NSButton *snooze = [NSButton buttonWithTitle:@"Snooze 5 min" target:self action:@selector(snooze)];
-        snooze.frame = NSMakeRect(16, 16, 130, 32);
-        [v addSubview:snooze];
+        _ringSnooze = [NSButton buttonWithTitle:@"Snooze" target:self action:@selector(snooze)];
+        _ringSnooze.frame = NSMakeRect(16, 16, 130, 32);
+        [v addSubview:_ringSnooze];
     }
+    _ringSnooze.title = [self snoozeTitle];
     NSMutableArray *lines = [NSMutableArray array];
     for (TMItem *it in _ringing) {
         NSString *what = it.kind == TMTimer ? [NSString stringWithFormat:@"⏱ Timer %@", formatDuration(it.duration)]
@@ -535,18 +550,20 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
       mb_notifications_route(@"alarm.", ^(NSString *ident, NSString *action, NSDictionary *info) {
         [weakSelf notificationAction:action];
       });
-      UNNotificationAction *snooze = [UNNotificationAction actionWithIdentifier:@"snooze" title:@"Snooze 5 min" options:0];
-      UNNotificationAction *stop = [UNNotificationAction actionWithIdentifier:@"stop" title:@"Stop" options:0];
-      [center setNotificationCategories:[NSSet setWithObject:[UNNotificationCategory categoryWithIdentifier:@"alarm"
-                                                                                                    actions:@[ snooze, stop ]
-                                                                                          intentIdentifiers:@[]
-                                                                                                    options:UNNotificationCategoryOptionCustomDismissAction]]];
     });
+    // Buttons: with the alert style (Info.plist default, System Settings → Notifications) they show
+    // on the notification; with banners only on hover.
+    UNNotificationAction *snooze = [UNNotificationAction actionWithIdentifier:@"snooze" title:[self snoozeTitle] options:0];
+    UNNotificationAction *stop = [UNNotificationAction actionWithIdentifier:@"stop" title:@"Stop" options:0];
+    [center setNotificationCategories:[NSSet setWithObject:[UNNotificationCategory categoryWithIdentifier:@"alarm"
+                                                                                                  actions:@[ stop, snooze ]
+                                                                                        intentIdentifiers:@[]
+                                                                                                  options:UNNotificationCategoryOptionCustomDismissAction]]];
     NSMutableArray *names = [NSMutableArray array];
     for (TMItem *it in _ringing) [names addObject:it.label.length ? it.label : (it.kind == TMAlarm ? @"Alarm" : @"Timer")];
     UNMutableNotificationContent *c = [UNMutableNotificationContent new];
     c.title = [names componentsJoinedByString:@", "];
-    c.body = @"Ringing – Snooze, or Stop (on the lock screen also F8 snoozes).";
+    c.body = @"'Pause' to stop (if the Mac is locked, this will snooze)";
     c.categoryIdentifier = @"alarm";
     c.interruptionLevel = UNNotificationInterruptionLevelTimeSensitive;
     UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:kAlarmNote content:c trigger:nil];
@@ -604,7 +621,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
                                                                       requestHandler:^NSImage *(CGSize size) { return art; }];
         np.nowPlayingInfo = @{
             MPMediaItemPropertyTitle : title,
-            MPMediaItemPropertyArtist : @"Play/pause: snooze 5 min (locked) · stop (unlocked)",
+            MPMediaItemPropertyArtist : @"'Pause' to stop (if the Mac is locked, this will snooze)",
             MPMediaItemPropertyAlbumTitle : @"Timer & Alarm",
             MPMediaItemPropertyArtwork : artwork,
             MPMediaItemPropertyPlaybackDuration : @(kRingMax),
@@ -632,13 +649,22 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     return MPRemoteCommandHandlerStatusSuccess;
 }
 
+// "Snooze 5 min"; just "Snooze" if the ringing items snooze for different lengths.
+- (NSString *)snoozeTitle {
+    NSMutableSet *mins = [NSMutableSet set];
+    for (TMItem *it in _ringing) [mins addObject:@([it snoozeMinutes])];
+    if (mins.count != 1) return @"Snooze";
+    return [NSString stringWithFormat:@"Snooze %@", formatDuration([[mins anyObject] doubleValue] * 60)];
+}
+
 - (void)snooze {
     for (TMItem *r in _ringing) {
         TMItem *it = [TMItem new];
         it.kind = r.kind;
         it.label = r.label;
-        it.duration = 300;
-        it.fire = [NSDate dateWithTimeIntervalSinceNow:300];
+        it.snooze = r.snooze;
+        it.duration = [r snoozeMinutes] * 60;
+        it.fire = [NSDate dateWithTimeIntervalSinceNow:it.duration];
         if (it.kind == TMAlarm) it.kind = TMTimer; // snoozed alarm counts down like a timer
         [self add:it];
     }
@@ -834,6 +860,16 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     pf.target = self;
     pf.action = @selector(presetsTyped:);
     [pf.widthAnchor constraintEqualToConstant:220].active = YES;
+    NSPopUpButton *sn = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    for (NSNumber *m in snoozeChoices()) {
+        [sn addItemWithTitle:formatDuration(m.doubleValue * 60)];
+        sn.lastItem.representedObject = m;
+        if (m.doubleValue == defaultSnooze()) [sn selectItem:sn.lastItem];
+    }
+    sn.target = self;
+    sn.action = @selector(snoozeChosen:);
+    row(@"Snooze", sn, @"How long Snooze (button, notification, play/pause on the lock screen) postpones the ringing. "
+                       @"Can be set per timer or alarm when creating it. Default: 5 min");
     row(@"Shortcut", mb_hotkey_control(kHotKeyKey), @"Opens a window to start a timer or an alarm. Default: none");
     row(@"Timer presets (min)", pf,
         @"Quick timer buttons in the clock menu: minutes separated by ; (up to 8). 0.5 = 30 seconds, 90 = 1.5 hours. "
@@ -846,6 +882,10 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     _leadStepper.integerValue = v;
     [NSUserDefaults.standardUserDefaults setDouble:v / 1000.0 forKey:kWakeLeadKey];
     [self scheduleWakes];
+}
+
+- (void)snoozeChosen:(NSPopUpButton *)p {
+    [NSUserDefaults.standardUserDefaults setDouble:[p.selectedItem.representedObject doubleValue] forKey:kSnoozeKey];
 }
 
 - (void)leadTyped:(NSTextField *)f { [self setLeadMs:f.integerValue]; }
@@ -878,7 +918,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         [_editPanel makeKeyAndOrderFront:nil];
         return;
     }
-    _editPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 300, 176)
+    _editPanel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 300, 210)
                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
@@ -894,26 +934,39 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
                                                               action:@selector(configurePicker)];
     _editKindSwitch.selectedSegment = kind;
     [_editKindSwitch sizeToFit];
-    _editKindSwitch.frame = NSMakeRect((300 - 160) / 2, 136, 160, _editKindSwitch.frame.size.height);
+    _editKindSwitch.frame = NSMakeRect((300 - 160) / 2, 170, 160, _editKindSwitch.frame.size.height);
     [_editKindSwitch setWidth:76 forSegment:0];
     [_editKindSwitch setWidth:76 forSegment:1];
     [v addSubview:_editKindSwitch];
     _editPickerLabel = [NSTextField labelWithString:@""];
     _editPickerLabel.alignment = NSTextAlignmentRight;
-    _editPickerLabel.frame = NSMakeRect(10, 96, 80, 22);
+    _editPickerLabel.frame = NSMakeRect(10, 130, 80, 22);
     [v addSubview:_editPickerLabel];
-    _editPicker = [[NSDatePicker alloc] initWithFrame:NSMakeRect(98, 96, 120, 22)];
+    _editPicker = [[NSDatePicker alloc] initWithFrame:NSMakeRect(98, 130, 120, 22)];
     _editPicker.datePickerStyle = NSDatePickerStyleTextFieldAndStepper;
     _editPicker.locale = [NSLocale localeWithLocaleIdentifier:@"en_GB"]; // 24 h
     [v addSubview:_editPicker];
     NSTextField *l2 = [NSTextField labelWithString:@"Name:"];
     l2.alignment = NSTextAlignmentRight;
-    l2.frame = NSMakeRect(10, 62, 80, 22);
+    l2.frame = NSMakeRect(10, 96, 80, 22);
     [v addSubview:l2];
     _editLabel = [NSTextField textFieldWithString:@""];
     _editLabel.placeholderString = @"optional";
-    _editLabel.frame = NSMakeRect(98, 62, 186, 22);
+    _editLabel.frame = NSMakeRect(98, 96, 186, 22);
     [v addSubview:_editLabel];
+    NSTextField *l3 = [NSTextField labelWithString:@"Snooze:"];
+    l3.alignment = NSTextAlignmentRight;
+    l3.frame = NSMakeRect(10, 60, 80, 22);
+    [v addSubview:l3];
+    _editSnooze = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(95, 56, 160, 26) pullsDown:NO];
+    [_editSnooze addItemWithTitle:[NSString stringWithFormat:@"Default (%@)", formatDuration(defaultSnooze() * 60)]];
+    _editSnooze.lastItem.representedObject = @0;
+    [_editSnooze.menu addItem:NSMenuItem.separatorItem];
+    for (NSNumber *m in snoozeChoices()) {
+        [_editSnooze addItemWithTitle:formatDuration(m.doubleValue * 60)];
+        _editSnooze.lastItem.representedObject = m;
+    }
+    [v addSubview:_editSnooze];
     NSButton *ok = [NSButton buttonWithTitle:@"Start" target:self action:@selector(editDone)];
     ok.keyEquivalent = @"\r";
     ok.frame = NSMakeRect(300 - 16 - 90, 12, 90, 30);
@@ -954,6 +1007,8 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
             return;
         }
         [self startTimer:secs label:label];
+        _items.lastObject.snooze = [_editSnooze.selectedItem.representedObject doubleValue];
+        [self save];
     } else {
         NSCalendar *c = NSCalendar.currentCalendar;
         NSDateComponents *hm = [c components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:_editPicker.dateValue];
@@ -965,6 +1020,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         it.kind = TMAlarm;
         it.label = label;
         it.fire = fire;
+        it.snooze = [_editSnooze.selectedItem.representedObject doubleValue];
         [self add:it];
     }
     [_editPanel close];

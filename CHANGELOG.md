@@ -4,6 +4,9 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
+- Timer & alarm: snooze length adjustable (Advanced Settings → Snooze, default 5 min) and per timer
+  or alarm in the “New Timer or Alarm” window. The ringing notification shows Stop and Snooze as
+  buttons (alert style by default) and says “'Pause' to stop (if the Mac is locked, this will snooze)”.
 - Timer & alarm: while it rings, a notification with Snooze and Stop buttons – the only thing that
   shows on the lock screen (Stop there snoozes, stopping needs a login). Notifications of notes and
   alarm now go through one shared handler.
