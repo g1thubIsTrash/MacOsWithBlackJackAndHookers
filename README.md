@@ -98,8 +98,8 @@ e.g. public holidays (one click for Germany). New events always go to the main a
 **Timers and alarms** keep counting while the Mac sleeps. With the helper installed (“Install Wake Helper…”
 in the menu), the Mac wakes up shortly before the deadline (default 2000 ms, Advanced Settings → Wake ahead)
 and rings on time. With the lid closed nothing rings – macOS doesn't allow sound there. While it
-rings, the play/pause key (F8) snoozes it for 5 minutes, also on the lock screen; to stop it there,
-log in. The quick timer buttons can be changed under Advanced Settings → Timer presets.
+rings, the play/pause key (F8) stops it – on the lock screen it snoozes it for 5 minutes (stopping
+needs a login there). The quick timer buttons can be changed under Advanced Settings → Timer presets.
 
 **Notes:** click the scroll icon in the menu bar. Left: notes in folders (drag notes and folders to
 move them, double-click a folder to rename it), right: the editor. The first line of a note is its title,

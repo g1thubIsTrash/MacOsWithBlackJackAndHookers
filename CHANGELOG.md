@@ -4,8 +4,10 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
-- Timer & alarm: while it rings, the play/pause key (F8) snoozes it for 5 minutes – the app is the
-  “now playing” app meanwhile, also on the lock screen.
+- Timer & alarm: while it rings, the play/pause key (F8) stops it; on the lock screen it snoozes it
+  for 5 minutes. The alarm sound is real looped playback, so the app is the “now playing” app
+  meanwhile: the key reaches only the alarm (not a paused video in the browser), and the controls
+  show on the lock screen.
 - Timer & alarm: no more ringing with the lid closed – macOS doesn't allow sound there. The helper
   no longer disables sleep (protocol 4, the “hold” command is gone), and display off no longer
   stops the alarm on the lock screen (it didn't work). The helper's install text says so.

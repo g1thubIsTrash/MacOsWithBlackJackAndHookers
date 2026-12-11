@@ -8,14 +8,17 @@
 //   is pending; manual sleep would delay the timer.
 // - Closed lid: macOS allows no sound there (a wake event only gives a dark wake), and a ringing
 //   alarm can only be stopped when logged in – so nothing extra is done for it.
-// - Ringing: sound every 1.5 s + a window on top of everything, for at most 10 minutes. While it
-//   rings, the app is the “now playing” app: the play/pause key (F8) snoozes it.
+// - Ringing: the alarm sound in a loop + a window on top of everything, for at most 10 minutes.
+//   The sound is real playback, so the app is the “now playing” app meanwhile: the play/pause
+//   key (F8) goes to the alarm only (not to a paused browser video) and the controls show on the
+//   lock screen. Locked: F8 snoozes; unlocked: F8 stops.
 // - Cheap when idle: no timer runs when nothing is pending; the menu bar countdown ticks
 //   once per second only while a timer runs.
 #import <Cocoa/Cocoa.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <IOKit/IOMessage.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <AVFoundation/AVFoundation.h>
 #import "clockinternal.h"
 #import "../helper/helper.h"
 
@@ -59,8 +62,8 @@ static NSString *const kHelperWhy =
     @"Installing it asks for your administrator password once.\n\n"
     @"Please note:\n"
     @"• With the lid closed, nothing rings – macOS doesn't allow sound there.\n"
-    @"• To stop a ringing alarm on the lock screen you have to log in – or press the play/pause "
-    @"key (F8), which snoozes it for 5 minutes.\n\n"
+    @"• To stop a ringing alarm on the lock screen you have to log in – the play/pause key (F8) "
+    @"snoozes it there for 5 minutes. When unlocked, F8 stops it.\n\n"
     @"Without the helper, the app only keeps the Mac from falling asleep by itself while a timer runs.";
 
 @interface TMItem : NSObject
@@ -99,7 +102,8 @@ static NSString *formatDuration(NSTimeInterval s) {
     int _helperFd;
     int _helperVersion;       // -1 = not checked yet
     IOPMAssertionID _noIdleSleep, _awake;
-    BOOL _remoteCommands; // play/pause key snoozes while ringing
+    BOOL _remoteCommands; // play/pause key while ringing
+    AVAudioPlayer *_player; // alarm sound, looped while ringing
     NSTextField *_leadField; // Advanced Settings
     NSStepper *_leadStepper;
     io_connect_t _rootPort;
@@ -430,7 +434,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         _ringTimer = [NSTimer timerWithTimeInterval:1.5 repeats:YES block:^(NSTimer *t) {
           if (-[self->_ringSince timeIntervalSinceNow] > kRingMax) [self stopRinging];
           else {
-              [self playSound];
+              if (!self->_player.playing) [self playSound]; // e.g. after the output device changed
               // Keep the display on: on the lock screen it would otherwise go dark after a minute.
               IOPMAssertionID a = 0;
               IOPMAssertionDeclareUserActivity(CFSTR("Timer/alarm"), kIOPMUserActiveLocal, &a);
@@ -440,10 +444,16 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     }
 }
 
+// Looped playback (not single system sounds): only an app that really plays audio becomes the
+// “now playing” app that gets the media keys.
 - (void)playSound {
-    NSSound *s = [NSSound soundNamed:@"Glass"];
-    [s stop];
-    [s play];
+    if (!_player) {
+        NSURL *u = [NSURL fileURLWithPath:@"/System/Library/Sounds/Glass.aiff"];
+        _player = [[AVAudioPlayer alloc] initWithContentsOfURL:u error:nil];
+        _player.numberOfLoops = -1;
+    }
+    if (_player) [_player play];
+    else [[NSSound soundNamed:@"Glass"] play];
 }
 
 - (void)showRingPanel {
@@ -489,7 +499,8 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 - (void)stopRinging {
     [_ringTimer invalidate];
     _ringTimer = nil;
-    [[NSSound soundNamed:@"Glass"] stop];
+    [_player stop];
+    _player = nil;
     [_ringing removeAllObjects];
     _ringPanel.delegate = nil;
     [_ringPanel orderOut:nil];
@@ -501,7 +512,8 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 // ---------- Play/pause key ----------
 
 // While ringing, the app is the “now playing” app (also shown on the lock screen): the play/pause
-// key – or the pause button of the now playing controls – snoozes the alarm, even when locked.
+// key – or the pause button of the now playing controls – snoozes the alarm on the lock screen
+// (stopping needs a login there) and stops it when unlocked.
 - (void)remoteCommands:(BOOL)on {
     if (on == _remoteCommands) return;
     _remoteCommands = on;
@@ -518,7 +530,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
             if (it.label.length) title = it.label;
         np.nowPlayingInfo = @{
             MPMediaItemPropertyTitle : title,
-            MPMediaItemPropertyArtist : @"Play/pause: snooze 5 min",
+            MPMediaItemPropertyArtist : @"Play/pause: snooze 5 min (locked) · stop (unlocked)",
             MPNowPlayingInfoPropertyPlaybackRate : @1,
         };
         np.playbackState = MPNowPlayingPlaybackStatePlaying;
@@ -529,10 +541,18 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     }
 }
 
+static BOOL screenLocked(void) {
+    NSDictionary *d = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return [d[@"CGSSessionScreenIsLocked"] boolValue];
+}
+
 - (MPRemoteCommandHandlerStatus)mediaKey:(MPRemoteCommandEvent *)e {
-    NSLog(@"[Timer] media key while ringing → snooze");
     dispatch_async(dispatch_get_main_queue(), ^{
-      if (self->_ringTimer) [self snooze];
+      if (!self->_ringTimer) return;
+      BOOL locked = screenLocked();
+      NSLog(@"[Timer] media key while ringing, locked %d → %@", locked, locked ? @"snooze" : @"stop");
+      if (locked) [self snooze];
+      else [self stopRinging];
     });
     return MPRemoteCommandHandlerStatusSuccess;
 }
@@ -692,7 +712,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     [NSApp activateIgnoringOtherApps:YES];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
     helper_install(@"Timers and alarms need a small helper service to wake the Mac from sleep (also used for fan control). "
-                   @"With the lid closed nothing rings; to stop an alarm on the lock screen, log in or press play/pause (F8).",
+                   @"With the lid closed nothing rings; to stop an alarm on the lock screen, log in (play/pause, F8, snoozes it there).",
                    ^(BOOL ok) {
                      self->_helperVersion = -1;
                      [self changed];
