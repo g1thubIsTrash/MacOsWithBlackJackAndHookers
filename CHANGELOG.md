@@ -4,6 +4,12 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
+- Notes: no conflicts and no jumping caret when the server briefly answers with an older version
+  of a note (Nextcloud shares): the sync remembers which versions this Mac had; such an answer is
+  no change elsewhere, the current text goes up again instead of being overwritten.
+- Notes: “Take the server's” keeps your own version in the conflict copy, nothing is lost.
+- Notes: Markdown notes – the # button switches between editing and a rendered preview
+  (headings, lists, to-dos, tables, code; links open in the browser). Remembered.
 - Notes: no more conflict copies while typing. Servers that re-tag a file after an upload
   (Nextcloud shares) made every next edit look like a conflict; now a new ETag with unchanged
   content is no change. A note has at most one conflict copy, a further conflict updates it.

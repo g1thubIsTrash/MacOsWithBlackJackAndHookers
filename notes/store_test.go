@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -293,9 +294,14 @@ func TestConflictResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if txt, _ := b.read(got); txt != "Plan\nA" || exists(b, cp) || len(b.conflicts) != 0 {
-		t.Fatalf("server: %q at %q, copy left %v", txt, got, exists(b, cp))
+	if txt, _ := b.read(got); txt != "Plan\nA" || len(b.conflicts) != 0 {
+		t.Fatalf("server: %q at %q", txt, got)
 	}
+	// my version is not lost: it stays in the copy
+	if txt, _ := b.read(cp); txt != "Plan 2\nB" {
+		t.Fatalf("copy after taking the server's: %q", txt)
+	}
+	b.remove(cp)
 	syncOK(t, b)
 	syncOK(t, a)
 	if len(a.tree()) != 1 {
@@ -510,5 +516,65 @@ func TestKindStays(t *testing.T) {
 	os.WriteFile(s.abs("todo.md"), []byte("todo\n- [ ] a"), 0o600)
 	if k := s.kind("todo.md", "todo\n- [ ] a"); k != kindTodo {
 		t.Fatalf("derived kind %d", k)
+	}
+}
+
+// The server briefly answers with an older version (new ETag, old content): no download over the
+// local text, no conflict – the current version goes up again.
+func TestOutdatedServerAnswer(t *testing.T) {
+	url, srvDir := testServer(t)
+	s := newTestStore(t, url)
+	p, _ := s.write(mustCreate(t, s), "Notes\nA")
+	syncOK(t, s)
+	f := filepath.Join(srvDir, "Notes", p)
+	for i, txt := range []string{"Notes\nAB", "Notes\nABC"} {
+		old, _ := os.ReadFile(f)
+		if _, err := s.write(p, txt); err != nil {
+			t.Fatal(err)
+		}
+		syncOK(t, s)
+		// the server falls back to the previous content (and a new ETag)
+		os.WriteFile(f, old, 0o600)
+		later := time.Now().Add(time.Duration(i+1) * time.Hour)
+		os.Chtimes(f, later, later)
+		syncOK(t, s) // local unchanged: must not download the old one
+		if got, _ := s.read(p); got != txt {
+			t.Fatalf("local reverted to %q", got)
+		}
+		if b, _ := os.ReadFile(f); string(b) != txt {
+			t.Fatalf("server not updated: %q", b)
+		}
+	}
+	// typed meanwhile, server answers old again: no conflict either
+	old, _ := os.ReadFile(f)
+	s.write(p, "Notes\nABCD")
+	syncOK(t, s)
+	os.WriteFile(f, old, 0o600)
+	later := time.Now().Add(5 * time.Hour)
+	os.Chtimes(f, later, later)
+	s.write(p, "Notes\nABCDE")
+	syncOK(t, s)
+	if len(s.conflicts) != 0 || len(s.tree()) != 1 {
+		t.Fatalf("conflicts %v", s.conflicts)
+	}
+	// a real change elsewhere is still downloaded
+	os.WriteFile(f, []byte("Notes\nfrom elsewhere"), 0o600)
+	later = later.Add(time.Hour)
+	os.Chtimes(f, later, later)
+	syncOK(t, s)
+	if got, _ := s.read(p); got != "Notes\nfrom elsewhere" {
+		t.Fatalf("remote change not taken: %q", got)
+	}
+}
+
+func TestRenderMarkdown(t *testing.T) {
+	h := renderMarkdown("# Title\n\n- [x] done\n- [ ] open\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n<script>alert(1)</script>\n")
+	for _, want := range []string{"<h1>Title</h1>", `type="checkbox"`, "<table>", "<td>1</td>"} {
+		if !strings.Contains(h, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	if strings.Contains(h, "<script>") {
+		t.Error("raw HTML passed through")
 	}
 }

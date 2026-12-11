@@ -8,6 +8,7 @@
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UserNotifications/UserNotifications.h>
+#import <WebKit/WebKit.h>
 #import "notes.h"
 #import "../macapp/modules.h"
 #import "_cgo_export.h"
@@ -821,7 +822,8 @@ static NSRange styleRange(NSString *str, NSRange edited) {
 // ---------- Controller ----------
 
 @interface NTController : NSObject <NSOutlineViewDataSource, NSOutlineViewDelegate, NSTextViewDelegate, NSTextFieldDelegate,
-                                    NSPopoverDelegate, NSTextStorageDelegate, UNUserNotificationCenterDelegate>
+                                    NSPopoverDelegate, NSTextStorageDelegate, UNUserNotificationCenterDelegate,
+                                    WKNavigationDelegate>
 @end
 
 static NSString *const kHotKeyKey = @"notes.hotKey"; // combo:<keyCode>:<NSEventModifierFlags>:<display>, none = off
@@ -865,6 +867,7 @@ static NTController *controller;
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *_order; // folder → custom order of names
     NSTimer *_saveTimer;                 // pending save after typing
     BOOL _pending;                       // unsaved changes in the editor
+    WKWebView *_preview;                 // Markdown notes: rendered view (toggled with the type button)
     NSString *_baseText;                 // file content the editor started from (conflict check)
     id _resignObserver;
     NSTimer *_disarm;                    // “delete” confirmation runs out
@@ -983,7 +986,7 @@ static NTController *controller;
     _editorFrame = editor;
     // top right: sync, type, insert list / to-do list (text notes)
     _syncButton = [self symbolButton:@"arrow.triangle.2.circlepath" tip:@"Sync now" action:@selector(syncClicked) x:W - 32];
-    _modeButton = [self symbolButton:@"text.alignleft" tip:@"Type" action:nil x:W - 60];
+    _modeButton = [self symbolButton:@"text.alignleft" tip:@"Type" action:@selector(modeClicked) x:W - 60];
     _todoButton = [self symbolButton:@"checklist" tip:@"Insert to-do list" action:@selector(insertTodo) x:W - 92];
     _listButton = [self symbolButton:@"list.bullet" tip:@"Insert list" action:@selector(insertList) x:W - 118];
     for (NSButton *b in @[ _syncButton, _modeButton, _todoButton, _listButton ]) {
@@ -1014,6 +1017,14 @@ static NTController *controller;
     _textScroll.documentView = _text;
     [root addSubview:_textScroll];
 
+    WKWebViewConfiguration *cfg = [WKWebViewConfiguration new];
+    cfg.defaultWebpagePreferences.allowsContentJavaScript = NO;
+    _preview = [[WKWebView alloc] initWithFrame:editor configuration:cfg];
+    _preview.navigationDelegate = self;
+    [_preview setValue:@NO forKey:@"drawsBackground"];
+    _preview.hidden = YES;
+    [root addSubview:_preview];
+
     _list = [[NTListView alloc] initWithFrame:editor];
     _list.hidden = YES;
     __weak NTController *weakSelf = self;
@@ -1037,7 +1048,7 @@ static NTController *controller;
     [self updateSyncButton];
     [NSApp activateIgnoringOtherApps:YES];
     [_popover showRelativeToRect:_item.button.bounds ofView:_item.button preferredEdge:NSRectEdgeMinY];
-    if (textual(_mode)) [_popover.contentViewController.view.window makeFirstResponder:_text];
+    if (textual(_mode) && !self.previewing) [_popover.contentViewController.view.window makeFirstResponder:_text];
 }
 
 - (void)popoverDidShow:(NSNotification *)n {
@@ -1545,7 +1556,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     _list.hidden = textual(m);
     _modeButton.image = [NSImage imageWithSystemSymbolName:modeSymbol(m) accessibilityDescription:@"Type"];
     _modeButton.hidden = !_current;
-    _modeButton.toolTip = @[ @"Text note", @"To-do list", @"List", @"Markdown – edited as plain text" ][m];
+    _modeButton.toolTip = @[ @"Text note", @"To-do list", @"List", @"Markdown – click: preview / edit" ][m];
     _listButton.hidden = _todoButton.hidden = m != NTModeText || !_current; // no lists inside lists
     if (!textual(m)) [_list setNoteText:text mode:m];
     else {
@@ -1558,6 +1569,44 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
         [_text.undoManager removeAllActions];
     }
     _text.editable = _current != nil;
+    [self updatePreview];
+}
+
+// ---------- Markdown preview ----------
+
+static NSString *const kPreviewKey = @"notes.markdownPreview";
+
+- (BOOL)previewing { return _mode == NTModeMarkdown && _current && [NSUserDefaults.standardUserDefaults boolForKey:kPreviewKey]; }
+
+// Markdown notes: the type button switches between editing and the rendered view (remembered).
+- (void)modeClicked {
+    if (_mode != NTModeMarkdown || !_current) return;
+    [self saveNow];
+    [NSUserDefaults.standardUserDefaults setBool:!self.previewing forKey:kPreviewKey];
+    [self updatePreview];
+    if (!self.previewing) [_text.window makeFirstResponder:_text];
+}
+
+- (void)updatePreview {
+    BOOL on = self.previewing;
+    _preview.hidden = !on;
+    if (textual(_mode)) _textScroll.hidden = on;
+    _modeButton.contentTintColor = on ? NSColor.controlAccentColor : nil;
+    _modeButton.toolTip = _mode != NTModeMarkdown ? _modeButton.toolTip : on ? @"Markdown preview – click to edit" : @"Markdown – click for the preview";
+    if (!on) return;
+    if (_text.window.firstResponder == _text) [_text.window makeFirstResponder:nil]; // no typing into the hidden editor
+    [_preview loadHTMLString:take(notesPreview((char *)cs(_text.string))) ?: @"" baseURL:nil];
+}
+
+// Links open in the browser; the preview itself only shows the note.
+- (void)webView:(WKWebView *)wv decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))done {
+    if (a.navigationType == WKNavigationTypeLinkActivated) {
+        NSURL *u = a.request.URL;
+        if ([@[ @"http", @"https", @"mailto" ] containsObject:u.scheme.lowercaseString]) [NSWorkspace.sharedWorkspace openURL:u];
+        done(WKNavigationActionPolicyCancel);
+        return;
+    }
+    done(WKNavigationActionPolicyAllow);
 }
 
 - (void)textStorage:(NSTextStorage *)ts
@@ -1779,6 +1828,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
         NSString *t = take(notesRead((char *)cs(_current)));
         if (t && ![t isEqualToString:_baseText]) {
             if (!textual(_mode) || ![self patchEditor:t]) [self showEditor:t];
+            else if (self.previewing) [self updatePreview];
             _baseText = t;
         }
     } else if (!_current) {
@@ -1862,6 +1912,7 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     if (show) f.size.height -= NSHeight(_conflictBar.frame);
     _textScroll.frame = f;
     _list.frame = f;
+    _preview.frame = f;
 }
 
 - (void)resolveClicked:(NSButton *)b {

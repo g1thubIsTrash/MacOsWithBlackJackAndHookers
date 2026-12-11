@@ -7,7 +7,7 @@ package notes
 
 /*
 #cgo CFLAGS: -fobjc-arc
-#cgo LDFLAGS: -framework Cocoa -framework UserNotifications -framework QuartzCore
+#cgo LDFLAGS: -framework Cocoa -framework UserNotifications -framework QuartzCore -framework WebKit
 #include <stdlib.h>
 #include "notes.h"
 */
@@ -149,3 +149,8 @@ func notesFreshConflicts() *C.char {
 //
 //export notesStatus
 func notesStatus() *C.char { return cstr(st.getStatus()) }
+
+// notesPreview: a Markdown note as an HTML page (preview).
+//
+//export notesPreview
+func notesPreview(text *C.char) *C.char { return cstr(renderMarkdown(C.GoString(text))) }

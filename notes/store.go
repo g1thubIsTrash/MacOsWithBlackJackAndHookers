@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,6 +43,26 @@ type fileState struct {
 	Hash  string `json:"hash"`            // content at the last sync
 	Size  int64  `json:"size,omitempty"`  // local file at the last sync: unchanged size and
 	MTime int64  `json:"mtime,omitempty"` // mtime (ns) = unchanged content, no need to read it
+	// Earlier contents this Mac synced (newest last): the server returning one of them is an
+	// outdated answer, not a change made elsewhere.
+	Seen []string `json:"seen,omitempty"`
+}
+
+const maxSeen = 50
+
+// knows: content hash h was synced from this Mac at some point.
+func (f fileState) knows(h string) bool { return h == f.Hash || slices.Contains(f.Seen, h) }
+
+// withHash: the state for new content h, the old content goes into Seen.
+func (f fileState) withHash(h string) []string {
+	seen := slices.Clone(f.Seen)
+	if f.Hash != "" && f.Hash != h {
+		seen = append(slices.DeleteFunc(seen, func(x string) bool { return x == f.Hash }), f.Hash)
+	}
+	if len(seen) > maxSeen {
+		seen = seen[len(seen)-maxSeen:]
+	}
+	return seen
 }
 
 type syncState struct {
@@ -576,12 +597,21 @@ func (s *store) resolve(rel, how string) (string, error) {
 	switch how {
 	case "mine":
 		os.Remove(s.abs(cp))
-	case "server":
+	case "server": // the server's version becomes the note, mine stays in the copy (nothing is lost)
 		b, err := os.ReadFile(s.abs(cp))
 		if err != nil {
 			return "", err
 		}
-		os.Remove(s.abs(cp))
+		mine, err := os.ReadFile(s.abs(rel))
+		if err != nil {
+			return "", err
+		}
+		if err := writeAtomic(s.abs(cp), mine); err != nil {
+			return "", err
+		}
+		if k, ok := s.kinds[rel]; ok {
+			s.setKind(cp, k)
+		}
 		delete(s.conflicts, rel) // before writeLocked: a rename must not carry the pair along
 		p, err := s.writeLocked(rel, string(b))
 		if err != nil {
@@ -900,7 +930,8 @@ func (r *syncRun) syncFile(name string) error {
 			etag = rf.etag
 		}
 		size, mtime := s.stamp(name)
-		s.state.Files[name] = fileState{ETag: etag, Hash: hash, Size: size, MTime: mtime}
+		seen := s.state.Files[name].withHash(hash)
+		s.state.Files[name] = fileState{ETag: etag, Hash: hash, Size: size, MTime: mtime, Seen: seen}
 	}
 	upload := func(ifMatch string) error {
 		s.mu.Lock()
@@ -923,44 +954,57 @@ func (r *syncRun) syncFile(name string) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.localHash(name) != hashOf(data) { // edited while uploading: stays a local change
-			s.state.Files[name] = fileState{ETag: etag, Hash: hashOf(data)}
+			s.state.Files[name] = fileState{ETag: etag, Hash: hashOf(data), Seen: s.state.Files[name].withHash(hashOf(data))}
 			return nil
 		}
 		setState(etag, hashOf(data))
 		return nil
 	}
-	// A new ETag doesn't always mean new content: servers re-tag a file after it was written
-	// (Nextcloud shares, for example). If the content is still what was synced last time, it
-	// is no change – otherwise every edit here would become a conflict.
+	// A new ETag doesn't always mean new content: servers re-tag files after a write, and may
+	// briefly answer with an older version (Nextcloud shares). If the server has a content this
+	// Mac synced before, nothing was changed elsewhere: the local version stays and goes up
+	// again if it differs – no download over what was just typed, no conflict.
 	var fetched []byte
-	if known && onServer && remoteChanged && (localChanged || !local) {
+	var fetchedETag string
+	if known && onServer && remoteChanged && local {
 		data, etag, err := d.get(ctx, name)
 		if err != nil {
 			return err
 		}
-		if hashOf(data) == prev.Hash {
-			remoteChanged = false
-			if etag == "" {
-				etag = rf.etag
-			}
-			prev.ETag, rf.etag = etag, etag
+		if etag == "" {
+			etag = rf.etag
+		}
+		h := hashOf(data)
+		if prev.knows(h) {
+			rf.etag = etag
 			r.remote.files[name] = rf
 			s.mu.Lock()
-			if fs, ok := s.state.Files[name]; ok {
-				fs.ETag = etag
-				s.state.Files[name] = fs
-			}
+			fs := s.state.Files[name]
+			fs.ETag = etag
+			s.state.Files[name] = fs
 			s.mu.Unlock()
-		} else {
-			fetched = data
+			if h == lh {
+				s.mu.Lock()
+				setState(etag, lh)
+				s.mu.Unlock()
+				return nil
+			}
+			if h != prev.Hash {
+				syncLog(d.base.Redacted(), fmt.Errorf("%s: the server answered with an older version – uploading the current one", name))
+			}
+			return upload(etag)
 		}
+		fetched, fetchedETag = data, etag
 	}
 
 	// download writes the server version – unless the note was edited locally meanwhile.
 	download := func() error {
-		data, etag, err := d.get(ctx, name)
-		if err != nil {
-			return err
+		data, etag := fetched, fetchedETag
+		if data == nil {
+			var err error
+			if data, etag, err = d.get(ctx, name); err != nil {
+				return err
+			}
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -989,7 +1033,7 @@ func (r *syncRun) syncFile(name string) error {
 			return upload(prev.ETag)
 		}
 		// Both changed (or first sync with a note of the same name on both sides).
-		data, etag := fetched, rf.etag
+		data, etag := fetched, fetchedETag
 		if data == nil {
 			var err error
 			if data, etag, err = d.get(ctx, name); err != nil {
