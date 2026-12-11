@@ -207,7 +207,7 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
 
 @implementation TBController {
     NSMenuItem *_energySection; // “App Energy · last 1 min”
-    id _flagsMonitor;
+    id _flagsMonitor, _localFlagsMonitor;
     BOOL _peeking;           // collapsed, shown while ⌘ is held
     int _collapseTries;
     NSWindow *_advanced; // Advanced Settings window
@@ -292,8 +292,14 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     [self showCollapsed:self.collapsed];
     // Holding ⌘ shows the hidden icons, so icons can be ⌘-dragged into (or out of) the hidden part.
     __weak TBController *weakSelf = self;
+    // Global: keys going to other apps; local: while this app is active (e.g. a settings window).
     _flagsMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
                                                            handler:^(NSEvent *e) { [weakSelf flagsChanged:e]; }];
+    _localFlagsMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
+                                                               handler:^NSEvent *(NSEvent *e) {
+                                                                 [weakSelf flagsChanged:e];
+                                                                 return e;
+                                                               }];
 }
 
 - (CGFloat)width:(NSString *)s font:(NSFont *)f {
@@ -389,6 +395,7 @@ static BOOL isRightClick(void) {
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *restart = [[NSMenuItem alloc] initWithTitle:@"Restart" action:@selector(restart) keyEquivalent:@""];
     restart.target = self;
+    restart.image = [NSImage imageWithSystemSymbolName:@"arrow.clockwise" accessibilityDescription:nil];
     [menu addItem:restart];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
@@ -575,7 +582,8 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     static NSDictionary<NSString *, NSString *> *icons;
     if (!icons)
         icons = @{@"Modules" : @"square.grid.2x2", @"Menu Bar" : @"menubar.rectangle", @"Dock" : @"dock.rectangle",
-                  @"Calendar" : @"calendar", @"Date" : @"textformat", @"Timer & Alarm" : @"timer", @"Notes" : @"note.text"};
+                  @"Calendar" : @"calendar", @"Date" : @"textformat", @"Timer & Alarm" : @"timer", @"Notes" : @"note.text",
+                  @"About the Values" : @"info.circle"};
     NSTableCellView *cell = [t makeViewWithIdentifier:@"cell" owner:self];
     if (!cell) {
         cell = [NSTableCellView new];
@@ -674,9 +682,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
     ps.paragraphSpacing = 6;
     NSMutableAttributedString *s = [NSMutableAttributedString new];
+    NSMutableParagraphStyle *hs = [ps mutableCopy];
+    hs.paragraphSpacingBefore = 8;
     void (^h)(NSString *) = ^(NSString *t) {
       [s appendAttributedString:[[NSAttributedString alloc] initWithString:[t stringByAppendingString:@"\n"]
-                                                                attributes:@{NSFontAttributeName : head, NSParagraphStyleAttributeName : ps,
+                                                                attributes:@{NSFontAttributeName : head, NSParagraphStyleAttributeName : s.length ? hs : ps,
                                                                              NSForegroundColorAttributeName : NSColor.labelColor}]];
     };
     void (^p)(NSString *) = ^(NSString *t) {
@@ -1142,7 +1152,7 @@ static NSString *keyName(NSEvent *e) {
         [menu addItem:headItem];
         [rows addObject:head];
         [menu addItem:NSMenuItem.separatorItem];
-        NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"App Energy"
+        NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? [NSString stringWithFormat:@"App Energy · last %@", formatMinutes(energyWindow())]
                                                                                     : @"Most Memory-Hungry Apps"];
         if (kind == TBMenuPower) _energySection = section;
         if (kind == TBMenuPower)
@@ -1233,7 +1243,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     BOOL waiting = !procs || (sort == TBProcSortEnergy && !procs.energyReady);
     if (kind == TBMenuPower)
         _energySection.title = procs.energyReady ? [NSString stringWithFormat:@"App Energy · last %@", formatMinutes(procs.span)]
-                                                 : @"App Energy";
+                                                 : [NSString stringWithFormat:@"App Energy · last %@", formatMinutes(energyWindow())];
     NSArray<TBProc *> *top = waiting ? @[] : [procs top:sort count:topApps()];
     double apps = sort == TBProcSortEnergy ? procs.totalWatts : procs.totalMemory;
     for (NSUInteger i = 1; i < rows.count; i++) {
