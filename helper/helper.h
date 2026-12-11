@@ -3,7 +3,7 @@
 #pragma once
 #import <Foundation/Foundation.h>
 
-#define HELPER_VERSION 3      // protocol version this app wants (3: hold awake with the lid closed)
+#define HELPER_VERSION 2      // protocol version this app needs (2: wake events; 3 and 4 are fine too)
 #define HELPER_WAKE_VERSION 2 // wake events exist since 2
 
 // Sends a command line ("max\n") on *fd, connecting first if needed and reconnecting once

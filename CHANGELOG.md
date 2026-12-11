@@ -4,6 +4,11 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
+- Timer & alarm: while it rings, the play/pause key (F8) snoozes it for 5 minutes – the app is the
+  “now playing” app meanwhile, also on the lock screen.
+- Timer & alarm: no more ringing with the lid closed – macOS doesn't allow sound there. The helper
+  no longer disables sleep (protocol 4, the “hold” command is gone), and display off no longer
+  stops the alarm on the lock screen (it didn't work). The helper's install text says so.
 - Notes: the caret no longer jumps to the start of the next line while typing: the text styling
   (bold title, grey list marks) runs after an edit instead of inside it.
 - Notes: typing no longer produces conflict copies and the caret no longer jumps to the next

@@ -5,13 +5,17 @@
 //   before every deadline. After waking, the app turns the display on (user activity) and
 //   keeps the Mac awake until the deadline.
 // - Without the helper (or with the old one) only idle sleep is prevented while something
-//   is pending; a closed lid or manual sleep would delay the timer.
-// - Ringing: sound every 1.5 s + a window on top of everything, for at most 10 minutes.
+//   is pending; manual sleep would delay the timer.
+// - Closed lid: macOS allows no sound there (a wake event only gives a dark wake), and a ringing
+//   alarm can only be stopped when logged in – so nothing extra is done for it.
+// - Ringing: sound every 1.5 s + a window on top of everything, for at most 10 minutes. While it
+//   rings, the app is the “now playing” app: the play/pause key (F8) snoozes it.
 // - Cheap when idle: no timer runs when nothing is pending; the menu bar countdown ticks
 //   once per second only while a timer runs.
 #import <Cocoa/Cocoa.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <IOKit/IOMessage.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import "clockinternal.h"
 #import "../helper/helper.h"
 
@@ -48,14 +52,16 @@ static const NSUInteger kBarNameMax = 14;                  // name of the next t
 typedef NS_ENUM(NSInteger, TMKind) { TMTimer, TMAlarm };
 
 static NSString *const kHelperWhy =
-    @"While the Mac sleeps (lid closed, Apple menu → Sleep), apps don't run – a timer would only ring "
+    @"While the Mac sleeps (Apple menu → Sleep, or by itself), apps don't run – a timer would only ring "
     @"after you wake the Mac yourself. Only a system service may wake the Mac at a set time.\n\n"
     @"The helper is a tiny background service of this app (the same one that controls the fans). "
     @"It only schedules wake times for your timers and alarms and cancels them when the app quits. "
-    @"With the lid closed, macOS would put the Mac straight back to sleep without sound – so while an "
-    @"alarm rings, the helper keeps it awake until you stop it (at most 10 minutes). "
     @"Installing it asks for your administrator password once.\n\n"
-    @"Without it, the app only keeps the Mac from falling asleep by itself while a timer runs.";
+    @"Please note:\n"
+    @"• With the lid closed, nothing rings – macOS doesn't allow sound there.\n"
+    @"• To stop a ringing alarm on the lock screen you have to log in – or press the play/pause "
+    @"key (F8), which snoozes it for 5 minutes.\n\n"
+    @"Without the helper, the app only keeps the Mac from falling asleep by itself while a timer runs.";
 
 @interface TMItem : NSObject
 @property(copy) NSString *ident, *label;
@@ -93,7 +99,7 @@ static NSString *formatDuration(NSTimeInterval s) {
     int _helperFd;
     int _helperVersion;       // -1 = not checked yet
     IOPMAssertionID _noIdleSleep, _awake;
-    BOOL _holding; // helper keeps the Mac awake with the lid closed
+    BOOL _remoteCommands; // play/pause key snoozes while ringing
     NSTextField *_leadField; // Advanced Settings
     NSStepper *_leadStepper;
     io_connect_t _rootPort;
@@ -134,10 +140,6 @@ static NSString *formatDuration(NSTimeInterval s) {
         __weak TMController *weakSelf = self;
         mb_hotkey_register(kHotKeyKey, ^{ [weakSelf editPanel:TMTimer]; });
         [self registerPower];
-        [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
-                                                           selector:@selector(screensSlept)
-                                                               name:NSWorkspaceScreensDidSleepNotification
-                                                             object:nil];
         [self changed]; // missed while the app wasn't running: rings right away
     }
     return self;
@@ -355,7 +357,7 @@ static NSString *const kSavedPosKey = @"clock.timerItemPosition"; // own copy: m
             _helperVersion = -1; // helper gone – check again next time
             wakes = NO;
         }
-        if (!_items.count && !_holding) helper_close(&_helperFd);
+        if (!_items.count) helper_close(&_helperFd);
     }
     // Fallback without wake events: at least no idle sleep while something is pending.
     BOOL needAssertion = !wakes && _items.count;
@@ -394,14 +396,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         TMItem *next = _items.firstObject;
         NSTimeInterval left = next ? next.fire.timeIntervalSinceNow : 1e9;
         NSLog(@"[Timer] powered on, next deadline in %.2f s", left);
-        if (left < 60) {
-            [self hold:YES]; // first, so a closed lid doesn't send it straight back to sleep
-            [self stayAwake:YES];
-            // Safety net: the item may have been deleted meanwhile – don't hold forever.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((left + 30) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-              if (!self->_ringTimer) [self hold:NO];
-            });
-        }
+        if (left < 60) [self stayAwake:YES];
         [self changed]; // anything overdue rings now
         break;
     }
@@ -421,16 +416,6 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     }
 }
 
-// With the lid closed, a wake event only gives a “dark wake” (no sound, no display) and macOS
-// sleeps again within seconds. The helper (protocol 3) disables sleep until the alarm is stopped.
-- (void)hold:(BOOL)on {
-    if (on == _holding || [self helperVersion] < 3) return;
-    if (helper_send(&_helperFd, on ? "hold 1\n" : "hold 0\n")) _holding = on;
-    else _holding = NO;
-    NSLog(@"[Timer] hold awake %d", on);
-    if (!on && !_items.count) helper_close(&_helperFd);
-}
-
 // ---------- Ringing ----------
 
 - (void)ring:(NSArray<TMItem *> *)items {
@@ -438,6 +423,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     [_ringing addObjectsFromArray:items];
     [self stayAwake:YES];
     [self showRingPanel];
+    [self remoteCommands:YES];
     if (!_ringTimer) {
         _ringSince = NSDate.date;
         [self playSound];
@@ -445,22 +431,12 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
           if (-[self->_ringSince timeIntervalSinceNow] > kRingMax) [self stopRinging];
           else {
               [self playSound];
-              // Keep the display on: on the lock screen it would otherwise go dark after a minute –
-              // and “display off” is the way to stop it there (see screensSlept).
+              // Keep the display on: on the lock screen it would otherwise go dark after a minute.
               IOPMAssertionID a = 0;
               IOPMAssertionDeclareUserActivity(CFSTR("Timer/alarm"), kIOPMUserActiveLocal, &a);
           }
         }];
         [NSRunLoop.mainRunLoop addTimer:_ringTimer forMode:NSRunLoopCommonModes];
-    }
-}
-
-// No app window shows on the lock screen. There, the power/Touch ID key (display off) or closing
-// the lid stops the alarm – without unlocking.
-- (void)screensSlept {
-    if (_ringTimer) {
-        NSLog(@"[Timer] display off while ringing → stop");
-        [self stopRinging];
     }
 }
 
@@ -519,7 +495,46 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     [_ringPanel orderOut:nil];
     _ringPanel.delegate = self;
     [self stayAwake:NO];
-    [self hold:NO];
+    [self remoteCommands:NO];
+}
+
+// ---------- Play/pause key ----------
+
+// While ringing, the app is the “now playing” app (also shown on the lock screen): the play/pause
+// key – or the pause button of the now playing controls – snoozes the alarm, even when locked.
+- (void)remoteCommands:(BOOL)on {
+    if (on == _remoteCommands) return;
+    _remoteCommands = on;
+    MPRemoteCommandCenter *cc = MPRemoteCommandCenter.sharedCommandCenter;
+    NSArray<MPRemoteCommand *> *cmds = @[ cc.togglePlayPauseCommand, cc.pauseCommand, cc.playCommand, cc.stopCommand ];
+    MPNowPlayingInfoCenter *np = MPNowPlayingInfoCenter.defaultCenter;
+    if (on) {
+        for (MPRemoteCommand *c in cmds) {
+            c.enabled = YES;
+            [c addTarget:self action:@selector(mediaKey:)];
+        }
+        NSString *title = @"Alarm";
+        for (TMItem *it in _ringing)
+            if (it.label.length) title = it.label;
+        np.nowPlayingInfo = @{
+            MPMediaItemPropertyTitle : title,
+            MPMediaItemPropertyArtist : @"Play/pause: snooze 5 min",
+            MPNowPlayingInfoPropertyPlaybackRate : @1,
+        };
+        np.playbackState = MPNowPlayingPlaybackStatePlaying;
+    } else {
+        for (MPRemoteCommand *c in cmds) [c removeTarget:self];
+        np.playbackState = MPNowPlayingPlaybackStateStopped;
+        np.nowPlayingInfo = nil;
+    }
+}
+
+- (MPRemoteCommandHandlerStatus)mediaKey:(MPRemoteCommandEvent *)e {
+    NSLog(@"[Timer] media key while ringing → snooze");
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (self->_ringTimer) [self snooze];
+    });
+    return MPRemoteCommandHandlerStatusSuccess;
 }
 
 - (void)snooze {
@@ -585,13 +600,12 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 
     int hv = [self helperVersion];
     if (hv < HELPER_VERSION) {
-        BOOL update = hv >= HELPER_WAKE_VERSION;
-        NSMenuItem *inst = [[NSMenuItem alloc] initWithTitle:update ? @"Update Wake Helper…" : @"Install Wake Helper…"
+        NSMenuItem *inst = [[NSMenuItem alloc] initWithTitle:@"Install Wake Helper…"
                                                       action:@selector(installHelper)
                                                keyEquivalent:@""];
         inst.target = self;
         inst.image = [NSImage imageWithSystemSymbolName:@"info.circle" accessibilityDescription:@"Info"];
-        inst.subtitle = update ? @"Needed to ring with the lid closed" : @"Needed so timers can wake the Mac from sleep";
+        inst.subtitle = @"Needed so timers can wake the Mac from sleep";
         inst.toolTip = kHelperWhy;
         [menu addItem:inst];
     }
@@ -677,7 +691,8 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     [a addButtonWithTitle:@"Cancel"];
     [NSApp activateIgnoringOtherApps:YES];
     if ([a runModal] != NSAlertFirstButtonReturn) return;
-    helper_install(@"Timers and alarms need a small helper service to wake the Mac from sleep (also used for fan control).",
+    helper_install(@"Timers and alarms need a small helper service to wake the Mac from sleep (also used for fan control). "
+                   @"With the lid closed nothing rings; to stop an alarm on the lock screen, log in or press play/pause (F8).",
                    ^(BOOL ok) {
                      self->_helperVersion = -1;
                      [self changed];
