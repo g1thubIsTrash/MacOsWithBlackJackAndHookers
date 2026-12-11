@@ -16,6 +16,7 @@ void module_set_enabled(NSString *key, BOOL on);
 
 // Settings menu (topbar/menubar.m) – also opened by right-clicking the date (clock).
 NSMenu *mb_settings_menu(void);
+void mb_restart(void); // quits and opens the app again
 
 // Advanced Settings window (topbar/menubar.m): section() starts a page, row() adds a
 // "label – control" row (tip = tooltip and small explanation below).

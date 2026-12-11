@@ -108,7 +108,11 @@ memory belong to no app) over the last minute – adjustable under Advanced Sett
 plus the battery charge in Wh.
 
 **Hiding icons:** everything left of the arrow `│›` is hidden when you click it (`‹`). To move an icon
-into the hidden part or out of it, hold ⌘ – the hidden icons appear – and ⌘-drag it.
+into the hidden part or out of it, hold ⌘ – the hidden icons appear – and ⌘-drag it (can be turned
+off in Advanced Settings).
+
+**About the Values:** Advanced Settings explains in plain words how exact the numbers are and how the
+energy shares are calculated.
 
 **Calendar:** macOS keeps showing the time; set System Settings → Control Center → Clock Options to
 date “Never” and turn off the weekday, the app shows weekday and date instead. Click the date for the

@@ -94,7 +94,7 @@ void app_run(void) { [NSApp run]; }
 BOOL module_enabled(NSString *key) { return atLaunch[key].boolValue; }
 
 // Restart: a shell waits until this process has quit, then opens the app again.
-static void relaunch(void) {
+void mb_restart(void) {
     NSString *script = [NSString stringWithFormat:@"while kill -0 %d 2>/dev/null; do sleep 0.2; done; open \"$0\"",
                                                   NSProcessInfo.processInfo.processIdentifier];
     NSTask *t = [NSTask new];
@@ -114,7 +114,7 @@ void module_set_enabled(NSString *key, BOOL on) {
       [a addButtonWithTitle:@"Restart Now"];
       [a addButtonWithTitle:@"Later"];
       [NSApp activateIgnoringOtherApps:YES];
-      if ([a runModal] == NSAlertFirstButtonReturn) relaunch();
+      if ([a runModal] == NSAlertFirstButtonReturn) mb_restart();
     });
 }
 

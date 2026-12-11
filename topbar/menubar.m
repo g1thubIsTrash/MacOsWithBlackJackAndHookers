@@ -25,6 +25,7 @@ static const CGFloat kHeight = 22;
 static const CGFloat kToggleWidth = 22, kSeparatorWidth = 2; // arrow “│›”, invisible separator
 
 static NSString *const kCollapsedKey = @"collapsed";
+static NSString *const kPeekKey = @"menu.cmdPeek"; // holding ⌘ shows the hidden icons (default on)
 // Settings (right-click on a menu bar icon). The dock reads its settings from the same
 // defaults; after a change it receives kDockSettingsNotification.
 static NSString *const kLiveModeKey = @"topbar.liveMode";
@@ -210,6 +211,7 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     BOOL _peeking;           // collapsed, shown while ⌘ is held
     int _collapseTries;
     NSWindow *_advanced; // Advanced Settings window
+    NSTextView *_valuesText; // “About the Values”, follows the settings
     NSStackView *_advStack;                      // page being filled by section()/row()
     NSMutableArray<NSArray *> *_advPages;          // @[title, stack]
     NSString *_advPage;                            // selected page title
@@ -256,6 +258,7 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     [d registerDefaults:@{
         kCollapsedKey : @YES,
+        kPeekKey : @YES,
         kShowKeys[0] : @YES,
         kShowKeys[1] : @YES,
         kShowKeys[2] : @YES
@@ -282,8 +285,7 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     self.toggle.button.target = self;
     self.toggle.button.action = @selector(toggleClicked:);
     [self.toggle.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
-    self.toggle.button.toolTip = @"Show/hide the icons left of here · Hold ⌘ to show them and ⌘-drag icons in · "
-                                 @"Right-click: Settings";
+    [self updateToggleTip];
 
     // showCollapsed waits until the items are placed (separator left of the arrow) before collapsing.
     self.collapsed = [d boolForKey:kCollapsedKey];
@@ -385,10 +387,17 @@ static BOOL isRightClick(void) {
     [menu addItem:adv];
 
     [menu addItem:NSMenuItem.separatorItem];
+    NSMenuItem *restart = [[NSMenuItem alloc] initWithTitle:@"Restart" action:@selector(restart) keyEquivalent:@""];
+    restart.target = self;
+    [menu addItem:restart];
     NSMenuItem *quit = [[NSMenuItem alloc] initWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
     quit.target = NSApp;
     [menu addItem:quit];
     return menu;
+}
+
+- (void)restart {
+    dispatch_async(dispatch_get_main_queue(), ^{ mb_restart(); }); // after the menu has closed
 }
 
 // ---------- Advanced Settings window ----------
@@ -457,6 +466,8 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
         [self segments:@[ @"%", @"GB" ] selected:[NSUserDefaults.standardUserDefaults boolForKey:kRamGBKey] ? 1 : 0 action:@selector(ramUnitChosen:)],
         @"RAM display in the menu bar: percentage or gigabytes used");
     row(@"Top apps", [self topAppsControl], @"How many apps the RAM and energy menus list (3–20)");
+    row(@"⌘ shows hidden", [self switchFor:kPeekKey action:@selector(peekSwitched:) tag:0],
+        @"Collapsed menu bar: holding ⌘ shows the hidden icons, so you can ⌘-drag icons in and out of the hidden part");
     row(@"Energy over", [self energyWindowControl],
         @"The energy menu shows each app's share of the energy over this time, in half minutes (30 s – 30 min). "
         @"The app keeps the counters every 10 s, so the menu shows the whole time right away. Default: 1 min");
@@ -468,6 +479,9 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     }
     clock_add_settings(section, row);
     notes_add_settings(section, row);
+
+    section(@"About the Values");
+    _valuesText = [self advText:[self valuesExplanation]];
     _advStack = nil;
 
     // Left: list of pages.
@@ -632,6 +646,107 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     [NSUserDefaults.standardUserDefaults setDouble:sender.doubleValue forKey:kEnergyWindowKey];
     NSTextField *field = objc_getAssociatedObject(sender, "field");
     field.stringValue = formatMinutes(sender.doubleValue);
+    [self updateValuesText];
+}
+
+- (void)peekSwitched:(NSSwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:kPeekKey];
+    [self updateToggleTip];
+}
+
+- (void)updateToggleTip {
+    self.toggle.button.toolTip = [NSUserDefaults.standardUserDefaults boolForKey:kPeekKey]
+                                     ? @"Show/hide the icons left of here · Hold ⌘ to show them and ⌘-drag icons in · Right-click: Settings"
+                                     : @"Show/hide the icons left of here · Right-click: Settings";
+}
+
+// ---------- About the Values ----------
+// Explains how exact the values are and how the energy shares come about, for people who
+// don't care how computers work. Keep it in line with topbar.go (hysteresis, intervals),
+// metrics.c and procs.m; the numbers that are settings are filled in here.
+
+- (NSAttributedString *)valuesExplanation {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSString *window = formatMinutes(energyWindow());
+    BOOL live = [d boolForKey:kLiveModeKey];
+    NSFont *body = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+    NSFont *head = [NSFont systemFontOfSize:NSFont.systemFontSize weight:NSFontWeightSemibold];
+    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+    ps.paragraphSpacing = 6;
+    NSMutableAttributedString *s = [NSMutableAttributedString new];
+    void (^h)(NSString *) = ^(NSString *t) {
+      [s appendAttributedString:[[NSAttributedString alloc] initWithString:[t stringByAppendingString:@"\n"]
+                                                                attributes:@{NSFontAttributeName : head, NSParagraphStyleAttributeName : ps,
+                                                                             NSForegroundColorAttributeName : NSColor.labelColor}]];
+    };
+    void (^p)(NSString *) = ^(NSString *t) {
+      [s appendAttributedString:[[NSAttributedString alloc] initWithString:[t stringByAppendingString:@"\n"]
+                                                                attributes:@{NSFontAttributeName : body, NSParagraphStyleAttributeName : ps,
+                                                                             NSForegroundColorAttributeName : NSColor.labelColor}]];
+    };
+
+    h(@"Menu bar");
+    p(live ? @"Live is on: the values are measured every second and shown exactly as measured."
+           : @"The values are measured every 2 seconds. To save energy, the menu bar only changes when a value has "
+             @"moved noticeably – CPU and GPU by 2 percentage points, RAM by 2 (from 70 %: 1), the watts by 0.5 W "
+             @"(from 10 W: 1 W) – and after one minute at the latest. So a value can be off by that much for up "
+             @"to a minute. Turn on Live (Settings) or open a menu to see every measurement as it is.");
+    p(@"CPU: how busy the processor was, on average since the last measurement. GPU: how busy the graphics chip "
+      @"is, as its driver reports it. Both are rounded to whole percent.");
+    p(@"RAM: memory in use, counted like Activity Monitor's “Memory Used”: apps, what the system needs itself, and "
+      @"compressed memory. Files macOS only keeps in memory to be faster don't count – that memory is freed "
+      @"as soon as an app needs it.");
+    p(@"Watts: what the whole Mac draws right now – chip, display, SSD, Wi-Fi, everything – as its own power "
+      @"sensor reports it. It moves a lot, because even opening a window costs power for a moment.");
+    p(@"Battery Wh: the energy left in the battery. The battery's own figure jumps under load, so the app smooths "
+      @"it and only shows a change of 0.6 Wh or more.");
+    p(@"Temperatures and fans: straight from the Mac's sensors; “avg” is the average of all CPU (GPU) sensors, "
+      @"“max” the hottest one.");
+
+    h(@"Energy menu: how the shares are calculated");
+    p(@"For every running program, macOS keeps a meter of how much energy its work on the processor has used – "
+      @"like an electricity meter per program. For the graphics chip it only measures the total, plus how long "
+      @"each program used the chip; the app divides the graphics energy by that time.");
+    p([NSString stringWithFormat:@"Every 10 seconds the app notes all meter readings. When you open the menu, it "
+                                 @"compares the readings now with those from %@ ago: what an app used in between, "
+                                 @"divided by what all apps used together, is its share. The shares (with "
+                                 @"“Other apps”) add up to 100 %%.", window]);
+    p([NSString stringWithFormat:@"The time is %@ (Energy over), give or take 5 seconds. Right after the app "
+                                 @"starts there are fewer readings – the title then shows the time measured so far, "
+                                 @"e.g. “last 40 s”.", window]);
+    p(@"Only processor and graphics chip count. Display, Wi-Fi, SSD and memory belong to no app, so the shares are "
+      @"not shares of the watts in the menu bar.");
+    p(@"Helpers that belong to an app (web content, background parts) are added to that app. Programs that ended "
+      @"within the time are missing; programs started within it count from their start.");
+
+    h(@"RAM menu");
+    p(@"The memory each app uses right now, its helpers included – the same as the “Memory” column in "
+      @"Activity Monitor.");
+    [s deleteCharactersInRange:NSMakeRange(s.length - 1, 1)];
+    return s;
+}
+
+// Scrollable text, so a long explanation doesn't make the window taller than the other pages.
+- (NSTextView *)advText:(NSAttributedString *)text {
+    NSScrollView *sv = [NSTextView scrollableTextView];
+    NSTextView *tv = sv.documentView;
+    tv.editable = NO;
+    tv.drawsBackground = NO;
+    tv.textContainerInset = NSMakeSize(0, 2);
+    [tv.textStorage setAttributedString:text];
+    sv.drawsBackground = NO;
+    sv.borderType = NSNoBorder;
+    sv.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [sv.widthAnchor constraintEqualToConstant:kAdvWidth - 40],
+        [sv.heightAnchor constraintEqualToConstant:330],
+    ]];
+    [_advStack addArrangedSubview:sv];
+    return tv;
+}
+
+- (void)updateValuesText {
+    if (_valuesText) [_valuesText.textStorage setAttributedString:[self valuesExplanation]];
 }
 
 - (NSView *)topAppsControl {
@@ -780,6 +895,7 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 
 - (void)liveSwitched:(NSSwitch *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:kLiveModeKey];
+    [self updateValuesText];
 }
 
 - (void)showSwitched:(NSSwitch *)sender {
@@ -1255,7 +1371,7 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 // ⌘ held while collapsed: show the hidden icons until ⌘ and the mouse are released.
 - (void)flagsChanged:(NSEvent *)e {
     BOOL cmd = (e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask) == NSEventModifierFlagCommand;
-    if (cmd && self.collapsed && !_peeking) {
+    if (cmd && self.collapsed && !_peeking && [NSUserDefaults.standardUserDefaults boolForKey:kPeekKey]) {
         _peeking = YES;
         [self showCollapsed:NO];
     } else if (!cmd && _peeking) {

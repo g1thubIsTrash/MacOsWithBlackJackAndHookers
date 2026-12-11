@@ -297,7 +297,10 @@ TBProcSample *procs_sample(double window) {
     }
     cur.footprint = nil; // not needed in the history
     remember(cur, window);
-    return [[TBProcSample alloc] initWithGroups:byApp.allValues energyReady:seconds > 0 span:seconds];
+    // Once the history reaches back the whole window, the menu says “last 1 min” – the baseline
+    // closest to it is up to kHistoryStep/2 off, which isn't worth a jumping title.
+    BOOL full = history.count && (cur->time - history.firstObject->time) / 1e9 >= window - 1;
+    return [[TBProcSample alloc] initWithGroups:byApp.allValues energyReady:seconds > 0 span:full ? window : seconds];
 }
 
 static NSArray<TBProc *> *topOf(NSArray<TBProc *> *groups, TBProcSort sort, NSUInteger n) {

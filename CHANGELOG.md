@@ -26,10 +26,14 @@ for new features).
 - Energy menu: each app's share over the last x minutes (Advanced Settings → Menu Bar → Energy over,
   30 s – 30 min in half minutes, default 1 min). The app keeps the energy counters every 10 s, so the
   menu shows the whole time right away instead of jumpy values from the last seconds.
+  Right after launch the title shows the time measured so far (“last 40 s”), from then on “last 1 min”.
 - Hiding icons: bar and arrow look like one item “│›” (an invisible separator placed right next to the
   arrow at every launch) – nothing can end up between them. Holding ⌘ shows
   the hidden icons, so icons can be ⌘-dragged into the hidden part also while it is collapsed.
-  CPU/GPU starts in the hidden part on a new install.
+  CPU/GPU starts in the hidden part on a new install. Showing them with ⌘ can be turned off (Advanced Settings → Menu Bar).
+- Settings menu: Restart above Quit.
+- Advanced Settings → About the Values: how exact the values are and how the energy shares are
+  calculated, in plain words; it follows the current settings.
 - Dock: Settings → Dock → Show “Always” keeps the dock visible on every screen all the time; “Auto”
   is the behaviour so far (screen edge or shortcut, hides after a selection).
 
