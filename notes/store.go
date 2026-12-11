@@ -68,6 +68,7 @@ type store struct {
 	dir       string     // current account
 	state     syncState
 	conflicts map[string]string // note → conflict copy (the other version), both relative paths
+	kinds     map[string]int    // note → kind chosen at creation (kinds.go)
 	fresh     []string          // notes that got a conflict since the UI last asked
 	dirty     bool              // local changes since the last sync started
 	dav       *dav
@@ -339,6 +340,7 @@ func (s *store) writeLocked(rel, text string) (string, error) {
 	}
 	p := join(folder, name)
 	s.movedConflicts(rel, p)
+	s.movedKinds(rel, p)
 	return p, nil
 }
 
@@ -366,7 +368,9 @@ func (s *store) create(folder string, kind int) (string, error) {
 		return "", err
 	}
 	s.dirty = true
-	return join(folder, name), nil
+	p := join(folder, name)
+	s.setKind(p, kind)
+	return p, nil
 }
 
 func (s *store) createFolder(in string) (string, error) {
@@ -411,6 +415,7 @@ func (s *store) rename(rel, name string) (string, error) {
 	s.dirty = true
 	p := join(parent(rel), n)
 	s.movedConflicts(rel, p)
+	s.movedKinds(rel, p)
 	return p, nil
 }
 
@@ -440,6 +445,7 @@ func (s *store) move(rel, dest string) (string, error) {
 	s.dirty = true
 	p := join(dest, n)
 	s.movedConflicts(rel, p)
+	s.movedKinds(rel, p)
 	return p, nil
 }
 
@@ -451,6 +457,7 @@ func (s *store) remove(rel string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.dirty = true
+	s.movedKinds(rel, "")
 	return os.RemoveAll(s.abs(rel))
 }
 
@@ -458,7 +465,18 @@ func (s *store) remove(rel string) error {
 
 // keepConflict saves other (the server's version of note rel) as a conflict copy next to it
 // and remembers the pair until the user resolves it.
+// A note has at most one copy: a further conflict replaces the content of the existing one.
 func (s *store) keepConflict(rel string, other []byte) error {
+	if cp, ok := s.conflicts[rel]; ok {
+		if _, err := os.Stat(s.abs(cp)); err == nil {
+			if err := writeAtomic(s.abs(cp), other); err != nil {
+				return err
+			}
+			s.fresh = append(s.fresh, rel)
+			s.dirty = true
+			return nil
+		}
+	}
 	dir := filepath.Dir(s.abs(rel))
 	ext := path.Ext(rel)
 	name := uniqueName(dir, strings.TrimSuffix(path.Base(rel), ext)+" (conflict "+time.Now().Format("2006-01-02 15-04")+")", ext, "")
@@ -467,6 +485,9 @@ func (s *store) keepConflict(rel string, other []byte) error {
 	}
 	if s.conflicts == nil {
 		s.conflicts = map[string]string{}
+	}
+	if k, ok := s.kinds[rel]; ok {
+		s.setKind(join(parent(rel), name), k)
 	}
 	s.conflicts[rel] = join(parent(rel), name)
 	s.fresh = append(s.fresh, rel)
@@ -638,6 +659,7 @@ func (s *store) configure(id, rawURL, user, pass string) {
 	s.dir = filepath.Join(s.base, id)
 	os.MkdirAll(s.dir, 0o700)
 	s.loadConflicts()
+	s.loadKinds()
 	if rawURL == "" {
 		s.mu.Unlock()
 		notify(changeFiles | changeStatus)
@@ -907,6 +929,33 @@ func (r *syncRun) syncFile(name string) error {
 		setState(etag, hashOf(data))
 		return nil
 	}
+	// A new ETag doesn't always mean new content: servers re-tag a file after it was written
+	// (Nextcloud shares, for example). If the content is still what was synced last time, it
+	// is no change – otherwise every edit here would become a conflict.
+	var fetched []byte
+	if known && onServer && remoteChanged && (localChanged || !local) {
+		data, etag, err := d.get(ctx, name)
+		if err != nil {
+			return err
+		}
+		if hashOf(data) == prev.Hash {
+			remoteChanged = false
+			if etag == "" {
+				etag = rf.etag
+			}
+			prev.ETag, rf.etag = etag, etag
+			r.remote.files[name] = rf
+			s.mu.Lock()
+			if fs, ok := s.state.Files[name]; ok {
+				fs.ETag = etag
+				s.state.Files[name] = fs
+			}
+			s.mu.Unlock()
+		} else {
+			fetched = data
+		}
+	}
+
 	// download writes the server version – unless the note was edited locally meanwhile.
 	download := func() error {
 		data, etag, err := d.get(ctx, name)
@@ -940,9 +989,12 @@ func (r *syncRun) syncFile(name string) error {
 			return upload(prev.ETag)
 		}
 		// Both changed (or first sync with a note of the same name on both sides).
-		data, etag, err := d.get(ctx, name)
-		if err != nil {
-			return err
+		data, etag := fetched, rf.etag
+		if data == nil {
+			var err error
+			if data, etag, err = d.get(ctx, name); err != nil {
+				return err
+			}
 		}
 		if hashOf(data) == lh { // same content
 			s.mu.Lock()
@@ -951,7 +1003,7 @@ func (r *syncRun) syncFile(name string) error {
 			return nil
 		}
 		s.mu.Lock()
-		err = s.keepConflict(name, data)
+		err := s.keepConflict(name, data)
 		s.mu.Unlock()
 		if err != nil {
 			return err

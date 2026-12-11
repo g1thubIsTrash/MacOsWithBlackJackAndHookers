@@ -7,8 +7,9 @@ import (
 	"unicode/utf8"
 )
 
-// The type of a note is not stored anywhere: it follows from the content, so the files stay
-// plain Markdown (compatible with the Nextcloud Notes app). The title line doesn't count.
+// The type of a note is chosen when it is created and kept on this Mac (kinds.go); the files stay
+// plain Markdown (compatible with the Nextcloud Notes app). For notes without a stored type it
+// follows from the content. The title line doesn't count.
 const (
 	kindText     = 0 // text, may contain lists and to-do lists
 	kindTodo     = 1 // only "- [ ]" / "- [x]" lines

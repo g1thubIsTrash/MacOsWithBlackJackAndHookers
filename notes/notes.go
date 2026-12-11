@@ -85,12 +85,12 @@ func notesWrite(p, text, base *C.char) *C.char {
 	return nodeJSON(st.save(C.GoString(p), C.GoString(text), b))
 }
 
-// notesKind: 0 text, 1 to-do list, 2 list, 3 Markdown (derived from the content).
+// notesKind: 0 text, 1 to-do list, 2 list, 3 Markdown – as chosen when note p was created;
+// derived from text (and then kept) for notes without one. p "" = only derive.
 //
 //export notesKind
-func notesKind(text *C.char) C.int {
-	k, _ := analyze(C.GoString(text))
-	return C.int(k)
+func notesKind(p, text *C.char) C.int {
+	return C.int(st.kind(C.GoString(p), C.GoString(text)))
 }
 
 // notesCreate makes a new note of a kind (see notesKind) in folder ("" = top level).

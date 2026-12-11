@@ -153,51 +153,6 @@ static NSString *serializeList(NSString *title, NSArray<NTItem *> *items, NTMode
     return s;
 }
 
-// Converts a note to another mode; lines keep their indentation as levels.
-static NSString *convertNote(NSString *text, NTMode to) {
-    NSString *title;
-    NSMutableArray<NTItem *> *items = [NSMutableArray array];
-    NTMode from = parseNote(text, &title, items);
-    if (from == to) return text;
-    if (from == NTModeText) {
-        NSArray<NSString *> *lines = [text componentsSeparatedByString:@"\n"];
-        for (NSUInteger i = 1; i < lines.count; i++) {
-            NSString *l = lines[i];
-            NSString *body = [l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
-            if (!body.length) continue;
-            NTItem *it = [NTItem new];
-            it.level = levelOf([l substringToIndex:[l rangeOfString:body].location]);
-            NSRange all = NSMakeRange(0, l.length);
-            NSTextCheckingResult *m = [todoRE() firstMatchInString:l options:0 range:all];
-            if (m) {
-                it.done = ![[l substringWithRange:[m rangeAtIndex:2]] isEqualToString:@" "];
-                body = [l substringWithRange:[m rangeAtIndex:3]];
-            } else if ((m = [bulletRE() firstMatchInString:l options:0 range:all])) {
-                body = [l substringWithRange:[m rangeAtIndex:2]];
-            }
-            it.text = body;
-            [items addObject:it];
-        }
-        normalizeLevels(items);
-    }
-    if (to == NTModeText) {
-        NSMutableString *s = [NSMutableString stringWithFormat:@"%@\n", title];
-        for (NTItem *it in items) {
-            for (NSInteger k = 0; k < it.level; k++) [s appendString:@"  "];
-            [s appendFormat:@"%@\n", it.text];
-        }
-        return s;
-    }
-    if (!items.count) {
-        NTItem *it = [NTItem new];
-        it.text = @"";
-        [items addObject:it];
-    }
-    if (to == NTModeList)
-        for (NTItem *it in items) it.done = NO;
-    return serializeList(title, items, to);
-}
-
 // ---------- List editor ----------
 
 @interface NTFlipped : NSView
@@ -897,7 +852,7 @@ static NTController *controller;
     NSScrollView *_textScroll;
     NTTextView *_text;
     NTListView *_list;
-    NSButton *_modeButton, *_listButton, *_todoButton, *_syncButton;
+    NSButton *_modeButton, *_listButton, *_todoButton, *_syncButton; // _modeButton: shows the type
     NSView *_conflictBar;
     NSRect _editorFrame;
     NSTextField *_status;
@@ -911,7 +866,6 @@ static NTController *controller;
     NSTimer *_saveTimer;                 // pending save after typing
     BOOL _pending;                       // unsaved changes in the editor
     NSString *_baseText;                 // file content the editor started from (conflict check)
-    NSString *_forcedMarkdown;           // new Markdown note: raw editor although it looks like text
     id _resignObserver;
     NSTimer *_disarm;                    // “delete” confirmation runs out
     NSDateFormatter *_time, *_date;
@@ -1029,7 +983,7 @@ static NTController *controller;
     _editorFrame = editor;
     // top right: sync, type, insert list / to-do list (text notes)
     _syncButton = [self symbolButton:@"arrow.triangle.2.circlepath" tip:@"Sync now" action:@selector(syncClicked) x:W - 32];
-    _modeButton = [self symbolButton:@"text.alignleft" tip:@"Text, to-do list or list" action:@selector(showModeMenu:) x:W - 60];
+    _modeButton = [self symbolButton:@"text.alignleft" tip:@"Type" action:nil x:W - 60];
     _todoButton = [self symbolButton:@"checklist" tip:@"Insert to-do list" action:@selector(insertTodo) x:W - 92];
     _listButton = [self symbolButton:@"list.bullet" tip:@"Insert list" action:@selector(insertList) x:W - 118];
     for (NSButton *b in @[ _syncButton, _modeButton, _todoButton, _listButton ]) {
@@ -1476,7 +1430,6 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 // A path moved or was renamed: carry the open note and expanded folders along.
 - (void)movedPath:(NSString *)from to:(NSString *)to {
     NSString *pre = [from stringByAppendingString:@"/"];
-    if ([_forcedMarkdown isEqualToString:from]) _forcedMarkdown = to;
     if ([_current isEqualToString:from]) _current = to;
     else if ([_current hasPrefix:pre]) _current = [to stringByAppendingString:[_current substringFromIndex:from.length]];
     for (NSString *e in _expanded.allObjects)
@@ -1586,14 +1539,13 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 
 // Shows text in the editor for its type (derived from the content).
 - (void)showEditor:(NSString *)text {
-    NTMode m = (NTMode)notesKind((char *)cs(text));
-    if (_forcedMarkdown && [_current isEqualToString:_forcedMarkdown]) m = NTModeMarkdown;
+    NTMode m = (NTMode)notesKind((char *)cs(_current), (char *)cs(text)); // fixed at creation
     _mode = m;
     _textScroll.hidden = !textual(m);
     _list.hidden = textual(m);
     _modeButton.image = [NSImage imageWithSystemSymbolName:modeSymbol(m) accessibilityDescription:@"Type"];
-    _modeButton.enabled = _current != nil && m != NTModeMarkdown;
-    _modeButton.toolTip = m == NTModeMarkdown ? @"Markdown – edited as plain text" : @"Text, to-do list or list";
+    _modeButton.hidden = !_current;
+    _modeButton.toolTip = @[ @"Text note", @"To-do list", @"List", @"Markdown – edited as plain text" ][m];
     _listButton.hidden = _todoButton.hidden = m != NTModeText || !_current; // no lists inside lists
     if (!textual(m)) [_list setNoteText:text mode:m];
     else {
@@ -1619,7 +1571,6 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 
 - (void)open:(NSString *)p {
     [self saveNow];
-    if (![p isEqualToString:_forcedMarkdown]) _forcedMarkdown = nil;
     _current = p;
     NSString *t = take(notesRead((char *)cs(p))) ?: @"";
     [self showEditor:t];
@@ -1703,31 +1654,6 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 }
 
 // Type menu: text, to-do list (checkboxes, Google Keep style) or list (bullets) – converts the note.
-- (void)showModeMenu:(NSButton *)sender {
-    if (!_current) return;
-    NSMenu *m = [NSMenu new];
-    NSArray *names = @[ @"Text", @"To-do List", @"List" ];
-    for (NSInteger i = 0; i < 3; i++) {
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:names[i] action:@selector(modeChosen:) keyEquivalent:@""];
-        it.target = self;
-        it.tag = i;
-        it.image = [NSImage imageWithSystemSymbolName:modeSymbol(i) accessibilityDescription:nil];
-        it.state = i == _mode ? NSControlStateValueOn : NSControlStateValueOff;
-        [m addItem:it];
-    }
-    [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
-}
-
-- (void)modeChosen:(NSMenuItem *)sender {
-    NTMode to = sender.tag;
-    if (!_current || to == _mode) return;
-    [self showEditor:convertNote(self.editorText, to)];
-    _pending = YES;
-    [self saveNow];
-    if (textual(_mode)) [_text.window makeFirstResponder:_text];
-    else [_list focusTitle];
-}
-
 // Plus button: menu of the note types; ⌘N makes a text note.
 - (void)addClicked:(NSButton *)sender {
     if (NSApp.currentEvent.type == NSEventTypeKeyDown) {
@@ -1748,16 +1674,14 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 
 - (void)addChosen:(NSMenuItem *)it { [self addNote:it.tag]; }
 
-// New note of a type: to-do lists and lists start with an empty item (so the type follows from
-// the content); a Markdown note keeps the raw editor until another note is opened.
+// New note of a type; the type stays (notes/kinds.go).
 - (void)addNote:(NTMode)kind {
     [self saveNow];
     NSString *folder = [self targetFolder];
-    NSString *p = take(notesCreate((char *)cs(folder), kind == NTModeMarkdown ? NTModeText : kind));
+    NSString *p = take(notesCreate((char *)cs(folder), kind));
     if (!p) return;
     if (folder.length) [_expanded addObject:folder];
     [self saveExpanded];
-    _forcedMarkdown = kind == NTModeMarkdown ? p : nil;
     _current = p;
     [self reloadTree];
     [self open:p];
@@ -1826,16 +1750,36 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     if (what & 4) [self checkConflicts];
 }
 
+// Changed on disk (sync): replace only the part that differs, so the caret and the scroll
+// position stay where they are. NO if the note's type changed (then the editor is rebuilt).
+- (BOOL)patchEditor:(NSString *)t {
+    if ((NTMode)notesKind((char *)cs(_current), (char *)cs(t)) != _mode) return NO;
+    NSString *cur = _text.string;
+    NSUInteger a = cur.length, b = t.length, p = 0, q = 0;
+    while (p < a && p < b && [cur characterAtIndex:p] == [t characterAtIndex:p]) p++;
+    while (q < a - p && q < b - p && [cur characterAtIndex:a - 1 - q] == [t characterAtIndex:b - 1 - q]) q++;
+    NSRange r = NSMakeRange(p, a - p - q);
+    NSString *repl = [t substringWithRange:NSMakeRange(p, b - p - q)];
+    NSRange sel = _text.selectedRange;
+    NSInteger delta = (NSInteger)repl.length - (NSInteger)r.length;
+    [_text.textStorage replaceCharactersInRange:r withString:repl];
+    if (sel.location >= NSMaxRange(r)) sel.location = (NSUInteger)((NSInteger)sel.location + delta);
+    else if (sel.location > r.location) sel.location = MIN(sel.location, r.location + repl.length);
+    sel.location = MIN(sel.location, _text.string.length);
+    sel.length = MIN(sel.length, _text.string.length - sel.location);
+    _text.selectedRange = sel;
+    [_text.undoManager removeAllActions]; // undo steps refer to the old text
+    return YES;
+}
+
 // Refresh the tree, and the open note if it has no unsaved changes.
 - (void)reloadFromDisk {
     [self reloadTree];
     if (_current && !_pending) {
         NSString *t = take(notesRead((char *)cs(_current)));
         if (t && ![t isEqualToString:_baseText]) {
-            NSRange sel = _text.selectedRange;
-            [self showEditor:t];
+            if (!textual(_mode) || ![self patchEditor:t]) [self showEditor:t];
             _baseText = t;
-            if (textual(_mode)) _text.selectedRange = NSMakeRange(MIN(sel.location, t.length), 0);
         }
     } else if (!_current) {
         NSDictionary *first = [self firstNote:_tree];

@@ -4,6 +4,13 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
+- Notes: no more conflict copies while typing. Servers that re-tag a file after an upload
+  (Nextcloud shares) made every next edit look like a conflict; now a new ETag with unchanged
+  content is no change. A note has at most one conflict copy, a further conflict updates it.
+- Notes: the caret stays where it is when the sync changes the open note – only the changed part
+  is replaced.
+- Notes: the type (text, to-do list, list, Markdown) is chosen when the note is created and stays;
+  typing a “#” or a checkbox no longer switches the editor. The type button only shows the type.
 - Notes: a Nextcloud share link (…/s/…, also password-protected) can be used as a notes server –
   leave the user empty, the password is the share's.
 - Timer & alarm item keeps the position it was dragged to, also after it was hidden; the first time it

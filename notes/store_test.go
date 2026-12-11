@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"golang.org/x/net/webdav"
 )
@@ -435,5 +436,79 @@ func TestSyncCaseOnlyRename(t *testing.T) {
 	}
 	if len(l.files) != 1 || l.files["Foo.md"].etag == "" {
 		t.Fatalf("server has %v", l.files)
+	}
+}
+
+// The server gives an uploaded file a new ETag without changing it (Nextcloud shares): editing on
+// must not turn into conflicts.
+func TestRetaggedUploadIsNoConflict(t *testing.T) {
+	url, srvDir := testServer(t)
+	s := newTestStore(t, url)
+	p, _ := s.write(mustCreate(t, s), "Notes\none")
+	syncOK(t, s)
+	syncOK(t, s)
+	for i, txt := range []string{"Notes\none two", "Notes\none two three", "Notes\nfour"} {
+		// the server re-tags the file (golang webdav: the ETag is mtime + size)
+		f := filepath.Join(srvDir, "Notes", p)
+		later := time.Now().Add(time.Duration(i+1) * time.Hour)
+		if err := os.Chtimes(f, later, later); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.write(p, txt); err != nil {
+			t.Fatal(err)
+		}
+		syncOK(t, s)
+	}
+	if len(s.tree()) != 1 || len(s.conflicts) != 0 {
+		t.Fatalf("conflicts: %v, tree %d", s.conflicts, len(s.tree()))
+	}
+	b, _ := os.ReadFile(filepath.Join(srvDir, "Notes", p))
+	if string(b) != "Notes\nfour" {
+		t.Fatalf("server has %q", b)
+	}
+}
+
+// Real conflicts one after the other: still only one copy per note.
+func TestOneConflictCopyPerNote(t *testing.T) {
+	d := t.TempDir()
+	s := &store{base: d, dir: filepath.Join(d, "acc")}
+	os.MkdirAll(s.dir, 0o700)
+	p, _ := s.write(mustCreate(t, s), "Notes\nmine")
+	for _, other := range []string{"Notes\nserver 1", "Notes\nserver 2", "Notes\nserver 3"} {
+		if err := s.keepConflict(p, []byte(other)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(s.tree()); n != 2 {
+		t.Fatalf("%d notes, want note + one copy", n)
+	}
+	b, _ := os.ReadFile(s.abs(s.conflicts[p]))
+	if string(b) != "Notes\nserver 3" {
+		t.Fatalf("copy has %q", b)
+	}
+}
+
+// The kind chosen at creation stays, whatever is typed.
+func TestKindStays(t *testing.T) {
+	d := t.TempDir()
+	s := &store{base: d, dir: filepath.Join(d, "acc")}
+	os.MkdirAll(s.dir, 0o700)
+	p, _ := s.create("", kindText)
+	p, _ = s.write(p, "Shopping\n- [ ] milk\n- [ ] bread")
+	if k := s.kind(p, "Shopping\n- [ ] milk\n- [ ] bread"); k != kindText {
+		t.Fatalf("kind %d after typing a to-do list, want text", k)
+	}
+	p, _ = s.write(p, "# Heading\n**bold**")
+	if k := s.kind(p, "# Heading\n**bold**"); k != kindText {
+		t.Fatalf("kind %d after renaming, want text", k)
+	}
+	q, _ := s.create("", kindMarkdown)
+	if k := s.kind(q, "New Note\n\n"); k != kindMarkdown {
+		t.Fatalf("markdown note: kind %d", k)
+	}
+	// a note without a stored kind (from the server): derived once
+	os.WriteFile(s.abs("todo.md"), []byte("todo\n- [ ] a"), 0o600)
+	if k := s.kind("todo.md", "todo\n- [ ] a"); k != kindTodo {
+		t.Fatalf("derived kind %d", k)
 	}
 }
