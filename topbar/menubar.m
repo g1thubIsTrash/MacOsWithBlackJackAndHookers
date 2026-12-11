@@ -35,6 +35,7 @@ static NSString *const kToggleKeyKey = @"dock.toggleKey";     // shortcut for �
 static NSString *const kDockPositionKey = @"dock.position"; // bottom | left | right
 static NSString *const kDockModeKey = @"dock.mode";         // dock | linux
 static NSString *const kDockVisibilityKey = @"dock.visibility"; // auto | always
+static NSString *const kDockClockKey = @"dock.clock";           // datetime | time | off (Linux taskbar)
 static NSString *const kDockThemeKey = @"dock.theme";       // default | terminal
 static NSString *const kDockSettingsNotification = @"local.topbar.dockSettingsChanged";
 static NSString *const kEnergyWindowKey = @"menu.energyWindow"; // s, default 60: energy shares over this time
@@ -391,6 +392,15 @@ static BOOL isRightClick(void) {
     [menu addItem:adv];
 
     [menu addItem:NSMenuItem.separatorItem];
+    NSString *update = mb_update_available();
+    if (update) {
+        NSMenuItem *u = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Install Update %@…", update]
+                                                   action:@selector(installUpdate)
+                                            keyEquivalent:@""];
+        u.target = self;
+        u.image = [NSImage imageWithSystemSymbolName:@"arrow.down.circle" accessibilityDescription:nil];
+        [menu addItem:u];
+    }
     NSMenuItem *restart = [[NSMenuItem alloc] initWithTitle:@"Restart" action:@selector(restart) keyEquivalent:@""];
     restart.target = self;
     NSString *reason = mb_restart_reason();
@@ -407,6 +417,10 @@ static BOOL isRightClick(void) {
     quit.target = NSApp;
     [menu addItem:quit];
     return menu;
+}
+
+- (void)installUpdate {
+    dispatch_async(dispatch_get_main_queue(), ^{ mb_update_install(); }); // after the menu has closed
 }
 
 - (void)restart {
@@ -490,9 +504,17 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
         section(@"Dock");
         row(@"File manager", [self fileManagerPopup], @"Always first in the dock and opens the folders from the dock");
         row(@"Shortcut", [self shortcutPopup], @"Toggles the dock between “always show” and “automatically hide”");
+        NSString *clock = [NSUserDefaults.standardUserDefaults stringForKey:kDockClockKey];
+        row(@"Clock (Linux)",
+            [self segments:@[ @"Time & Date", @"Time", @"Off" ]
+                  selected:[clock isEqualToString:@"time"] ? 1 : [clock isEqualToString:@"off"] ? 2 : 0
+                    action:@selector(dockClockChosen:)],
+            @"Clock at the right end of the Linux taskbar (dock at the bottom): time and date, only the time, or none");
     }
     clock_add_settings(section, row);
     notes_add_settings(section, row);
+
+    mb_update_add_settings(section, row);
 
     section(@"About the Values");
     _valuesText = [self advText:[self valuesExplanation]];
@@ -590,7 +612,7 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     if (!icons)
         icons = @{@"Modules" : @"square.grid.2x2", @"Menu Bar" : @"menubar.rectangle", @"Dock" : @"dock.rectangle",
                   @"Calendar" : @"calendar", @"Date" : @"textformat", @"Timer & Alarm" : @"timer", @"Notes" : @"note.text",
-                  @"About the Values" : @"info.circle"};
+                  @"About the Values" : @"info.circle", @"Updates" : @"arrow.down.circle"};
     NSTableCellView *cell = [t makeViewWithIdentifier:@"cell" owner:self];
     if (!cell) {
         cell = [NSTableCellView new];
@@ -978,6 +1000,12 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 
 - (void)themeChosen:(NSSegmentedControl *)sender {
     [NSUserDefaults.standardUserDefaults setObject:sender.selectedSegment == 1 ? @"terminal" : @"default" forKey:kDockThemeKey];
+    [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
+}
+
+- (void)dockClockChosen:(NSSegmentedControl *)sender {
+    NSArray *values = @[ @"datetime", @"time", @"off" ];
+    [NSUserDefaults.standardUserDefaults setObject:values[(NSUInteger)MAX(0, sender.selectedSegment)] forKey:kDockClockKey];
     [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
 }
 
@@ -1570,6 +1598,7 @@ static TBController *controller;
 void mb_init(void) {
     controller = [TBController new];
     [controller setup];
+    mb_update_launch();
 }
 
 int mb_live_mode(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kLiveModeKey] ? 1 : 0; }

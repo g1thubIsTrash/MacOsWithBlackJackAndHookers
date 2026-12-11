@@ -19,6 +19,11 @@ NSMenu *mb_settings_menu(void);
 void mb_restart(void); // quits and opens the app again
 NSString *mb_restart_reason(void); // why a restart is needed (module change, new version), nil if not
 
+// Updates from the GitHub releases (macapp/update.m).
+void mb_update_launch(void);          // check at launch if turned on (Advanced Settings → Updates)
+NSString *mb_update_available(void);  // newer version found by the last check, nil if none
+void mb_update_install(void);         // asks, then installs that version and restarts
+
 // Advanced Settings window (topbar/menubar.m): section() starts a page, row() adds a
 // "label – control" row (tip = tooltip and small explanation below).
 typedef void (^SettingsSection)(NSString *title);
@@ -47,3 +52,5 @@ void clock_add_settings(SettingsSection section, SettingsRow row);
 void clock_popup_menu(NSView *view);    // calendar/timer menu below a view (clock in the Linux taskbar)
 // Notes module (notes/notes.m): WebDAV sync settings in Advanced Settings.
 void notes_add_settings(SettingsSection section, SettingsRow row);
+// Updates page in Advanced Settings (macapp/update.m).
+void mb_update_add_settings(SettingsSection section, SettingsRow row);

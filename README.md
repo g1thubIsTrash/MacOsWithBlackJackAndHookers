@@ -49,6 +49,9 @@ Allow it once: System Settings → Privacy & Security → “Open Anyway”, or 
 xattr -dr com.apple.quarantine /Applications/MacOsWithBlackjackAndHookers.app
 ```
 
+Later versions can be installed from within the app: Advanced Settings → Updates → Check Now (or
+automatically at launch). The app needs to be in a folder you can write to, e.g. `/Applications`.
+
 ## Building it yourself
 
 ### Requirements

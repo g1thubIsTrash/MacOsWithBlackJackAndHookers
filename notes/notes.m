@@ -2055,17 +2055,20 @@ void notes_did_change(int what) {
 void notes_add_settings(SettingsSection section, SettingsRow row) {
     if (!controller) return;
     section(@"Notes");
-    NSButton *add = [NSButton buttonWithTitle:@"Add…" target:controller action:@selector(settingsAdd)];
-    NSMutableArray *views = [NSMutableArray arrayWithObjects:[controller settingsPopup], add, nil];
+    // Popup and buttons in two rows – side by side they don't fit the settings page.
+    NSPopUpButton *popup = [controller settingsPopup];
+    [popup.widthAnchor constraintLessThanOrEqualToConstant:280].active = YES;
+    row(@"Notes on", popup,
+        @"Where the notes are: only on this Mac, or synced with a WebDAV server (Nextcloud …). "
+        @"Switch any time; each server keeps its own notes.");
+    NSMutableArray *views = [NSMutableArray arrayWithObject:[NSButton buttonWithTitle:@"Add…" target:controller action:@selector(settingsAdd)]];
     if (![activeID() isEqualToString:kLocalID]) {
         [views addObject:[NSButton buttonWithTitle:@"Edit…" target:controller action:@selector(settingsEdit)]];
         [views addObject:[NSButton buttonWithTitle:@"Remove" target:controller action:@selector(settingsRemove)]];
     }
-    NSStackView *s = [NSStackView stackViewWithViews:views];
-    s.spacing = 6;
-    row(@"Notes on", s,
-        @"Where the notes are: only on this Mac, or synced with a WebDAV server (Nextcloud …). "
-        @"Switch any time; each server keeps its own notes.");
+    NSStackView *buttons = [NSStackView stackViewWithViews:views];
+    buttons.spacing = 6;
+    row(@"", buttons, @"Add a WebDAV server, or edit or remove the one selected above");
     row(@"Shortcut", mb_hotkey_control(kHotKeyKey),
         @"Opens and closes the notes from anywhere. None by default (⌘⇧N is taken by Finder and browsers).");
     NSString *st = take(notesStatus());

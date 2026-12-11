@@ -28,7 +28,7 @@ extern bool CoreDockGetAutoHideEnabled(void); // private, but stable
 
 static const CGFloat kIcon = 48, kItemPad = 4, kPadV = 7, kSepW = 11, kMargin = 4;
 // Taskbar (“Linux” mode)
-static const CGFloat kBar = 36, kBarIcon = 20, kTaskMax = 190, kTaskMin = 44, kClockW = 118;
+static const CGFloat kBar = 36, kBarIcon = 20, kTaskMax = 190, kTaskMin = 44;
 static const NSTimeInterval kShowDelay = 0.20, kHideDelay = 0.35, kBadgeInterval = 2, kBadgeIntervalAlways = 10;
 static const NSTimeInterval kDoubleTapInterval = 0.4, kMaxTapDuration = 0.3;
 static NSString *const kPinnedAppsKey = @"dock.pinnedApps";
@@ -47,6 +47,10 @@ static NSString *const kFileManagerKey = @"dock.fileManager"; // path of the fil
 // Shortcut for “always show”: cmd | opt | ctrl | shift (double-tap), off,
 // or combo:<keyCode>:<NSEventModifierFlags>:<label>
 static NSString *const kToggleKey = @"dock.toggleKey";
+static NSString *const kClockKey = @"dock.clock"; // Linux taskbar: datetime (default) | time | off
+typedef NS_ENUM(NSInteger, DKClock) { DKClockDateTime, DKClockTime, DKClockOff };
+static DKClock gClock;
+static CGFloat clockWidth(void) { return gClock == DKClockOff ? 0 : gClock == DKClockTime ? 66 : 118; }
 static NSString *const kSettingsNotification = @"local.topbar.dockSettingsChanged";
 
 typedef NS_ENUM(NSInteger, DKPos) { DKPosBottom, DKPosLeft, DKPosRight };
@@ -629,7 +633,8 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
     CGFloat tw = ceil([t sizeWithAttributes:ta].width), dw = ceil([d sizeWithAttributes:da].width);
     CGFloat x = NSWidth(self.bounds) - 12 - tw;
     [t drawAtPoint:NSMakePoint(x, floor((NSHeight(self.bounds) - (tf.ascender - tf.descender)) / 2)) withAttributes:ta];
-    [d drawAtPoint:NSMakePoint(x - 8 - dw, floor((NSHeight(self.bounds) - (df.ascender - df.descender)) / 2)) withAttributes:da];
+    if (gClock == DKClockDateTime)
+        [d drawAtPoint:NSMakePoint(x - 8 - dw, floor((NSHeight(self.bounds) - (df.ascender - df.descender)) / 2)) withAttributes:da];
     if (isTerminal()) DKDrawScanlines(self.bounds);
 }
 @end
@@ -844,6 +849,8 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     gPos = [pos isEqualToString:@"left"] ? DKPosLeft : [pos isEqualToString:@"right"] ? DKPosRight : DKPosBottom;
     gTheme = [theme isEqualToString:@"terminal"] ? DKThemeTerminal : DKThemeDefault; // anything else (including old themes) → Default
     gLinux = [[d stringForKey:kModeKey] isEqualToString:@"linux"];
+    NSString *clock = [d stringForKey:kClockKey];
+    gClock = [clock isEqualToString:@"off"] ? DKClockOff : [clock isEqualToString:@"time"] ? DKClockTime : DKClockDateTime;
     _permanent = [[d stringForKey:kVisibilityKey] isEqualToString:@"always"];
 }
 
@@ -1203,14 +1210,14 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
         else fixed += it.kind == DKKindSeparator ? kSepW : kBar;
         [views addObject:v];
     }
-    CGFloat avail = len - 8 - (vertical ? 0 : kClockW) - fixed;
+    CGFloat avail = len - 8 - (vertical ? 0 : clockWidth()) - fixed;
     CGFloat taskW = tasks ? floor(MAX(kTaskMin, MIN(kTaskMax, avail / tasks))) : 0;
 
     // Folder section at the far end (right before the clock, or at the bottom).
     CGFloat tailLen = 0;
     for (DKItemView *v in views)
         if (v.item.tail) tailLen += v.item.kind == DKKindSeparator ? kSepW : kBar;
-    CGFloat pos = 4, tailStart = len - 4 - (vertical ? 0 : kClockW) - tailLen;
+    CGFloat pos = 4, tailStart = len - 4 - (vertical ? 0 : clockWidth()) - tailLen;
     for (DKItemView *v in views) {
         CGFloat along = v.wide ? taskW : v.item.kind == DKKindSeparator ? kSepW : kBar;
         if (v.item.tail && pos < tailStart) pos = tailStart;
@@ -1223,8 +1230,8 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
         }
         [cv addSubview:v];
     }
-    if (!vertical) {
-        DKClockView *clock = [[DKClockView alloc] initWithFrame:NSMakeRect(len - kClockW, 0, kClockW, kBar)];
+    if (!vertical && gClock != DKClockOff) {
+        DKClockView *clock = [[DKClockView alloc] initWithFrame:NSMakeRect(len - clockWidth(), 0, clockWidth(), kBar)];
         [cv addSubview:clock];
     }
     [w setFrame:frame display:YES];

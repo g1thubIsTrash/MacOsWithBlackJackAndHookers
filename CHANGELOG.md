@@ -63,6 +63,12 @@ for new features).
   are logged to ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.
 
 **Other**
+- Updates (Advanced Settings → Updates): Check Now looks for a newer release on GitHub; after you
+  confirm, the app downloads it, checks it (same app, valid signature), replaces itself and restarts.
+  At launch: Off (default), Ask or Install. A found update also shows in the settings menu.
+- Dock: the clock of the Linux taskbar can show time and date, only the time, or nothing
+  (Advanced Settings → Dock → Clock).
+- Advanced Settings → Notes: the Add/Edit/Remove buttons are in their own row, no longer cut off.
 - README: thanks to SaneBar, MultiScreenDock, Stats and DockDoor, which inspired this app.
 - ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z, ⌘W work in all text fields and windows of the app.
 - Battery Wh in the energy menu no longer jumps with the load: voltage without load (internal
