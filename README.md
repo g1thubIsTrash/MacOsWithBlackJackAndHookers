@@ -112,6 +112,15 @@ At the top you switch between “On this Mac” and WebDAV servers (add, edit, r
 Settings). For Nextcloud the server address is enough: the notes live in the “Notes” folder and show up in
 the Nextcloud Notes app. Each server keeps its own notes; changed on both sides → both versions are kept.
 
+## Thanks
+
+Many thanks to these apps – their ideas inspired this one, and some were borrowed outright:
+
+- **SaneBar** – hiding menu bar icons
+- **MultiScreenDock** – a dock on every screen
+- **[Stats](https://github.com/exelban/stats)** – system stats in the menu bar
+- **[DockDoor](https://github.com/ejbills/DockDoor)** – window previews in the dock
+
 ## Versions
 
 MAJOR.MID.MINOR: MAJOR for breaking changes, MID for new features, MINOR for fixes (from 0.1.0 on).

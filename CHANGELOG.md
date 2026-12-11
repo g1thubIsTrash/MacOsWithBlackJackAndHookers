@@ -42,6 +42,7 @@ for new features).
   are logged to ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.
 
 **Other**
+- README: thanks to SaneBar, MultiScreenDock, Stats and DockDoor, which inspired this app.
 - ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z, ⌘W work in all text fields and windows of the app.
 - Battery Wh in the energy menu no longer jumps with the load: voltage without load (internal
   resistance from the battery gauge, self-calibrated from load jumps – also for aged batteries),
