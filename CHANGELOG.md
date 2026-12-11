@@ -4,6 +4,8 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
+- Notes: the caret no longer jumps to the start of the next line while typing: the text styling
+  (bold title, grey list marks) runs after an edit instead of inside it.
 - Notes: typing no longer produces conflict copies and the caret no longer jumps to the next
   line: the editor kept a reference to its live text as “last saved version”, so every save
   looked like a change from elsewhere.

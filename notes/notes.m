@@ -867,6 +867,7 @@ static NTController *controller;
     NSMutableDictionary<NSString *, NSArray<NSString *> *> *_order; // folder → custom order of names
     NSTimer *_saveTimer;                 // pending save after typing
     BOOL _pending;                       // unsaved changes in the editor
+    NSRange _restyle;                    // text notes: range to style after the current edit
     WKWebView *_preview;                 // Markdown notes: rendered view (toggled with the type button)
     NSString *_baseText;                 // file content the editor started from (conflict check)
     id _resignObserver;
@@ -876,6 +877,7 @@ static NTController *controller;
 
 - (instancetype)init {
     self = [super init];
+    _restyle = NSMakeRange(NSNotFound, 0);
     // First launch: place it next to the date, not on the far left (= hidden part of the menu bar).
     NSString *posKey = @"NSStatusItem Preferred Position tbx.notes";
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -1564,7 +1566,8 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
         _text.lists = m == NTModeText;
         _text.font = font;
         _text.typingAttributes = @{NSFontAttributeName : font, NSForegroundColorAttributeName : NSColor.labelColor};
-        _text.string = text; // text notes are styled in textStorage:willProcessEditing:
+        _text.string = text;
+        [self applyStyle];
         _text.selectedRange = NSMakeRange(0, 0);
         [_text.undoManager removeAllActions];
     }
@@ -1609,11 +1612,32 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
     done(WKNavigationActionPolicyAllow);
 }
 
+// Styling (bold title, grey list marks) happens after an edit, not inside it: attributes set
+// while the text storage processes an edit widen the edited range to whole lines, and the text
+// system then puts the caret at its end – the start of the next line.
 - (void)textStorage:(NSTextStorage *)ts
     willProcessEditing:(NSTextStorageEditActions)actions
                  range:(NSRange)r
         changeInLength:(NSInteger)delta {
-    if ((actions & NSTextStorageEditedCharacters) && _mode == NTModeText && ts.length) styleText(ts, styleRange(ts.string, r));
+    if (!(actions & NSTextStorageEditedCharacters) || _mode != NTModeText) return;
+    BOOL first = _restyle.location == NSNotFound;
+    if (!first) r = NSUnionRange(_restyle, r); // clamped in applyStyle
+    _restyle = r;
+    if (first) dispatch_async(dispatch_get_main_queue(), ^{ [self applyStyle]; }); // edits without textDidChange
+}
+
+- (void)applyStyle {
+    NSRange r = _restyle;
+    _restyle = NSMakeRange(NSNotFound, 0);
+    NSTextStorage *ts = _text.textStorage;
+    if (r.location == NSNotFound || _mode != NTModeText || !ts.length) return;
+    r.location = MIN(r.location, ts.length);
+    r.length = MIN(r.length, ts.length - r.location);
+    NSArray *sel = _text.selectedRanges;
+    [ts beginEditing];
+    styleText(ts, styleRange(ts.string, r));
+    [ts endEditing];
+    _text.selectedRanges = sel;
 }
 
 // A copy: NSTextView's string is the live storage and changes with every keystroke – kept as
@@ -1630,7 +1654,10 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
     [self updateConflictBar];
 }
 
-- (void)textDidChange:(NSNotification *)n { [self scheduleSave]; }
+- (void)textDidChange:(NSNotification *)n {
+    [self applyStyle];
+    [self scheduleSave];
+}
 
 - (BOOL)textView:(NSTextView *)tv doCommandBySelector:(SEL)sel { return tv == _text && [_text listCommand:sel]; }
 
@@ -1814,6 +1841,7 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
     NSRange sel = _text.selectedRange;
     NSInteger delta = (NSInteger)repl.length - (NSInteger)r.length;
     [_text.textStorage replaceCharactersInRange:r withString:repl];
+    [self applyStyle];
     if (sel.location >= NSMaxRange(r)) sel.location = (NSUInteger)((NSInteger)sel.location + delta);
     else if (sel.location > r.location) sel.location = MIN(sel.location, r.location + repl.length);
     sel.location = MIN(sel.location, _text.string.length);
