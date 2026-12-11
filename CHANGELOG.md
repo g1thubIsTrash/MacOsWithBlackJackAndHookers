@@ -22,6 +22,16 @@ for new features).
 - The timer item keeps the position it was dragged to, also after it was hidden; the first time it
   appears next to the date.
 
+**Menu bar and dock**
+- Energy menu: each app's share over the last x minutes (Advanced Settings → Menu Bar → Energy over,
+  30 s – 30 min in half minutes, default 1 min). The app keeps the energy counters every 30 s, so the
+  menu shows the whole time right away instead of jumpy values from the last seconds.
+- Hiding icons: bar and arrow are one item “│›” – nothing can end up between them. Holding ⌘ shows
+  the hidden icons, so icons can be ⌘-dragged into the hidden part also while it is collapsed.
+  CPU/GPU starts in the hidden part on a new install.
+- Dock: Settings → Dock → Show “Always” keeps the dock visible on every screen all the time; “Auto”
+  is the behaviour so far (screen edge or shortcut, hides after a selection).
+
 **Notes**
 - Typing works like in other notes apps: the caret stays where it is (also when the sync changes the
   open note – only the changed part is replaced), and no more conflict copies while typing.

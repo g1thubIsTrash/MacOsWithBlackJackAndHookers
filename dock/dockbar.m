@@ -34,6 +34,7 @@ static const NSTimeInterval kDoubleTapInterval = 0.4, kMaxTapDuration = 0.3;
 static NSString *const kPinnedAppsKey = @"dock.pinnedApps";
 static NSString *const kPinnedOthersKey = @"dock.pinnedOthers";
 static NSString *const kAlwaysVisibleKey = @"dock.alwaysVisible";
+static NSString *const kVisibilityKey = @"dock.visibility"; // auto (edge, shortcut) | always (every screen, all the time)
 static NSString *const kSavedSystemDockKey = @"dock.savedSystemDock";
 static NSString *const kDragType = @"local.topbar.dockitem";
 static NSString *const kFinderID = @"com.apple.finder";
@@ -700,7 +701,8 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     BOOL _badgeBusy;
     DKDockWindow *_popupWindow; // dock the open preview/list belongs to
     DKDockWindow *_holdWindow;  // dock currently being dragged over – stays visible
-    BOOL _alwaysVisible;
+    BOOL _alwaysVisible; // shown until the next selection (shortcut)
+    BOOL _permanent;     // setting “Always”: shown on every screen all the time
     BOOL _suppressed; // after a selection: don't show again until the mouse has left the dock
     NSTimer *_suppressTimer; // checks the mouse position while suppressed
     BOOL _dirty; // apps launched/quit while hidden: rebuild before the dock shows again
@@ -779,7 +781,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 - (void)updateMouseMonitor {
     BOOL anyShown = NO;
     for (DKDockWindow *w in _windows) anyShown |= w.shown;
-    BOOL need = !_alwaysVisible && (anyShown || _suppressed || _holdWindow || preview_visible() || downloads_visible());
+    BOOL need = !self.always && (anyShown || _suppressed || _holdWindow || preview_visible() || downloads_visible());
     if (need && !_moveMonitor) {
         _moveMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged
                                                               handler:^(NSEvent *e) {
@@ -827,7 +829,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 // App launched or quit: the dock only changes visibly while it is shown – otherwise just
 // remember it and rebuild when the mouse reaches the edge (no work for background launches).
 - (void)appsChanged {
-    if (_alwaysVisible || [self anyShown] || _holdWindow) {
+    if (self.always || [self anyShown] || _holdWindow) {
         [self rebuild];
     } else {
         _dirty = YES;
@@ -842,7 +844,10 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     gPos = [pos isEqualToString:@"left"] ? DKPosLeft : [pos isEqualToString:@"right"] ? DKPosRight : DKPosBottom;
     gTheme = [theme isEqualToString:@"terminal"] ? DKThemeTerminal : DKThemeDefault; // anything else (including old themes) → Default
     gLinux = [[d stringForKey:kModeKey] isEqualToString:@"linux"];
+    _permanent = [[d stringForKey:kVisibilityKey] isEqualToString:@"always"];
 }
+
+- (BOOL)always { return _alwaysVisible || _permanent; }
 
 - (void)settingsChanged {
     [self loadSettings];
@@ -1046,7 +1051,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 // In always-on mode the dock is visible all day: poll less often there.
 - (void)updateBadgeTimer {
     BOOL anyShown = [self anyShown];
-    NSTimeInterval interval = _alwaysVisible ? kBadgeIntervalAlways : kBadgeInterval;
+    NSTimeInterval interval = self.always ? kBadgeIntervalAlways : kBadgeInterval;
     if (_badgeTimer && (!anyShown || _badgeTimer.timeInterval != interval)) {
         [_badgeTimer invalidate];
         _badgeTimer = nil;
@@ -1229,7 +1234,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 
 // Taskbar: highlight the active app.
 - (void)activeAppChanged {
-    BOOL anyShown = _alwaysVisible;
+    BOOL anyShown = self.always;
     for (DKDockWindow *w in _windows) anyShown |= w.shown;
     if (anyShown) [self refreshWindowApps]; // a menu bar app may have opened a window (hidden: done on show)
     if (!gLinux) return;
@@ -1242,6 +1247,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 // Should this screen's dock be visible?
 - (BOOL)wantsShown:(DKDockWindow *)w mouse:(NSPoint)p {
     if (w == _holdWindow) return YES;
+    if (_permanent) return YES;
     if (_suppressed) return NO;
     if (_alwaysVisible) return YES;
     if ((preview_visible() || downloads_visible()) && w == _popupWindow) return YES; // preview/list open
@@ -1323,6 +1329,11 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 - (void)dismiss {
     [_hoverTimer invalidate];
     _hoverTimer = nil;
+    if (_permanent) { // stays; only the preview/list closes
+        preview_hide();
+        downloads_hide();
+        return;
+    }
     _suppressed = YES;
     if (_alwaysVisible) {
         _alwaysVisible = NO;
@@ -1359,6 +1370,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 }
 
 - (void)toggleAlwaysVisible {
+    if (_permanent) return; // always shown anyway
     _suppressed = NO;
     if (!_dragItem) _holdWindow = nil; // leftover from an interrupted drag would keep the dock shown
     _alwaysVisible = !_alwaysVisible;
@@ -1594,6 +1606,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
                [weakSelf removeFolder:it.url.path];
              }];
     }
+    if (_permanent) return m; // setting “Always”: nothing to toggle
     [m addItem:NSMenuItem.separatorItem];
     NSString *shortcut = [self toggleKeyLabel];
     NSMenuItem *always = [self addTo:m

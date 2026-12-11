@@ -104,7 +104,11 @@ that use the most memory (× quits an app), energy the battery and the apps that
 </p>
 
 **Energy menu:** each app's share of the energy all apps use for CPU and GPU (display, Wi-Fi, SSD and
-memory belong to no app), plus the battery charge in Wh.
+memory belong to no app) over the last minute – adjustable under Advanced Settings → Energy over –
+plus the battery charge in Wh.
+
+**Hiding icons:** everything left of the arrow `│›` is hidden when you click it (`‹`). To move an icon
+into the hidden part or out of it, hold ⌘ – the hidden icons appear – and ⌘-drag it.
 
 **Calendar:** macOS keeps showing the time; set System Settings → Control Center → Clock Options to
 date “Never” and turn off the weekday, the app shows weekday and date instead. Click the date for the
@@ -153,7 +157,8 @@ the Nextcloud Notes app. Each server keeps its own notes; changed on both sides 
 <img src="docs/images/notes-preview.png" alt="Notes: the same note in the preview" width="440">
 </p>
 
-**Dock:** move the mouse to the screen edge (or press the shortcut) and the dock appears: pinned and
+**Dock:** with Settings → Dock → Show “Auto”, move the mouse to the screen edge (or press the shortcut)
+and the dock appears; with “Always” it stays visible on every screen. It shows pinned and
 running apps, the file manager first. Hover an app for previews of its windows, click one to bring it
 to the front.
 

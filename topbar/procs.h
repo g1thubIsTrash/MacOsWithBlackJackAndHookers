@@ -18,11 +18,14 @@ typedef NS_ENUM(NSInteger, TBProcSort) { TBProcSortEnergy, TBProcSortMemory };
 @interface TBProcSample : NSObject
 @property(readonly) NSArray<TBProc *> *groups;
 @property(readonly) BOOL energyReady;   // was there a previous measurement (energy needs a delta)?
+@property(readonly) double span;        // s: the energy is the average over this time (≈ the window)
 @property(readonly) double totalWatts;  // all processes together
 @property(readonly) double totalMemory; // footprint of all readable processes together
 - (NSArray<TBProc *> *)top:(TBProcSort)sort count:(NSUInteger)n; // main thread (names, icons)
 @end
 
-TBProcSample *procs_sample(void); // new measurement; energy = average since the previous measurement
-void procs_reset(void);           // discard the baseline (when not measuring for a while)
+// New measurement; energy = average over the last `window` seconds (or since the oldest snapshot).
+TBProcSample *procs_sample(double window);
+void procs_record(double window); // keeps a snapshot every 30 s for the window (cheap; no-op in between)
+void procs_reset(void);           // discard the history (power display hidden)
 void procs_quit(pid_t pid);                               // quit the app (gracefully; SIGTERM for processes without an app)

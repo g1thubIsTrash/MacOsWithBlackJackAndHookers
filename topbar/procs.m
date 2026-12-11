@@ -6,11 +6,17 @@
 //        (AppUsage/accumulatedGPUTime of the AGXDeviceUserClient entries in the IORegistry).
 // Memory = sum of ri_phys_footprint (the same number as “Memory” in Activity Monitor).
 // Processes of other users (root) return no rusage values; their GPU share is still counted.
+//
+// Energy over a time window (Advanced Settings, default 1 min): the counters are cumulative, so
+// the share of the last x minutes is the difference to a snapshot taken x minutes ago. Snapshots
+// are kept every 30 s while the power display is shown (procs_record) – the menu shows a full
+// window right away. macOS keeps no per-app energy history that an app could read without root.
 #import "procs.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <IOKit/IOKitLib.h>
 
 #include <libproc.h>
+#include <math.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -37,14 +43,17 @@ static NSArray<TBProc *> *topOf(NSArray<TBProc *> *groups, TBProcSort sort, NSUI
 @implementation TBProcSample {
     NSArray<TBProc *> *_groups;
     BOOL _energyReady;
+    double _span;
 }
-- (instancetype)initWithGroups:(NSArray<TBProc *> *)groups energyReady:(BOOL)ready {
+- (instancetype)initWithGroups:(NSArray<TBProc *> *)groups energyReady:(BOOL)ready span:(double)span {
     if ((self = [super init])) {
         _groups = groups;
         _energyReady = ready;
+        _span = span;
     }
     return self;
 }
+- (double)span { return _span; }
 - (NSArray<TBProc *> *)groups { return _groups; }
 - (BOOL)energyReady { return _energyReady; }
 - (double)totalWatts {
@@ -68,12 +77,25 @@ typedef struct {
     uint64_t energy; // ri_energy_nj
 } sample_t;
 
-static sample_t *prev;
-static int prevCount;
-static uint64_t prevTime;
+// All counters at one moment (sorted by pid).
+@interface TBSnap : NSObject {
+  @public
+    sample_t *samples;
+    int count;
+    uint64_t time; // CLOCK_UPTIME_RAW, ns
+}
+@property(strong) NSDictionary<NSNumber *, NSNumber *> *gpuTime; // pid → accumulatedGPUTime (ns)
+@property(strong) NSDictionary<NSNumber *, NSString *> *gpuNames;
+@property double gpuEnergy;                                      // joules, counter value; < 0 = none
+@property(strong) NSDictionary<NSNumber *, NSNumber *> *footprint; // pid → bytes (current snapshot only)
+@end
+@implementation TBSnap
+- (void)dealloc { free(samples); }
+@end
+
+static NSMutableArray<TBSnap *> *history; // oldest first, every kHistoryStep
+static const double kHistoryStep = 30;    // s
 static NSMutableDictionary<NSString *, NSImage *> *iconCache;
-static NSDictionary<NSNumber *, NSNumber *> *prevGPUTime; // pid → accumulatedGPUTime (ns)
-static double prevGPUEnergy = -1;                         // joules, counter value
 
 // ---------- GPU ----------
 
@@ -185,75 +207,97 @@ static pid_t ownerOf(pid_t pid) {
     return owner > 0 ? owner : pid;
 }
 
-void procs_reset(void) {
-    free(prev);
-    prev = NULL;
-    prevCount = 0;
-    prevTime = 0;
-    prevGPUTime = nil;
-    prevGPUEnergy = -1;
-}
-
-TBProcSample *procs_sample(void) {
+static TBSnap *takeSnap(BOOL withFootprint) {
+    TBSnap *snap = [TBSnap new];
+    snap.gpuEnergy = -1;
     int cap = proc_listallpids(NULL, 0) + 64;
-    if (cap <= 64) return [[TBProcSample alloc] initWithGroups:@[] energyReady:NO];
+    if (cap <= 64) return nil;
     pid_t *pids = malloc(sizeof(pid_t) * cap);
     int n = proc_listallpids(pids, sizeof(pid_t) * cap);
     if (n < 0) n = 0;
-    sample_t *cur = malloc(sizeof(sample_t) * (n ? n : 1));
-    int count = 0;
-
-    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    double seconds = prevTime ? (now - prevTime) / 1e9 : 0;
-    NSMutableDictionary<NSNumber *, TBProc *> *byApp = [NSMutableDictionary dictionary];
-
+    snap->samples = malloc(sizeof(sample_t) * (n ? n : 1));
+    NSMutableDictionary *foot = withFootprint ? [NSMutableDictionary dictionary] : nil;
     for (int i = 0; i < n; i++) {
         struct rusage_info_v6 ri;
         if (pids[i] <= 0 || proc_pid_rusage(pids[i], RUSAGE_INFO_V6, (rusage_info_t *)&ri) != 0) continue;
-        sample_t s = {pids[i], ri.ri_proc_start_abstime, ri.ri_energy_nj};
-        cur[count++] = s;
-
-        TBProc *g = groupFor(byApp, ownerOf(pids[i]));
-        g.memoryBytes += ri.ri_phys_footprint;
-
-        if (seconds > 0 && prev) {
-            sample_t *old = bsearch(&s, prev, prevCount, sizeof(sample_t), cmpSample);
-            if (old && old->start == s.start && s.energy >= old->energy)
-                g.watts += (s.energy - old->energy) / 1e9 / seconds;
-        }
+        snap->samples[snap->count++] = (sample_t){pids[i], ri.ri_proc_start_abstime, ri.ri_energy_nj};
+        foot[@(pids[i])] = @(ri.ri_phys_footprint);
     }
     free(pids);
+    qsort(snap->samples, snap->count, sizeof(sample_t), cmpSample);
+    NSMutableDictionary<NSNumber *, NSString *> *names = [NSMutableDictionary dictionary];
+    snap.gpuTime = gpuTimes(names);
+    snap.gpuNames = names;
+    snap.gpuEnergy = gpuEnergyJoules();
+    snap.footprint = foot;
+    snap->time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return snap;
+}
 
-    // GPU share: split the energy since the last measurement in proportion to GPU time.
-    NSMutableDictionary<NSNumber *, NSString *> *gpuNames = [NSMutableDictionary dictionary];
-    NSDictionary<NSNumber *, NSNumber *> *times = gpuTimes(gpuNames);
-    double energy = gpuEnergyJoules();
-    if (seconds > 0 && prevGPUTime && energy >= 0 && prevGPUEnergy >= 0 && energy >= prevGPUEnergy) {
+// Keeps a snapshot every kHistoryStep, as far back as the longest window.
+static void remember(TBSnap *snap, double window) {
+    if (!snap) return;
+    if (!history) history = [NSMutableArray array];
+    if (history.count && (snap->time - history.lastObject->time) / 1e9 < kHistoryStep - 1) return;
+    [history addObject:snap];
+    while (history.count > 1 && (snap->time - history[1]->time) / 1e9 >= window) [history removeObjectAtIndex:0];
+}
+
+void procs_record(double window) {
+    if (history.count && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - history.lastObject->time) / 1e9 < kHistoryStep - 1)
+        return;
+    remember(takeSnap(NO), window);
+}
+
+void procs_reset(void) { history = nil; }
+
+TBProcSample *procs_sample(double window) {
+    TBSnap *cur = takeSnap(YES);
+    if (!cur) return [[TBProcSample alloc] initWithGroups:@[] energyReady:NO span:0];
+    // Baseline: the snapshot closest to “window ago” (at the start, the oldest there is).
+    TBSnap *base = nil;
+    for (TBSnap *h in history) {
+        double age = (cur->time - h->time) / 1e9;
+        if (age <= 0) continue;
+        if (!base || fabs(age - window) < fabs((cur->time - base->time) / 1e9 - window)) base = h;
+    }
+    double seconds = base ? (cur->time - base->time) / 1e9 : 0;
+    NSMutableDictionary<NSNumber *, TBProc *> *byApp = [NSMutableDictionary dictionary];
+
+    for (int i = 0; i < cur->count; i++) {
+        sample_t s = cur->samples[i];
+        TBProc *g = groupFor(byApp, ownerOf(s.pid));
+        g.memoryBytes += [cur.footprint[@(s.pid)] doubleValue];
+        if (seconds > 0) {
+            sample_t *old = bsearch(&s, base->samples, base->count, sizeof(sample_t), cmpSample);
+            // A process started within the window counts from its start.
+            uint64_t from = old && old->start == s.start && s.energy >= old->energy ? old->energy : 0;
+            g.watts += (s.energy - from) / 1e9 / seconds;
+        }
+    }
+
+    // GPU share: split the energy of the window in proportion to GPU time.
+    double energy = cur.gpuEnergy;
+    if (seconds > 0 && base.gpuTime && energy >= 0 && base.gpuEnergy >= 0 && energy >= base.gpuEnergy) {
         NSMutableDictionary<NSNumber *, NSNumber *> *delta = [NSMutableDictionary dictionary];
         double total = 0;
-        for (NSNumber *pid in times) {
-            double d = times[pid].doubleValue - prevGPUTime[pid].doubleValue;
-            if (d <= 0 || !prevGPUTime[pid]) continue;
+        for (NSNumber *pid in cur.gpuTime) {
+            double d = cur.gpuTime[pid].doubleValue - base.gpuTime[pid].doubleValue;
+            if (d <= 0) continue;
             delta[pid] = @(d);
             total += d;
         }
-        double gpuWatts = (energy - prevGPUEnergy) / seconds;
+        double gpuWatts = (energy - base.gpuEnergy) / seconds;
         if (total > 0)
             for (NSNumber *pid in delta) {
                 TBProc *g = groupFor(byApp, ownerOf(pid.intValue));
                 g.watts += gpuWatts * delta[pid].doubleValue / total;
-                if (!g.name && g.memoryBytes == 0 && g.pid == pid.intValue) g.name = gpuNames[pid]; // root process without rusage
+                if (!g.name && g.memoryBytes == 0 && g.pid == pid.intValue) g.name = cur.gpuNames[pid]; // root process without rusage
             }
     }
-    prevGPUTime = times;
-    prevGPUEnergy = energy;
-
-    qsort(cur, count, sizeof(sample_t), cmpSample);
-    free(prev);
-    prev = cur;
-    prevCount = count;
-    prevTime = now;
-    return [[TBProcSample alloc] initWithGroups:byApp.allValues energyReady:seconds > 0];
+    cur.footprint = nil; // not needed in the history
+    remember(cur, window);
+    return [[TBProcSample alloc] initWithGroups:byApp.allValues energyReady:seconds > 0 span:seconds];
 }
 
 static NSArray<TBProc *> *topOf(NSArray<TBProc *> *groups, TBProcSort sort, NSUInteger n) {

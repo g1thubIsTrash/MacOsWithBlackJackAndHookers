@@ -2,14 +2,14 @@
 // turned off in the settings, + showing/hiding of icons (same principle as SaneBar/Hidden Bar).
 //
 // Default order (left to right):
-//   [hidden icons]  │  ‹  [CPU/GPU] [RAM] [W]
+//   [hidden icons] [CPU/GPU]  │›  [RAM] [W]
 // Every item can be moved with ⌘-drag; its position is saved.
-// Everything left of the separator “│” is hidden by widening the separator to 10,000 pt,
-// which pushes the icons off screen (see “Hiding”).
+// Everything left of the arrow “│›” is hidden by widening the arrow's item to 10,000 pt,
+// which pushes the icons off screen (see “Hiding”). Holding ⌘ shows them, to drag icons in.
 //
 // Menus: power → battery + most energy-hungry apps, RAM → usage + most memory-hungry apps,
-// CPU/GPU → temperatures. Apps are only measured while a menu is open; the last measurement
-// is kept as a baseline for 30 s afterwards so that switching menus shows values immediately.
+// CPU/GPU → temperatures. Apps are measured while a menu is open; for the energy shares over
+// the last x minutes, the energy counters are also kept every 30 s (procs.m).
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
@@ -22,6 +22,27 @@
 
 static const CGFloat kCollapsedLength = 10000;
 static const CGFloat kHeight = 22;
+static const CGFloat kToggleWidth = 22; // “│›”
+
+// Draws a template image in the menu bar's text color; clicks go through to the status button.
+@interface TBIconView : NSView
+@property(nonatomic, strong) NSImage *image;
+@end
+@implementation TBIconView
+- (void)setImage:(NSImage *)image {
+    _image = image;
+    self.needsDisplay = YES;
+}
+- (NSView *)hitTest:(NSPoint)p { return nil; }
+- (void)drawRect:(NSRect)r {
+    if (!_image) return;
+    NSRect f = NSMakeRect(NSWidth(self.bounds) - _image.size.width, round((NSHeight(self.bounds) - _image.size.height) / 2),
+                          _image.size.width, _image.size.height);
+    [_image drawInRect:f];
+    [NSColor.labelColor set];
+    NSRectFillUsingOperation(f, NSCompositingOperationSourceAtop);
+}
+@end
 static NSString *const kCollapsedKey = @"collapsed";
 // Settings (right-click on a menu bar icon). The dock reads its settings from the same
 // defaults; after a change it receives kDockSettingsNotification.
@@ -31,8 +52,18 @@ static NSString *const kFileManagerKey = @"dock.fileManager"; // path of the app
 static NSString *const kToggleKeyKey = @"dock.toggleKey";     // shortcut for “always show dock”
 static NSString *const kDockPositionKey = @"dock.position"; // bottom | left | right
 static NSString *const kDockModeKey = @"dock.mode";         // dock | linux
+static NSString *const kDockVisibilityKey = @"dock.visibility"; // auto | always
 static NSString *const kDockThemeKey = @"dock.theme";       // default | terminal
 static NSString *const kDockSettingsNotification = @"local.topbar.dockSettingsChanged";
+static NSString *const kEnergyWindowKey = @"menu.energyWindow"; // s, default 60: energy shares over this time
+static double energyWindow(void) {
+    double v = [NSUserDefaults.standardUserDefaults doubleForKey:kEnergyWindowKey];
+    return v >= 30 ? MIN(v, 1800) : 60;
+}
+static NSString *formatMinutes(double secs) { // 30 s, 1 min, 1.5 min
+    if (secs < 59.5) return [NSString stringWithFormat:@"%.0f s", secs];
+    return [NSString stringWithFormat:@"%g min", round(secs / 30) / 2];
+}
 static NSString *const kTopAppsKey = @"menu.topApps"; // apps listed in the RAM and energy menus
 static const NSInteger kTopAppsMin = 3, kTopAppsMax = 20, kTopAppsDefault = 5;
 static NSUInteger topApps(void) {
@@ -188,11 +219,15 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
 @end
 
 @interface TBController : NSObject <NSMenuDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate>
-@property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle, *separator;
+@property(strong) NSStatusItem *cpuGpu, *ram, *power, *toggle;
 @property BOOL collapsed;
 @end
 
 @implementation TBController {
+    NSMenuItem *_energySection; // “App Energy · last 1 min”
+    TBIconView *_toggleIcon; // “│›” / “‹” at the right end of the toggle item
+    id _flagsMonitor;
+    BOOL _peeking;           // collapsed, shown while ⌘ is held
     NSWindow *_advanced; // Advanced Settings window
     NSStackView *_advStack;                      // page being filled by section()/row()
     NSMutableArray<NSArray *> *_advPages;          // @[title, stack]
@@ -245,17 +280,26 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
         kShowKeys[2] : @YES
     }];
 
-    // Items created first are placed furthest to the right.
+    // Items created first are placed furthest to the right (when they have no saved position yet):
+    // CPU/GPU starts in the hidden part, left of the arrow.
     NSStatusBar *bar = NSStatusBar.systemStatusBar;
     self.power = [self statsItem:@"tbx.power" kind:TBMenuPower bar:bar];
     self.ram = [self statsItem:@"tbx.ram" kind:TBMenuMemory bar:bar];
-    self.cpuGpu = [self statsItem:@"tbx.cpugpu" kind:TBMenuTemps bar:bar];
-    self.toggle = [bar statusItemWithLength:NSVariableStatusItemLength];
+    self.toggle = [bar statusItemWithLength:kToggleWidth];
     self.toggle.autosaveName = @"tbx.toggle";
-    self.separator = [bar statusItemWithLength:NSVariableStatusItemLength];
-    self.separator.autosaveName = @"tbx.separator";
-    self.separator.button.image = [self separatorImage];
-    self.separator.button.toolTip = @"Icons left of here are hidden (⌘-drag to move)";
+    _toggleIcon = [TBIconView new];
+    _toggleIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    NSStatusBarButton *tb = self.toggle.button;
+    [tb addSubview:_toggleIcon];
+    [NSLayoutConstraint activateConstraints:@[ // stays at the right end, however wide the item is
+        [_toggleIcon.trailingAnchor constraintEqualToAnchor:tb.trailingAnchor],
+        [_toggleIcon.centerYAnchor constraintEqualToAnchor:tb.centerYAnchor],
+        [_toggleIcon.widthAnchor constraintEqualToConstant:kToggleWidth],
+        [_toggleIcon.heightAnchor constraintEqualToConstant:kHeight],
+    ]];
+    self.cpuGpu = [self statsItem:@"tbx.cpugpu" kind:TBMenuTemps bar:bar];
+    [d removeObjectForKey:@"NSStatusItem Preferred Position tbx.separator"]; // before 0.1.0: own item
+    [d removeObjectForKey:@"NSStatusItem Visible tbx.separator"];
     [self applyVisibility];
 
     [self updateBar:_values];
@@ -263,13 +307,14 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     self.toggle.button.target = self;
     self.toggle.button.action = @selector(toggleClicked:);
     [self.toggle.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
-    self.toggle.button.toolTip = @"Show/hide icons · Right-click: Settings";
+    self.toggle.button.toolTip = @"Show/hide the icons left of here · Hold ⌘ to show them and ⌘-drag icons in · "
+                                 @"Right-click: Settings";
 
-    [self applyCollapsed:NO];
-    // Only once the items are placed can we check whether the separator is left of the arrow.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      [self applyCollapsed:[d boolForKey:kCollapsedKey]];
-    });
+    [self applyCollapsed:[d boolForKey:kCollapsedKey]];
+    // Holding ⌘ shows the hidden icons, so icons can be ⌘-dragged into (or out of) the hidden part.
+    __weak TBController *weakSelf = self;
+    _flagsMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
+                                                           handler:^(NSEvent *e) { [weakSelf flagsChanged:e]; }];
 }
 
 - (CGFloat)width:(NSString *)s font:(NSFont *)f {
@@ -435,6 +480,9 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
         [self segments:@[ @"%", @"GB" ] selected:[NSUserDefaults.standardUserDefaults boolForKey:kRamGBKey] ? 1 : 0 action:@selector(ramUnitChosen:)],
         @"RAM display in the menu bar: percentage or gigabytes used");
     row(@"Top apps", [self topAppsControl], @"How many apps the RAM and energy menus list (3–20)");
+    row(@"Energy over", [self energyWindowControl],
+        @"The energy menu shows each app's share of the energy over this time, in half minutes (30 s – 30 min). "
+        @"The app keeps the counters every 30 s, so the menu shows the whole time right away. Default: 1 min");
 
     if (module_enabled(kModuleDockKey)) {
         section(@"Dock");
@@ -586,6 +634,29 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 }
 
 // Number of apps in the RAM and energy menus: field + stepper (3–20).
+- (NSView *)energyWindowControl {
+    NSTextField *field = [NSTextField labelWithString:formatMinutes(energyWindow())];
+    field.font = [NSFont monospacedDigitSystemFontOfSize:NSFont.systemFontSize weight:NSFontWeightRegular];
+    NSStepper *st = [NSStepper new];
+    st.minValue = 30;
+    st.maxValue = 1800;
+    st.increment = 30;
+    st.doubleValue = energyWindow();
+    st.valueWraps = NO;
+    st.target = self;
+    st.action = @selector(energyWindowStepped:);
+    objc_setAssociatedObject(st, "field", field, OBJC_ASSOCIATION_ASSIGN);
+    NSStackView *box = [NSStackView stackViewWithViews:@[ field, st ]];
+    box.spacing = 6;
+    return box;
+}
+
+- (void)energyWindowStepped:(NSStepper *)sender {
+    [NSUserDefaults.standardUserDefaults setDouble:sender.doubleValue forKey:kEnergyWindowKey];
+    NSTextField *field = objc_getAssociatedObject(sender, "field");
+    field.stringValue = formatMinutes(sender.doubleValue);
+}
+
 - (NSView *)topAppsControl {
     NSInteger n = (NSInteger)topApps();
     NSTextField *field = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld", (long)n]];
@@ -690,6 +761,12 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
                                          selected:[[d stringForKey:kDockModeKey] isEqualToString:@"linux"] ? 1 : 0
                                            action:@selector(modeChosen:)]
                            tooltip:@"Linux: taskbar across the whole screen edge – running apps with names, clock on the right"]];
+    [menu addItem:[self controlRow:@"Show"
+                           control:[self segments:@[ @"Auto", @"Always" ]
+                                         selected:[[d stringForKey:kDockVisibilityKey] isEqualToString:@"always"] ? 1 : 0
+                                           action:@selector(visibilityChosen:)]
+                           tooltip:@"Auto: appears at the screen edge or with the shortcut, hides after a selection · "
+                                   @"Always: visible on every screen all the time"]];
     [menu addItem:[self controlRow:@"Theme"
                            control:[self segments:@[ @"Default", @"Terminal" ]
                                          selected:[[d stringForKey:kDockThemeKey] isEqualToString:@"terminal"] ? 1 : 0
@@ -744,6 +821,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 
 - (void)themeChosen:(NSSegmentedControl *)sender {
     [NSUserDefaults.standardUserDefaults setObject:sender.selectedSegment == 1 ? @"terminal" : @"default" forKey:kDockThemeKey];
+    [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
+}
+
+- (void)visibilityChosen:(NSSegmentedControl *)sender {
+    [NSUserDefaults.standardUserDefaults setObject:sender.selectedSegment == 1 ? @"always" : @"auto" forKey:kDockVisibilityKey];
     [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
 }
 
@@ -969,6 +1051,7 @@ static NSString *keyName(NSEvent *e) {
         [menu addItem:NSMenuItem.separatorItem];
         NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? @"Share of App Energy (CPU + GPU)"
                                                                                     : @"Most Memory-Hungry Apps"];
+        if (kind == TBMenuPower) _energySection = section;
         if (kind == TBMenuPower)
             section.toolTip = @"Each app's share of the energy all apps use for CPU and GPU. Display, Wi-Fi, SSD and "
                               @"memory belong to no app and aren't included.";
@@ -1054,6 +1137,9 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
     TBProcSample *procs = ms.procs;
     TBProcSort sort = kind == TBMenuPower ? TBProcSortEnergy : TBProcSortMemory;
     BOOL waiting = !procs || (sort == TBProcSortEnergy && !procs.energyReady);
+    if (kind == TBMenuPower)
+        _energySection.title = procs.energyReady ? [NSString stringWithFormat:@"App Energy · last %@ (CPU + GPU)", formatMinutes(procs.span)]
+                                                 : @"App Energy (CPU + GPU)";
     NSArray<TBProc *> *top = waiting ? @[] : [procs top:sort count:topApps()];
     double apps = sort == TBProcSortEnergy ? procs.totalWatts : procs.totalMemory;
     for (NSUInteger i = 1; i < rows.count; i++) {
@@ -1137,36 +1223,60 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
 }
 
 // ---------- Hiding ----------
-// Everything left of the separator is hidden by widening the separator to 10,000 pt,
-// which pushes the icons off screen.
+// One item “│›”: collapsed, it is 10,000 pt wide and pushes everything left of it off screen; the
+// arrow stays at its right end. One item, so nothing can end up between bar and arrow.
 
-- (NSImage *)separatorImage {
-    NSImage *img = [NSImage imageWithSize:NSMakeSize(5, 16) flipped:NO drawingHandler:^BOOL(NSRect r) {
-      [[NSColor colorWithWhite:0 alpha:0.6] setFill];
-      NSRectFill(NSMakeRect(2, 0, 1, 16));
+- (NSImage *)toggleImage:(BOOL)collapsed {
+    NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:11 weight:NSFontWeightSemibold];
+    NSImage *chevron = [[NSImage imageWithSystemSymbolName:collapsed ? @"chevron.left" : @"chevron.right"
+                                  accessibilityDescription:@"Show/hide icons"] imageWithSymbolConfiguration:cfg];
+    NSSize cs = chevron.size;
+    NSImage *img = [NSImage imageWithSize:NSMakeSize(kToggleWidth, kHeight) flipped:NO drawingHandler:^BOOL(NSRect r) {
+      CGFloat x = kToggleWidth - cs.width - 3;
+      [chevron drawInRect:NSMakeRect(x, round((kHeight - cs.height) / 2), cs.width, cs.height)];
+      if (!collapsed) { // the bar marks where the hidden part begins
+          [NSColor.blackColor setFill];
+          NSRectFill(NSMakeRect(x - 4, 3, 1, kHeight - 6));
+      }
       return YES;
     }];
     img.template = YES;
     return img;
 }
 
-// Safety check: if the separator is right of the arrow, the arrow itself would disappear.
-- (BOOL)separatorIsLeftOfToggle {
-    NSWindow *s = self.separator.button.window, *t = self.toggle.button.window;
-    if (!s || !t) return NO;
-    return NSMinX(s.frame) < NSMinX(t.frame);
+- (void)applyCollapsed:(BOOL)collapsed {
+    self.collapsed = collapsed;
+    _peeking = NO;
+    [self showCollapsed:collapsed];
+    [NSUserDefaults.standardUserDefaults setBool:collapsed forKey:kCollapsedKey];
 }
 
-- (void)applyCollapsed:(BOOL)collapsed {
-    if (collapsed && ![self separatorIsLeftOfToggle]) collapsed = NO;
-    self.collapsed = collapsed;
-    self.separator.length = collapsed ? kCollapsedLength : NSVariableStatusItemLength;
-    NSImage *chevron = [NSImage imageWithSystemSymbolName:collapsed ? @"chevron.left" : @"chevron.right"
-                                 accessibilityDescription:@"Show/hide icons"];
-    self.toggle.button.image =
-        [chevron imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:11
-                                                                                               weight:NSFontWeightSemibold]];
-    [NSUserDefaults.standardUserDefaults setBool:collapsed forKey:kCollapsedKey];
+- (void)showCollapsed:(BOOL)collapsed {
+    self.toggle.length = collapsed ? kCollapsedLength : kToggleWidth;
+    _toggleIcon.image = [self toggleImage:collapsed];
+}
+
+// ⌘ held while collapsed: show the hidden icons until ⌘ and the mouse are released.
+- (void)flagsChanged:(NSEvent *)e {
+    BOOL cmd = (e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask) == NSEventModifierFlagCommand;
+    if (cmd && self.collapsed && !_peeking) {
+        _peeking = YES;
+        [self showCollapsed:NO];
+    } else if (!cmd && _peeking) {
+        [self endPeek];
+    }
+}
+
+- (void)endPeek {
+    if (!_peeking) return;
+    if (NSEvent.pressedMouseButtons || (NSEvent.modifierFlags & NSEventModifierFlagCommand)) { // still dragging
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+          [self endPeek];
+        });
+        return;
+    }
+    _peeking = NO;
+    if (self.collapsed) [self showCollapsed:YES];
 }
 
 // Template image with right-aligned text lines, so it fits light/dark mode and digits don't jump.
@@ -1305,7 +1415,6 @@ int mb_shown(void) {
 // Runs on the measurement thread, right after tb_read: the per-app values and temperatures
 // for the open menu are measured here, in the same tick as the menu bar values.
 void mb_update(const char **bar, const char **lines, const tb_metrics *m) {
-    static double lastProcs = -INFINITY; // uptime of the last per-app measurement
     NSMutableArray *b = [NSMutableArray array], *l = [NSMutableArray array];
     for (int i = 0; i < MB_BAR_COLS; i++) [b addObject:@(bar[i])];
     for (int i = 0; i < MB_MENU_LINES; i++) [l addObject:@(lines[i])];
@@ -1313,12 +1422,15 @@ void mb_update(const char **bar, const char **lines, const tb_metrics *m) {
     ms.metrics = *m;
     ms.lines = l;
     int kind = gOpenKind;
+    double window = energyWindow();
     if (kind == TBMenuMemory || kind == TBMenuPower) {
-        double now = NSProcessInfo.processInfo.systemUptime;
-        if (now - lastProcs > kKeepBaseline) procs_reset(); // energy baseline too old
-        ms.procs = procs_sample();
-        lastProcs = now;
-    } else if (kind == TBMenuTemps) {
+        ms.procs = procs_sample(window);
+    } else if (mb_shown() & TB_READ_POWER) {
+        procs_record(window); // energy history, so the menu shows the whole window right away
+    } else {
+        procs_reset();
+    }
+    if (kind == TBMenuTemps) {
         tb_temps t;
         tb_read_temps(&t);
         ms.temps = t;
