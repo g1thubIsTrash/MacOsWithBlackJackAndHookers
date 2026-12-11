@@ -427,7 +427,6 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     [_ringing addObjectsFromArray:items];
     [self stayAwake:YES];
     [self showRingPanel];
-    [self remoteCommands:YES];
     if (!_ringTimer) {
         _ringSince = NSDate.date;
         [self playSound];
@@ -442,6 +441,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         }];
         [NSRunLoop.mainRunLoop addTimer:_ringTimer forMode:NSRunLoopCommonModes];
     }
+    [self remoteCommands:YES]; // after the sound started: only a playing app becomes “now playing”
 }
 
 // Looped playback (not single system sounds): only an app that really plays audio becomes the
@@ -528,10 +528,32 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
         NSString *title = @"Alarm";
         for (TMItem *it in _ringing)
             if (it.label.length) title = it.label;
+        // Complete like a music player's entry – the system leaves incomplete ones out of some places.
+        NSImage *icon = [NSImage imageWithSystemSymbolName:@"alarm.fill" accessibilityDescription:nil];
+        NSImage *art = [NSImage imageWithSize:NSMakeSize(300, 300) flipped:NO drawingHandler:^BOOL(NSRect r) {
+          [NSColor.systemOrangeColor setFill];
+          NSRectFill(r);
+          NSImageSymbolConfiguration *cfg = [NSImageSymbolConfiguration configurationWithPointSize:160 weight:NSFontWeightRegular];
+          NSImage *sym = [[icon imageWithSymbolConfiguration:cfg] copy];
+          [sym lockFocus];
+          [NSColor.whiteColor set];
+          NSRectFillUsingOperation((NSRect){NSZeroPoint, sym.size}, NSCompositingOperationSourceAtop);
+          [sym unlockFocus];
+          [sym drawInRect:NSMakeRect((300 - sym.size.width) / 2, (300 - sym.size.height) / 2, sym.size.width, sym.size.height)];
+          return YES;
+        }];
+        MPMediaItemArtwork *artwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:art.size
+                                                                      requestHandler:^NSImage *(CGSize size) { return art; }];
         np.nowPlayingInfo = @{
             MPMediaItemPropertyTitle : title,
             MPMediaItemPropertyArtist : @"Play/pause: snooze 5 min (locked) · stop (unlocked)",
+            MPMediaItemPropertyAlbumTitle : @"Timer & Alarm",
+            MPMediaItemPropertyArtwork : artwork,
+            MPMediaItemPropertyPlaybackDuration : @(kRingMax),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime : @0,
             MPNowPlayingInfoPropertyPlaybackRate : @1,
+            MPNowPlayingInfoPropertyMediaType : @(MPNowPlayingInfoMediaTypeAudio),
+            MPNowPlayingInfoPropertyIsLiveStream : @NO,
         };
         np.playbackState = MPNowPlayingPlaybackStatePlaying;
     } else {
