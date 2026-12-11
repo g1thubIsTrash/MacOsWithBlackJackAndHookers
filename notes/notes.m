@@ -854,7 +854,7 @@ static NTController *controller;
     NSScrollView *_textScroll;
     NTTextView *_text;
     NTListView *_list;
-    NSButton *_modeButton, *_listButton, *_todoButton, *_syncButton; // _modeButton: shows the type
+    NSButton *_modeButton, *_insertButton, *_syncButton; // _modeButton: preview / edit
     NSView *_conflictBar;
     NSRect _editorFrame;
     NSTextField *_status;
@@ -988,10 +988,9 @@ static NTController *controller;
     _editorFrame = editor;
     // top right: sync, type, insert list / to-do list (text notes)
     _syncButton = [self symbolButton:@"arrow.triangle.2.circlepath" tip:@"Sync now" action:@selector(syncClicked) x:W - 32];
-    _modeButton = [self symbolButton:@"text.alignleft" tip:@"Type" action:@selector(modeClicked) x:W - 60];
-    _todoButton = [self symbolButton:@"checklist" tip:@"Insert to-do list" action:@selector(insertTodo) x:W - 92];
-    _listButton = [self symbolButton:@"list.bullet" tip:@"Insert list" action:@selector(insertList) x:W - 118];
-    for (NSButton *b in @[ _syncButton, _modeButton, _todoButton, _listButton ]) {
+    _modeButton = [self symbolButton:@"number" tip:@"Preview" action:@selector(modeClicked) x:W - 60];
+    _insertButton = [self symbolButton:@"plus" tip:@"Insert a to-do list or a list" action:@selector(insertClicked:) x:W - 92];
+    for (NSButton *b in @[ _syncButton, _modeButton, _insertButton ]) {
         b.frame = NSMakeRect(NSMinX(b.frame), H - top + 6, 24, 22);
         [root addSubview:b];
     }
@@ -1556,10 +1555,8 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
     _mode = m;
     _textScroll.hidden = !textual(m);
     _list.hidden = textual(m);
-    _modeButton.image = [NSImage imageWithSystemSymbolName:modeSymbol(m) accessibilityDescription:@"Type"];
     _modeButton.hidden = !_current;
-    _modeButton.toolTip = @[ @"Text note", @"To-do list", @"List", @"Markdown – click: preview / edit" ][m];
-    _listButton.hidden = _todoButton.hidden = m != NTModeText || !_current; // no lists inside lists
+    _insertButton.hidden = m != NTModeText || !_current; // no lists inside lists
     if (!textual(m)) [_list setNoteText:text mode:m];
     else {
         NSFont *font = m == NTModeMarkdown ? [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular] : [NSFont systemFontOfSize:13];
@@ -1579,26 +1576,47 @@ static BOOL isFolder(NSDictionary *n) { return [n[@"type"] isEqualToString:@"fol
 
 static NSString *const kPreviewKey = @"notes.markdownPreview";
 
-- (BOOL)previewing { return _mode == NTModeMarkdown && _current && [NSUserDefaults.standardUserDefaults boolForKey:kPreviewKey]; }
+- (BOOL)previewing { return _current && [NSUserDefaults.standardUserDefaults boolForKey:kPreviewKey]; }
 
-// Markdown notes: the type button switches between editing and the rendered view (remembered).
+// The # button switches every note between editing and the rendered view (remembered).
 - (void)modeClicked {
-    if (_mode != NTModeMarkdown || !_current) return;
+    if (!_current) return;
     [self saveNow];
     [NSUserDefaults.standardUserDefaults setBool:!self.previewing forKey:kPreviewKey];
     [self updatePreview];
-    if (!self.previewing) [_text.window makeFirstResponder:_text];
+    if (self.previewing) return;
+    if (textual(_mode)) [_text.window makeFirstResponder:_text];
+    else [_list focusTitle];
 }
 
 - (void)updatePreview {
     BOOL on = self.previewing;
     _preview.hidden = !on;
-    if (textual(_mode)) _textScroll.hidden = on;
+    _textScroll.hidden = on || !textual(_mode);
+    _list.hidden = on || textual(_mode);
+    _insertButton.hidden = on || _mode != NTModeText || !_current;
+    _modeButton.hidden = !_current;
     _modeButton.contentTintColor = on ? NSColor.controlAccentColor : nil;
-    _modeButton.toolTip = _mode != NTModeMarkdown ? _modeButton.toolTip : on ? @"Markdown preview – click to edit" : @"Markdown – click for the preview";
+    _modeButton.toolTip = on ? @"Preview – click to edit" : @"Click for the preview";
     if (!on) return;
-    if (_text.window.firstResponder == _text) [_text.window makeFirstResponder:nil]; // no typing into the hidden editor
-    [_preview loadHTMLString:take(notesPreview((char *)cs(_text.string))) ?: @"" baseURL:nil];
+    NSResponder *fr = _preview.window.firstResponder; // no typing into the hidden editor
+    if ([fr isKindOfClass:NSView.class] && ([(NSView *)fr isDescendantOf:_textScroll] || [(NSView *)fr isDescendantOf:_list]))
+        [_preview.window makeFirstResponder:nil];
+    [_preview loadHTMLString:take(notesPreview((char *)cs(self.editorText))) ?: @"" baseURL:nil];
+}
+
+// Text notes: + offers the two lists to insert.
+- (void)insertClicked:(NSButton *)sender {
+    NSMenu *m = [NSMenu new];
+    NSArray *titles = @[ @"Insert To-do List", @"Insert List" ], *symbols = @[ @"checklist", @"list.bullet" ];
+    SEL actions[2] = {@selector(insertTodo), @selector(insertList)};
+    for (NSUInteger i = 0; i < 2; i++) {
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:titles[i] action:actions[i] keyEquivalent:@""];
+        it.target = self;
+        it.image = [NSImage imageWithSystemSymbolName:symbols[i] accessibilityDescription:nil];
+        [m addItem:it];
+    }
+    [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, NSHeight(sender.bounds) + 4) inView:sender];
 }
 
 // Links open in the browser; the preview itself only shows the note.
@@ -1760,6 +1778,7 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
     if (!p) return;
     if (folder.length) [_expanded addObject:folder];
     [self saveExpanded];
+    [NSUserDefaults.standardUserDefaults setBool:NO forKey:kPreviewKey]; // a new note is for writing
     _current = p;
     [self reloadTree];
     [self open:p];
