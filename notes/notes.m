@@ -1616,7 +1616,9 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
     if ((actions & NSTextStorageEditedCharacters) && _mode == NTModeText && ts.length) styleText(ts, styleRange(ts.string, r));
 }
 
-- (NSString *)editorText { return textual(_mode) ? _text.string : _list.noteText; }
+// A copy: NSTextView's string is the live storage and changes with every keystroke – kept as
+// _baseText it would silently follow the typing (every save a “conflict”, every reload a jump).
+- (NSString *)editorText { return textual(_mode) ? [_text.string copy] : _list.noteText; }
 
 - (void)open:(NSString *)p {
     [self saveNow];
@@ -1803,7 +1805,7 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
 // position stay where they are. NO if the note's type changed (then the editor is rebuilt).
 - (BOOL)patchEditor:(NSString *)t {
     if ((NTMode)notesKind((char *)cs(_current), (char *)cs(t)) != _mode) return NO;
-    NSString *cur = _text.string;
+    NSString *cur = [_text.string copy];
     NSUInteger a = cur.length, b = t.length, p = 0, q = 0;
     while (p < a && p < b && [cur characterAtIndex:p] == [t characterAtIndex:p]) p++;
     while (q < a - p && q < b - p && [cur characterAtIndex:a - 1 - q] == [t characterAtIndex:b - 1 - q]) q++;

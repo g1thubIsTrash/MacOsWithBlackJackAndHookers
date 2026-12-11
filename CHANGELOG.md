@@ -4,6 +4,9 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
+- Notes: typing no longer produces conflict copies and the caret no longer jumps to the next
+  line: the editor kept a reference to its live text as “last saved version”, so every save
+  looked like a change from elsewhere.
 - Notes: no conflicts and no jumping caret when the server briefly answers with an older version
   of a note (Nextcloud shares): the sync remembers which versions this Mac had; such an answer is
   no change elsewhere, the current text goes up again instead of being overwritten.

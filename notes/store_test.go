@@ -12,6 +12,15 @@ import (
 	"golang.org/x/net/webdav"
 )
 
+// The tests must not write into the app's real log.
+func TestMain(m *testing.M) {
+	dir, _ := os.MkdirTemp("", "notes-log")
+	logDir = func() string { return dir }
+	code := m.Run()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func testServer(t *testing.T) (string, string) {
 	srvDir := t.TempDir()
 	h := &webdav.Handler{FileSystem: webdav.Dir(srvDir), LockSystem: webdav.NewMemLS()}

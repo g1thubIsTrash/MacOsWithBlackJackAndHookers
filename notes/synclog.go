@@ -10,11 +10,10 @@ import (
 // syncLog appends a failed sync to ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log,
 // so errors can be looked at afterwards (the menu only shows the last one). Kept below 512 KB.
 func syncLog(server string, err error) {
-	home, herr := os.UserHomeDir()
-	if herr != nil {
+	dir := logDir()
+	if dir == "" {
 		return
 	}
-	dir := filepath.Join(home, "Library", "Logs", "MacOsWithBlackjackAndHookers")
 	if os.MkdirAll(dir, 0o700) != nil {
 		return
 	}
@@ -28,4 +27,13 @@ func syncLog(server string, err error) {
 	}
 	defer f.Close()
 	fmt.Fprintf(f, "%s  %s\n  %v\n", time.Now().Format("2006-01-02 15:04:05"), server, err)
+}
+
+// logDir: where the log goes; tests set it to a temporary folder.
+var logDir = func() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "Library", "Logs", "MacOsWithBlackjackAndHookers")
 }
