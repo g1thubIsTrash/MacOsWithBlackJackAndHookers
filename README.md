@@ -2,10 +2,19 @@
 
 > **Note:** Everything in this repository – code, UI and this README – was vibe-coded with Claude Opus 5.5.
 
-A lightweight macOS background app that bundles several small tools into one process:
-system stats in the menu bar, a custom dock, a calendar with CalDAV, timers and alarms, and (as a prototype)
-phone calls from an Android phone.
-Written in Go with cgo and Objective-C/Cocoa. The only Go dependencies are `go-ical` and `rrule-go` for the calendar.
+A lightweight macOS menu bar app that bundles several small tools into one process:
+
+- **System stats** in the menu bar – CPU, GPU, RAM and power, with detail menus per app
+- **Calendar** – weekday and date in the menu bar, a month view with events from a CalDAV server
+- **Timers and alarms** – they wake the Mac from sleep and ring on time
+- **Notes** – Markdown notes in the menu bar, synced with Nextcloud or any WebDAV folder
+- **Dock** – a dock or taskbar on every display, with window previews and downloads
+- **Menu bar tidying** – hide the menu bar icons you don't need
+
+<p align="center"><img src="docs/images/menubar.png" alt="Menu bar with CPU/GPU, RAM, notes, power and date" width="475"></p>
+
+Written in Go with cgo and Objective-C/Cocoa. Go dependencies: `go-ical` and `rrule-go` (calendar) and
+`goldmark` (notes preview).
 
 The main goals are low energy use while idle and little memory (under 100 MB).
 As long as no menu is open and the dock is not in use, the app measures and draws only what is necessary.
@@ -78,6 +87,20 @@ which values are shown, dock position, mode and theme.
 and shortcut, calendar account, subscriptions and colors, language and format of the date (English, German,
 system), wake lead and timer presets, notes servers.
 
+<p>
+<img src="docs/images/settings-menu.png" alt="Settings menu" width="258">
+<img src="docs/images/advanced-settings.png" alt="Advanced Settings, Timer &amp; Alarm page" width="460">
+</p>
+
+**Detail menus:** click a value in the menu bar. CPU/GPU shows the temperatures and the fans, RAM the apps
+that use the most memory (× quits an app), energy the battery and the apps that draw the most power.
+
+<p>
+<img src="docs/images/cpu-menu.png" alt="CPU/GPU menu with temperatures and fans" width="300">
+<img src="docs/images/ram-menu.png" alt="RAM menu with the most memory-hungry apps" width="300">
+<img src="docs/images/energy-menu.png" alt="Energy menu with battery and app energy" width="300">
+</p>
+
 **Energy menu:** each app's share of the energy all apps use for CPU and GPU (display, Wi-Fi, SSD and
 memory belong to no app), plus the battery charge in Wh.
 
@@ -92,6 +115,9 @@ Events over several days are drawn as a bar – round ends at a clock time, squa
 The icon left of the month name shows two months side by side; the menu opens again in the mode and month
 it was closed with. Rings pulse around the “today” button while the current month is not shown.
 Double-click a day to create an event on it.
+
+<p><img src="docs/images/calendar.png" alt="Month view with events, timers and alarms" width="300"></p>
+
 Under Advanced Settings → Subscriptions you can add read-only calendars from a URL (`webcal://` or `.ics`),
 e.g. public holidays (one click for Germany). New events always go to the main account.
 
@@ -101,16 +127,35 @@ and rings on time. With the lid closed nothing rings – macOS doesn't allow sou
 rings, the play/pause key (F8) stops it – on the lock screen it snoozes it (5 minutes, adjustable in Advanced Settings and per timer/alarm; stopping
 needs a login there). The quick timer buttons can be changed under Advanced Settings → Timer presets.
 
+<p>
+<img src="docs/images/timer-menu.png" alt="Timer menu with a running timer" width="270">
+<img src="docs/images/new-timer.png" alt="New Timer or Alarm window" width="308">
+<img src="docs/images/ringing.png" alt="Ring window with Snooze and Stop" width="366">
+</p>
+
 **Notes:** click the scroll icon in the menu bar. Left: notes in folders (drag notes and folders to
 move them, double-click a folder to rename it), right: the editor. The first line of a note is its title,
 it saves while you type. `+` creates a note, the folder icon a folder, the trash icon deletes (click twice).
 Notes are sorted alphabetically (folders first); drag them to set your own order.
-The mode button switches a note between text, to-do list (like Google Keep) and plain list: Enter adds an
+The kind of a note – text, to-do list (like Google Keep), plain list or Markdown – is chosen with `+` when
+it is created and stays. In text notes, `+` at the top right inserts a to-do list or a list. The `#`
+button switches every note between editing and a rendered preview. In lists, Enter adds an
 item, ↑/↓ move between items, Tab/⇧Tab indent, ⌥⌘↑/↓ or the ≡ handle move items, checked items move to the
 bottom. Stored as Markdown (`- [ ]` / `- [x]` / `- `, two spaces per level).
 At the top you switch between “On this Mac” and WebDAV servers (add, edit, remove – also in Advanced
 Settings). For Nextcloud the server address is enough: the notes live in the “Notes” folder and show up in
 the Nextcloud Notes app. Each server keeps its own notes; changed on both sides → both versions are kept.
+
+<p>
+<img src="docs/images/notes-edit.png" alt="Notes: editing a Markdown note" width="440">
+<img src="docs/images/notes-preview.png" alt="Notes: the same note in the preview" width="440">
+</p>
+
+**Dock:** move the mouse to the screen edge (or press the shortcut) and the dock appears: pinned and
+running apps, the file manager first. Hover an app for previews of its windows, click one to bring it
+to the front.
+
+<p><img src="docs/images/dock-preview.png" alt="Dock on the left with a window preview" width="262"></p>
 
 ## Thanks
 
