@@ -9,7 +9,7 @@
 //
 // Energy over a time window (Advanced Settings, default 1 min): the counters are cumulative, so
 // the share of the last x minutes is the difference to a snapshot taken x minutes ago. Snapshots
-// are kept every 30 s while the power display is shown (procs_record) – the menu shows a full
+// are kept every 10 s while the power display is shown (procs_record) – the menu shows a full
 // window right away. macOS keeps no per-app energy history that an app could read without root.
 #import "procs.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -94,7 +94,7 @@ typedef struct {
 @end
 
 static NSMutableArray<TBSnap *> *history; // oldest first, every kHistoryStep
-static const double kHistoryStep = 30;    // s
+static const double kHistoryStep = 10;    // s
 static NSMutableDictionary<NSString *, NSImage *> *iconCache;
 
 // ---------- GPU ----------

@@ -9,7 +9,7 @@
 //
 // Menus: power → battery + most energy-hungry apps, RAM → usage + most memory-hungry apps,
 // CPU/GPU → temperatures. Apps are measured while a menu is open; for the energy shares over
-// the last x minutes, the energy counters are also kept every 30 s (procs.m).
+// the last x minutes, the energy counters are also kept every 10 s (procs.m).
 #import <Cocoa/Cocoa.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/runtime.h>
@@ -285,11 +285,9 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     self.toggle.button.toolTip = @"Show/hide the icons left of here · Hold ⌘ to show them and ⌘-drag icons in · "
                                  @"Right-click: Settings";
 
-    [self applyCollapsed:NO];
-    // Only once the items are placed can we check whether the separator is left of the arrow.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      [self applyCollapsed:[d boolForKey:kCollapsedKey]];
-    });
+    // showCollapsed waits until the items are placed (separator left of the arrow) before collapsing.
+    self.collapsed = [d boolForKey:kCollapsedKey];
+    [self showCollapsed:self.collapsed];
     // Holding ⌘ shows the hidden icons, so icons can be ⌘-dragged into (or out of) the hidden part.
     __weak TBController *weakSelf = self;
     _flagsMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged
@@ -461,7 +459,7 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     row(@"Top apps", [self topAppsControl], @"How many apps the RAM and energy menus list (3–20)");
     row(@"Energy over", [self energyWindowControl],
         @"The energy menu shows each app's share of the energy over this time, in half minutes (30 s – 30 min). "
-        @"The app keeps the counters every 30 s, so the menu shows the whole time right away. Default: 1 min");
+        @"The app keeps the counters every 10 s, so the menu shows the whole time right away. Default: 1 min");
 
     if (module_enabled(kModuleDockKey)) {
         section(@"Dock");
