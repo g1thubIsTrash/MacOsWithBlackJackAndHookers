@@ -34,6 +34,12 @@ void mb_keychain_set(NSString *service, NSString *account, NSString *pass, NSStr
 void mb_hotkey_register(NSString *key, dispatch_block_t action);
 NSView *mb_hotkey_control(NSString *key);
 
+// Notifications (macapp.m): one delegate for the whole app, answers go by the prefix of the
+// notification's identifier ("notes.", "alarm."). action is the action identifier (a button's, or
+// the default/dismiss one); the handler runs on the main thread. Without an app bundle: no-op.
+typedef void (^NotificationHandler)(NSString *identifier, NSString *action, NSDictionary *userInfo);
+void mb_notifications_route(NSString *prefix, NotificationHandler handler);
+
 // Adds the settings of the loaded clock modules (calendar, timer).
 void clock_add_settings(SettingsSection section, SettingsRow row);
 void clock_popup_menu(NSView *view);    // calendar/timer menu below a view (clock in the Linux taskbar)

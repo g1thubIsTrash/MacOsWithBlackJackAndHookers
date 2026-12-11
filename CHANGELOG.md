@@ -4,6 +4,9 @@ Versions follow MAJOR.MID.MINOR: MAJOR for big steps, MID for incompatible chang
 
 ## Unreleased
 
+- Timer & alarm: while it rings, a notification with Snooze and Stop buttons – the only thing that
+  shows on the lock screen (Stop there snoozes, stopping needs a login). Notifications of notes and
+  alarm now go through one shared handler.
 - Timer & alarm: while it rings, the play/pause key (F8) stops it; on the lock screen it snoozes it
   for 5 minutes. The alarm sound is real looped playback, so the app is the “now playing” app
   meanwhile: the key reaches only the alarm (not a paused video in the browser), and the controls

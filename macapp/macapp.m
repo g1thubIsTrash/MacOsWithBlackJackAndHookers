@@ -2,8 +2,47 @@
 #include "macapp.h"
 #import "modules.h"
 #import <Security/Security.h>
+#import <UserNotifications/UserNotifications.h>
 
 static NSDictionary<NSString *, NSNumber *> *atLaunch; // module settings as read at launch
+
+// ---------- Notifications ----------
+
+// UNUserNotificationCenter has a single delegate: it hands answers to the module by prefix.
+@interface MBNotificationRouter : NSObject <UNUserNotificationCenterDelegate>
+@property NSMutableDictionary<NSString *, NotificationHandler> *routes;
+@end
+
+@implementation MBNotificationRouter
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+    didReceiveNotificationResponse:(UNNotificationResponse *)response
+             withCompletionHandler:(void (^)(void))done {
+    NSString *ident = response.notification.request.identifier, *action = response.actionIdentifier;
+    NSDictionary *info = response.notification.request.content.userInfo;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      for (NSString *prefix in self.routes)
+          if ([ident hasPrefix:prefix]) self.routes[prefix](ident, action, info);
+    });
+    done();
+}
+
+- (void)userNotificationCenter:(UNUserNotificationCenter *)center
+       willPresentNotification:(UNNotification *)n
+         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
+    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+}
+@end
+
+void mb_notifications_route(NSString *prefix, NotificationHandler handler) {
+    if (!NSBundle.mainBundle.bundleIdentifier) return; // `go run`: no bundle, the center would throw
+    static MBNotificationRouter *router;
+    if (!router) {
+        router = [MBNotificationRouter new];
+        router.routes = [NSMutableDictionary dictionary];
+        UNUserNotificationCenter.currentNotificationCenter.delegate = router;
+    }
+    router.routes[prefix] = [handler copy];
+}
 
 static NSMenuItem *menuItem(NSString *title, SEL action, NSString *key, NSEventModifierFlags mods) {
     NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:key];

@@ -822,7 +822,7 @@ static NSRange styleRange(NSString *str, NSRange edited) {
 // ---------- Controller ----------
 
 @interface NTController : NSObject <NSOutlineViewDataSource, NSOutlineViewDelegate, NSTextViewDelegate, NSTextFieldDelegate,
-                                    NSPopoverDelegate, NSTextStorageDelegate, UNUserNotificationCenterDelegate,
+                                    NSPopoverDelegate, NSTextStorageDelegate,
                                     WKNavigationDelegate>
 @end
 
@@ -901,8 +901,10 @@ static NTController *controller;
     _date.dateStyle = NSDateFormatterShortStyle;
     configureSync();
     [self loadExpanded];
-    if (NSBundle.mainBundle.bundleIdentifier) UNUserNotificationCenter.currentNotificationCenter.delegate = self;
     __weak NTController *weakSelf = self;
+    mb_notifications_route(@"notes.", ^(NSString *ident, NSString *action, NSDictionary *info) {
+      [weakSelf notificationOpened:info];
+    });
     mb_hotkey_register(kHotKeyKey, ^{ [weakSelf toggle]; });
     return self;
 }
@@ -2002,23 +2004,11 @@ static NSString *const kPreviewKey = @"notes.markdownPreview";
                           }];
 }
 
-- (void)userNotificationCenter:(UNUserNotificationCenter *)center
-    didReceiveNotificationResponse:(UNNotificationResponse *)response
-             withCompletionHandler:(void (^)(void))done {
-    NSDictionary *info = response.notification.request.content.userInfo;
+- (void)notificationOpened:(NSDictionary *)info {
     NSString *p = info[@"notesPath"], *acc = info[@"account"];
-    dispatch_async(dispatch_get_main_queue(), ^{
-      if (![p isKindOfClass:NSString.class]) return;
-      if (!self->_popover.shown) [self show];
-      if ([acc isEqualToString:activeID()] && [self find:p in:self->_tree]) [self open:p];
-    });
-    done();
-}
-
-- (void)userNotificationCenter:(UNUserNotificationCenter *)center
-       willPresentNotification:(UNNotification *)n
-         withCompletionHandler:(void (^)(UNNotificationPresentationOptions))done {
-    done(UNNotificationPresentationOptionBanner | UNNotificationPresentationOptionList);
+    if (![p isKindOfClass:NSString.class]) return;
+    if (!_popover.shown) [self show];
+    if ([acc isEqualToString:activeID()] && [self find:p in:_tree]) [self open:p];
 }
 
 // ---------- Advanced Settings ----------
