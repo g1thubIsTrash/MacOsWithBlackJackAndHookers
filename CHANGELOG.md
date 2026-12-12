@@ -4,6 +4,12 @@ Versions follow MAJOR.MID.MINOR (from 0.1.0 on): MAJOR for breaking changes, MID
 MINOR for fixes. Up to 0.0.2 the parts were counted differently (MID for incompatible changes, MINOR
 for new features).
 
+## 0.2.1
+
+- Device batteries: Nag mode (Advanced Settings → Device Batteries) repeats the low-battery
+  notification every 5 minutes as long as a device stays below the limit, instead of only the first
+  time. (A small feature in a MINOR version, to test the in-app update from 0.2.0.)
+
 ## 0.2.0
 
 **Menu bar**
@@ -19,8 +25,7 @@ for new features).
 - Device batteries in the energy menu, above the apps: connected devices that report their battery
   (Bluetooth headphones with both earbuds and case, mouse, keyboard, trackpad …), lowest first.
   Advanced Settings → Device Batteries: Off / All / Below X % (default 20 %), and a notification when
-  a device drops below X % – also with the list turned off (checked every 5 minutes). Nag mode repeats
-  it every 5 minutes as long as the device stays below X %, instead of only the first time.
+  a device drops below X % – also with the list turned off (checked every 5 minutes).
 - Settings menu: Restart above Quit; orange with the reason when a restart is needed (modules turned
   on or off, a new version installed). Advanced Settings → Modules shows it too, with “Restart Now”.
 - Advanced Settings → About the Values: how exact the values are and how the energy shares are
