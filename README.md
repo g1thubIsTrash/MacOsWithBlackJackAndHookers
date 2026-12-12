@@ -86,11 +86,12 @@ On first launch macOS asks for:
 
 ## Usage
 
-Right-clicking any of the stats in the menu bar (or the date) opens the settings:
-which values are shown, dock position, mode and theme.
-“Advanced Settings…” opens a window with the modules and their settings: RAM in % or GB, dock file manager
-and shortcut, calendar account, subscriptions and colors, language and format of the date (English, German,
-system), wake lead and timer presets, notes servers.
+Right-clicking any of the stats in the menu bar (or the date) opens the settings: which values are
+shown, Live mode, Restart and Quit.
+“Advanced Settings…” opens a window with the modules and their settings: RAM in % or GB, energy time
+window, dock position, mode, theme, file manager and shortcut, calendar account, subscriptions and colors,
+language and format of the date (English, German, system), wake lead and timer presets, notes servers,
+device batteries, updates, backup of all settings, and an explanation of how exact the values are.
 
 <p>
 <img src="docs/images/settings-menu.png" alt="Settings menu" width="258">
@@ -113,6 +114,12 @@ plus the battery charge in Wh.
 **Hiding icons:** everything left of the arrow `│›` is hidden when you click it (`‹`). To move an icon
 into the hidden part or out of it, hold ⌘ – the hidden icons appear – and ⌘-drag it (can be turned
 off in Advanced Settings).
+
+**Device batteries:** the energy menu also lists connected devices with their battery level
+(headphones, mouse, keyboard …), lowest first – all, only those below a limit, or none; optionally
+with a notification when one drops below it (Advanced Settings → Device Batteries).
+
+**Backup:** Advanced Settings → Backup exports all settings to a file and imports them again.
 
 **About the Values:** Advanced Settings explains in plain words how exact the numbers are and how the
 energy shares are calculated.
@@ -166,7 +173,7 @@ the Nextcloud Notes app. Each server keeps its own notes; changed on both sides 
 <img src="docs/images/notes-preview.png" alt="Notes: the same note in the preview" width="440">
 </p>
 
-**Dock:** with Settings → Dock → Show “Auto”, move the mouse to the screen edge (or press the shortcut)
+**Dock:** with Advanced Settings → Dock → Show “Auto”, move the mouse to the screen edge (or press the shortcut)
 and the dock appears; with “Always” it stays visible on every screen. It shows pinned and
 running apps, the file manager first. Hover an app for previews of its windows, click one to bring it
 to the front.

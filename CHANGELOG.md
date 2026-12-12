@@ -40,7 +40,7 @@ for new features).
   on or off, a new version installed). The ⌘ watch only runs while that option is on.
 - Advanced Settings → About the Values: how exact the values are and how the energy shares are
   calculated, in plain words; it follows the current settings.
-- Dock: Settings → Dock → Show “Always” keeps the dock visible on every screen all the time; “Auto”
+- Dock: Advanced Settings → Dock → Show “Always” keeps the dock visible on every screen all the time; “Auto”
   is the behaviour so far (screen edge or shortcut, hides after a selection).
 
 **Notes**
@@ -63,6 +63,13 @@ for new features).
   are logged to ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.
 
 **Other**
+- Device batteries in the energy menu, above the apps: connected devices that report their battery
+  (Bluetooth headphones with both earbuds and case, mouse, keyboard, trackpad …), lowest first.
+  Advanced Settings → Device Batteries: Off / All / Below X % (default 20 %), and a notification when
+  a device drops below X % – also with the list turned off (checked every 5 minutes).
+- Backup (Advanced Settings → Backup): export all settings to a file and import them again
+  (passwords stay in the keychain); importing restarts the app.
+- The dock settings (Position, Mode, Show, Theme) moved from the settings menu to Advanced Settings → Dock.
 - Updates (Advanced Settings → Updates): Check Now looks for a newer release on GitHub; after you
   confirm, the app downloads it, checks it (same app, valid signature), replaces itself and restarts.
   At launch: Off (default), Ask or Install. A found update also shows in the settings menu.

@@ -25,6 +25,7 @@ cat > "$APP.app/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSUIElement</key><true/>
   <key>NSUserNotificationAlertStyle</key><string>alert</string>
+  <key>NSBluetoothAlwaysUsageDescription</key><string>Shows the battery level of connected Bluetooth devices (headphones, mouse, keyboard) in the energy menu.</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict></plist>
 EOF

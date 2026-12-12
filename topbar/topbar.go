@@ -5,7 +5,7 @@ package topbar
 
 /*
 #cgo CFLAGS: -fobjc-arc -Wno-unused-command-line-argument
-#cgo LDFLAGS: -framework Cocoa -framework IOKit -framework UniformTypeIdentifiers -lIOReport
+#cgo LDFLAGS: -framework Cocoa -framework IOKit -framework UniformTypeIdentifiers -framework IOBluetooth -framework UserNotifications -lIOReport
 #include <stdlib.h>
 #include "metrics.h"
 #include "menubar.h"

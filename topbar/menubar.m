@@ -16,6 +16,7 @@
 #include "menubar.h"
 #include "metrics.h"
 #import "procs.h"
+#import "devices.h"
 #import "fan.h"
 #import "../macapp/modules.h"
 #include "_cgo_export.h"
@@ -299,6 +300,7 @@ static _Atomic int gOpenKind = -1;   // TBMenuKind of the open menu, -1 = none (
     self.collapsed = [d boolForKey:kCollapsedKey];
     [self showCollapsed:self.collapsed];
     [self updateFlagsMonitor];
+    devices_update_notify();
 }
 
 - (CGFloat)width:(NSString *)s font:(NSFont *)f {
@@ -386,7 +388,6 @@ static BOOL isRightClick(void) {
     NSMenu *menu = [NSMenu new];
     menu.autoenablesItems = NO;
     [self addStatsSettings:menu];
-    if (module_enabled(kModuleDockKey)) [self addDockSettings:menu];
     NSMenuItem *adv = [[NSMenuItem alloc] initWithTitle:@"Advanced Settings…" action:@selector(showAdvanced) keyEquivalent:@","];
     adv.target = self;
     [menu addItem:adv];
@@ -502,6 +503,21 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 
     if (module_enabled(kModuleDockKey)) {
         section(@"Dock");
+        NSUserDefaults *dd = NSUserDefaults.standardUserDefaults;
+        NSArray *positions = @[ @"bottom", @"left", @"right" ];
+        NSUInteger posIndex = [positions indexOfObject:[dd stringForKey:kDockPositionKey] ?: @"bottom"];
+        row(@"Position", // segments in screen order: Left · Bottom · Right
+            [self segments:@[ @"Left", @"Bottom", @"Right" ] selected:posIndex == 1 ? 0 : posIndex == 2 ? 2 : 1 action:@selector(positionChosen:)],
+            @"Which screen edge the dock appears on");
+        row(@"Mode",
+            [self segments:@[ @"Dock", @"Linux" ] selected:[[dd stringForKey:kDockModeKey] isEqualToString:@"linux"] ? 1 : 0 action:@selector(modeChosen:)],
+            @"Linux: taskbar across the whole screen edge – running apps with names, clock on the right");
+        row(@"Show",
+            [self segments:@[ @"Auto", @"Always" ] selected:[[dd stringForKey:kDockVisibilityKey] isEqualToString:@"always"] ? 1 : 0 action:@selector(visibilityChosen:)],
+            @"Auto: appears at the screen edge or with the shortcut, hides after a selection · Always: visible on every screen all the time");
+        row(@"Theme",
+            [self segments:@[ @"Default", @"Terminal" ] selected:[[dd stringForKey:kDockThemeKey] isEqualToString:@"terminal"] ? 1 : 0 action:@selector(themeChosen:)],
+            @"Default: plain · Terminal: green phosphor monitor");
         row(@"File manager", [self fileManagerPopup], @"Always first in the dock and opens the folders from the dock");
         row(@"Shortcut", [self shortcutPopup], @"Toggles the dock between “always show” and “automatically hide”");
         NSString *clock = [NSUserDefaults.standardUserDefaults stringForKey:kDockClockKey];
@@ -514,7 +530,22 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     clock_add_settings(section, row);
     notes_add_settings(section, row);
 
+    section(@"Device Batteries");
+    NSString *devMode = [NSUserDefaults.standardUserDefaults stringForKey:kDevBatteriesKey] ?: @"all";
+    row(@"In energy menu",
+        [self segments:@[ @"Off", @"All", @"Below" ]
+              selected:[devMode isEqualToString:@"off"] ? 0 : [devMode isEqualToString:@"below"] ? 2 : 1
+                action:@selector(devModeChosen:)],
+        @"Battery levels of connected devices (Bluetooth headphones, mouse, keyboard …) above the app list, lowest "
+        @"first. Below: only devices under the value set here");
+    row(@"Below", [self devThresholdControl], @"Limit for “Below” and for the notification (1–99 %). Default: 20 %");
+    row(@"Notify", [self switchFor:kDevNotifyKey action:@selector(devNotifySwitched:) tag:0],
+        @"A macOS notification when a device drops below the limit – also with the list turned off. Checked every 5 "
+        @"minutes; once per device until it was charged");
+    [self advNote:@"Shows devices that tell macOS their battery level. macOS asks once for Bluetooth access."];
+
     mb_update_add_settings(section, row);
+    mb_backup_add_settings(section, row);
 
     section(@"About the Values");
     _valuesText = [self advText:[self valuesExplanation]];
@@ -612,7 +643,8 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     if (!icons)
         icons = @{@"Modules" : @"square.grid.2x2", @"Menu Bar" : @"menubar.rectangle", @"Dock" : @"dock.rectangle",
                   @"Calendar" : @"calendar", @"Date" : @"textformat", @"Timer & Alarm" : @"timer", @"Notes" : @"note.text",
-                  @"About the Values" : @"info.circle", @"Updates" : @"arrow.down.circle"};
+                  @"About the Values" : @"info.circle", @"Updates" : @"arrow.down.circle",
+                  @"Device Batteries" : @"battery.50percent", @"Backup" : @"externaldrive"};
     NSTableCellView *cell = [t makeViewWithIdentifier:@"cell" owner:self];
     if (!cell) {
         cell = [NSTableCellView new];
@@ -704,6 +736,50 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     NSTextField *field = objc_getAssociatedObject(sender, "field");
     field.stringValue = [NSString stringWithFormat:@"%g", sender.doubleValue / 60];
     [self updateValuesText];
+}
+
+- (void)devModeChosen:(NSSegmentedControl *)sender {
+    NSArray *modes = @[ @"off", @"all", @"below" ];
+    [NSUserDefaults.standardUserDefaults setObject:modes[(NSUInteger)MAX(0, sender.selectedSegment)] forKey:kDevBatteriesKey];
+}
+
+- (void)devNotifySwitched:(NSSwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:kDevNotifyKey];
+    devices_update_notify();
+}
+
+// Percent: typed, or arrows in steps of 5.
+- (NSView *)devThresholdControl {
+    NSTextField *field = [NSTextField textFieldWithString:[NSString stringWithFormat:@"%d", devices_threshold()]];
+    field.alignment = NSTextAlignmentRight;
+    field.target = self;
+    field.action = @selector(devThresholdTyped:);
+    [field.widthAnchor constraintEqualToConstant:44].active = YES;
+    NSStepper *st = [NSStepper new];
+    st.minValue = 5;
+    st.maxValue = 95;
+    st.increment = 5;
+    st.integerValue = devices_threshold();
+    st.target = self;
+    st.action = @selector(devThresholdStepped:);
+    objc_setAssociatedObject(st, "field", field, OBJC_ASSOCIATION_ASSIGN);
+    objc_setAssociatedObject(field, "stepper", st, OBJC_ASSOCIATION_ASSIGN);
+    NSStackView *box = [NSStackView stackViewWithViews:@[ field, st, [NSTextField labelWithString:@"%"] ]];
+    box.spacing = 4;
+    return box;
+}
+
+- (void)setDevThreshold:(NSInteger)v field:(NSTextField *)f stepper:(NSStepper *)st {
+    v = MIN(99, MAX(1, v));
+    [NSUserDefaults.standardUserDefaults setInteger:v forKey:kDevBelowKey];
+    f.integerValue = v;
+    st.integerValue = v;
+}
+- (void)devThresholdTyped:(NSTextField *)f {
+    [self setDevThreshold:f.integerValue ?: devices_threshold() field:f stepper:objc_getAssociatedObject(f, "stepper")];
+}
+- (void)devThresholdStepped:(NSStepper *)st {
+    [self setDevThreshold:st.integerValue field:objc_getAssociatedObject(st, "field") stepper:st];
 }
 
 - (void)peekSwitched:(NSSwitch *)sender {
@@ -804,6 +880,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
       @"not shares of the watts in the menu bar.");
     p(@"Helpers that belong to an app (web content, background parts) are added to that app. Programs that ended "
       @"within the time are missing; programs started within it count from their start.");
+
+    h(@"Device batteries");
+    p(@"The battery levels are what each device tells macOS – often only in steps of 5 or 10 %. The list is read "
+      @"when you open the energy menu; for the notification the app checks every 5 minutes. Headphones show both "
+      @"earbuds and the case; the lower earbud decides the order, the case doesn't count as low.");
 
     h(@"RAM menu");
     p(@"The memory each app uses right now, its helpers included – the same as the “Memory” column in "
@@ -920,36 +1001,6 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
         [menu addItem:[self controlRow:kShowNames[i]
                                control:[self switchFor:kShowKeys[i] action:@selector(showSwitched:) tag:i]
                                tooltip:[tips[i] stringByAppendingString:@" · Off: hidden and not measured"]]];
-    [menu addItem:NSMenuItem.separatorItem];
-}
-
-- (void)addDockSettings:(NSMenu *)menu {
-    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Dock"]];
-    NSArray *positions = @[ @"bottom", @"left", @"right" ];
-    NSUInteger posIndex = [positions indexOfObject:[d stringForKey:kDockPositionKey] ?: @"bottom"];
-    // Segments in screen order: Left · Bottom · Right
-    [menu addItem:[self controlRow:@"Position"
-                           control:[self segments:@[ @"Left", @"Bottom", @"Right" ]
-                                         selected:posIndex == 1 ? 0 : posIndex == 2 ? 2 : 1
-                                           action:@selector(positionChosen:)]
-                           tooltip:@"Which screen edge the dock appears on"]];
-    [menu addItem:[self controlRow:@"Mode"
-                           control:[self segments:@[ @"Dock", @"Linux" ]
-                                         selected:[[d stringForKey:kDockModeKey] isEqualToString:@"linux"] ? 1 : 0
-                                           action:@selector(modeChosen:)]
-                           tooltip:@"Linux: taskbar across the whole screen edge – running apps with names, clock on the right"]];
-    [menu addItem:[self controlRow:@"Show"
-                           control:[self segments:@[ @"Auto", @"Always" ]
-                                         selected:[[d stringForKey:kDockVisibilityKey] isEqualToString:@"always"] ? 1 : 0
-                                           action:@selector(visibilityChosen:)]
-                           tooltip:@"Auto: appears at the screen edge or with the shortcut, hides after a selection · "
-                                   @"Always: visible on every screen all the time"]];
-    [menu addItem:[self controlRow:@"Theme"
-                           control:[self segments:@[ @"Default", @"Terminal" ]
-                                         selected:[[d stringForKey:kDockThemeKey] isEqualToString:@"terminal"] ? 1 : 0
-                                           action:@selector(themeChosen:)]
-                           tooltip:@"Default: plain · Terminal: green phosphor monitor"]];
     [menu addItem:NSMenuItem.separatorItem];
 }
 
@@ -1234,6 +1285,7 @@ static NSString *keyName(NSEvent *e) {
         [menu addItem:headItem];
         [rows addObject:head];
         [menu addItem:NSMenuItem.separatorItem];
+        if (kind == TBMenuPower) [self addDeviceBatteries:menu];
         NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:kind == TBMenuPower ? [NSString stringWithFormat:@"App Energy · last %@", formatMinutes(energyWindow())]
                                                                                     : @"Most Memory-Hungry Apps"];
         if (kind == TBMenuPower) _energySection = section;
@@ -1279,6 +1331,30 @@ static NSString *keyName(NSEvent *e) {
     hide.toolTip = @"Show again: right-click an icon → Settings";
     [menu addItem:hide];
     return menu;
+}
+
+// Device batteries above the app list: all connected devices, or only those below X %,
+// lowest first. Read once when the menu opens (levels change slowly).
+- (void)addDeviceBatteries:(NSMenu *)menu {
+    NSString *mode = [NSUserDefaults.standardUserDefaults stringForKey:kDevBatteriesKey] ?: @"all";
+    if ([mode isEqualToString:@"off"]) return;
+    BOOL below = [mode isEqualToString:@"below"];
+    int limit = devices_threshold();
+    NSMutableArray<TBDevice *> *shown = [NSMutableArray array];
+    for (TBDevice *d in devices_read())
+        if (!below || d.percent < limit) [shown addObject:d];
+    if (!shown.count) return;
+    NSMenuItem *section = [NSMenuItem sectionHeaderWithTitle:below ? [NSString stringWithFormat:@"Device Batteries below %d %%", limit]
+                                                                   : @"Device Batteries"];
+    section.toolTip = @"Connected devices that report their battery, lowest first (Advanced Settings → Device Batteries)";
+    [menu addItem:section];
+    for (TBDevice *d in shown) {
+        TBRow *r = [[TBRow alloc] initApp:NO];
+        r.label = d.name;
+        r.value = d.detail;
+        [menu addItem:[self itemWithRow:r]];
+    }
+    [menu addItem:NSMenuItem.separatorItem];
 }
 
 // ---------- Menu content ----------

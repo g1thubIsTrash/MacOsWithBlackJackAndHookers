@@ -54,3 +54,5 @@ void clock_popup_menu(NSView *view);    // calendar/timer menu below a view (clo
 void notes_add_settings(SettingsSection section, SettingsRow row);
 // Updates page in Advanced Settings (macapp/update.m).
 void mb_update_add_settings(SettingsSection section, SettingsRow row);
+// Backup page in Advanced Settings: export/import of all settings (macapp/backup.m).
+void mb_backup_add_settings(SettingsSection section, SettingsRow row);
