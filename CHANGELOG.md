@@ -79,6 +79,8 @@ for new features).
 - Updates (Advanced Settings → Updates): Check Now looks for a newer release on GitHub; after you
   confirm, the app downloads it, checks it (same app, valid signature), replaces itself and restarts.
   At launch: Off (default), Ask or Install. A found update also shows in the settings menu.
+  Channel Stable or Beta: Beta also offers pre-releases (shown as “beta”); 0.2.0-beta.1 counts as
+  older than 0.2.0.
 - Dock: the clock of the Linux taskbar can show time and date, only the time, or nothing
   (Advanced Settings → Dock → Clock).
 - Advanced Settings → Notes: the Add/Edit/Remove buttons are in their own row, no longer cut off.

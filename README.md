@@ -51,6 +51,7 @@ xattr -dr com.apple.quarantine /Applications/MacOsWithBlackjackAndHookers.app
 
 Later versions can be installed from within the app: Advanced Settings → Updates → Check Now (or
 automatically at launch). The app needs to be in a folder you can write to, e.g. `/Applications`.
+Channel “Beta” also offers pre-releases (GitHub releases marked as pre-release, tag e.g. `v0.2.0-beta.1`).
 
 ## Building it yourself
 
