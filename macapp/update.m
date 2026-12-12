@@ -1,12 +1,13 @@
 // Updates from the GitHub releases of the project.
 //
-// - Check: the latest release (GitHub API, no account needed). Newer = its tag (“v0.2.0” or
-//   “0.2.0”) is a higher version than CFBundleShortVersionString.
+// - Versions are always MAJOR.MID.MINOR – three numbers, nothing else (tag “v0.3.0” or “0.3.0”).
+//   Tags of any other form are ignored. Newer = higher than CFBundleShortVersionString.
 // - Install: download the release's .zip, unpack it with ditto, check that the app inside has the
 //   same bundle identifier, then a small shell script waits until this process has quit, swaps
 //   the app bundle (the old one is kept until the new one is in place) and opens it again.
 // - Channel: Stable = the latest release; Beta = also pre-releases (GitHub “pre-release” flag), the
-//   highest version of the recent releases wins. Versions like “0.2.0-beta.1” come before “0.2.0”.
+//   highest version of the recent releases wins. A beta is only marked by that flag, not by its
+//   number – so a beta and the release after it need different numbers.
 // - At launch (Advanced Settings → Updates): off (default), check and ask, or install right away.
 //   Errors at launch are only shown on the Updates page, never as a dialog.
 #import "modules.h"
@@ -28,17 +29,27 @@ static NSString *currentVersion(void) {
 
 static BOOL betaChannel(void) { return [NSUserDefaults.standardUserDefaults boolForKey:kBetaKey]; }
 
-// “0.2.0”, “0.2.0-beta.1”: numbers first; with equal numbers the final version beats a pre-release,
-// two pre-releases compare by their suffix (beta.2 > beta.1).
+// “v0.3.0” / “0.3.0” → @[0, 3, 0]; nil for anything that isn't exactly three numbers.
+static NSArray<NSNumber *> *parseVersion(NSString *v) {
+    if ([v hasPrefix:@"v"] || [v hasPrefix:@"V"]) v = [v substringFromIndex:1];
+    NSArray<NSString *> *parts = [v componentsSeparatedByString:@"."];
+    if (parts.count != 3) return nil;
+    NSCharacterSet *nonDigits = NSCharacterSet.decimalDigitCharacterSet.invertedSet;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *p in parts) {
+        if (!p.length || [p rangeOfCharacterFromSet:nonDigits].location != NSNotFound) return nil;
+        [out addObject:@(p.integerValue)];
+    }
+    return out;
+}
+
 static NSComparisonResult compareVersions(NSString *a, NSString *b) {
-    NSRange ra = [a rangeOfString:@"-"], rb = [b rangeOfString:@"-"];
-    NSString *ca = ra.location == NSNotFound ? a : [a substringToIndex:ra.location];
-    NSString *cb = rb.location == NSNotFound ? b : [b substringToIndex:rb.location];
-    NSComparisonResult r = [ca compare:cb options:NSNumericSearch];
-    if (r != NSOrderedSame) return r;
-    if (ra.location == NSNotFound) return rb.location == NSNotFound ? NSOrderedSame : NSOrderedDescending;
-    if (rb.location == NSNotFound) return NSOrderedAscending;
-    return [[a substringFromIndex:ra.location] compare:[b substringFromIndex:rb.location] options:NSNumericSearch];
+    NSArray *va = parseVersion(a) ?: @[ @0, @0, @0 ], *vb = parseVersion(b) ?: @[ @0, @0, @0 ];
+    for (int i = 0; i < 3; i++) {
+        NSComparisonResult r = [va[i] compare:vb[i]];
+        if (r != NSOrderedSame) return r;
+    }
+    return NSOrderedSame;
 }
 
 static NSString *label(NSString *version, BOOL beta) {
@@ -123,7 +134,7 @@ static void check(BOOL manual) {
                                          for (NSDictionary *r in parsed) {
                                              if (![r isKindOfClass:NSDictionary.class] || [r[@"draft"] boolValue]) continue;
                                              NSString *t = r[@"tag_name"];
-                                             if (![t isKindOfClass:NSString.class]) continue;
+                                             if (![t isKindOfClass:NSString.class] || !parseVersion(t)) continue;
                                              NSString *v = [t hasPrefix:@"v"] || [t hasPrefix:@"V"] ? [t substringFromIndex:1] : t;
                                              if (!best || compareVersions(v, best) == NSOrderedDescending) {
                                                  best = v;
@@ -136,9 +147,10 @@ static void check(BOOL manual) {
                                        busy = NO;
                                        [NSUserDefaults.standardUserDefaults setObject:NSDate.date forKey:kLastCheckKey];
                                        NSString *tag = [j isKindOfClass:NSDictionary.class] ? j[@"tag_name"] : nil;
-                                       if (err || code != 200 || ![tag isKindOfClass:NSString.class]) {
+                                       BOOL usable = [tag isKindOfClass:NSString.class] && parseVersion(tag); // MAJOR.MID.MINOR
+                                       if (err || code != 200 || !usable) {
                                            NSString *why = err ? err.localizedDescription
-                                                         : code == 404 ? @"No release found"
+                                                         : code == 404 || code == 200 ? @"No release found"
                                                                        : [NSString stringWithFormat:@"GitHub answered %ld", (long)code];
                                            setStatus([@"Check failed: " stringByAppendingString:why]);
                                            if (manual) [alert(@"Couldn't check for updates", why) runModal];
