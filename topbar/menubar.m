@@ -561,6 +561,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     row(@"Notify", [self switchFor:kDevNotifyKey action:@selector(devNotifySwitched:) tag:0],
         @"A macOS notification when a device drops below the limit – also with the list turned off. Checked every 5 "
         @"minutes; once per device until it was charged");
+    NSSwitch *nag = [self switchFor:kDevNagKey action:@selector(devNagSwitched:) tag:0];
+    nag.enabled = [NSUserDefaults.standardUserDefaults boolForKey:kDevNotifyKey];
+    row(@"Nag mode", nag,
+        @"With Notify on: a notification every 5 minutes as long as a device is below the limit, not only the "
+        @"first time it drops below");
     [self advNote:@"Shows devices that tell macOS their battery level. macOS asks once for Bluetooth access."];
 
     mb_update_add_settings(section, row);
@@ -765,6 +770,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 - (void)devNotifySwitched:(NSSwitch *)sender {
     [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:kDevNotifyKey];
     devices_update_notify();
+    [self advancedChanged]; // Nag mode follows Notify
+}
+
+- (void)devNagSwitched:(NSSwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.state == NSControlStateValueOn forKey:kDevNagKey];
 }
 
 // Percent: typed, or arrows in steps of 5.

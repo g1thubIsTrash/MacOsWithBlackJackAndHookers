@@ -11,6 +11,7 @@
 extern NSString *const kDevBatteriesKey; // off | all | below
 extern NSString *const kDevBelowKey;     // percent
 extern NSString *const kDevNotifyKey;    // BOOL
+extern NSString *const kDevNagKey;       // BOOL: notify on every check, not only once
 
 NSArray<TBDevice *> *devices_read(void); // lowest battery first
 int devices_threshold(void);             // “below X %”, default 20

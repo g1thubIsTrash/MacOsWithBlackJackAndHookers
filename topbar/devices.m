@@ -17,6 +17,7 @@
 NSString *const kDevBatteriesKey = @"menu.deviceBatteries"; // off | all | below (default all)
 NSString *const kDevBelowKey = @"menu.deviceBatteryBelow";  // percent, default 20
 NSString *const kDevNotifyKey = @"menu.deviceBatteryNotify"; // BOOL, default off
+NSString *const kDevNagKey = @"menu.deviceBatteryNag";       // BOOL, default off: every 5 minutes
 
 @implementation TBDevice
 @end
@@ -102,6 +103,8 @@ NSArray<TBDevice *> *devices_read(void) {
 
 static NSTimer *checkTimer;
 static NSMutableSet<NSString *> *warned; // devices already notified; again once they were charged
+// Nag mode: every check notifies again while a device is below the limit (same identifier, so the
+// new notification replaces the old one instead of piling up).
 
 static void check(void) {
     if (!NSBundle.mainBundle.bundleIdentifier) return;
@@ -110,7 +113,8 @@ static void check(void) {
     for (TBDevice *d in devices_read()) {
         NSString *key = normalized(d.name);
         if (d.percent >= below + 5) [warned removeObject:key]; // charged: warn again next time
-        if (d.percent >= below || [warned containsObject:key]) continue;
+        BOOL nag = [NSUserDefaults.standardUserDefaults boolForKey:kDevNagKey];
+        if (d.percent >= below || (!nag && [warned containsObject:key])) continue;
         [warned addObject:key];
         UNMutableNotificationContent *c = [UNMutableNotificationContent new];
         c.title = [NSString stringWithFormat:@"%@: battery low", d.name];

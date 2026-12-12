@@ -19,7 +19,8 @@ for new features).
 - Device batteries in the energy menu, above the apps: connected devices that report their battery
   (Bluetooth headphones with both earbuds and case, mouse, keyboard, trackpad …), lowest first.
   Advanced Settings → Device Batteries: Off / All / Below X % (default 20 %), and a notification when
-  a device drops below X % – also with the list turned off (checked every 5 minutes).
+  a device drops below X % – also with the list turned off (checked every 5 minutes). Nag mode repeats
+  it every 5 minutes as long as the device stays below X %, instead of only the first time.
 - Settings menu: Restart above Quit; orange with the reason when a restart is needed (modules turned
   on or off, a new version installed). Advanced Settings → Modules shows it too, with “Restart Now”.
 - Advanced Settings → About the Values: how exact the values are and how the energy shares are
