@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 APP=MacOsWithBlackjackAndHookers
-VERSION=0.1.0
+VERSION=0.2.0
 rm -rf "$APP.app"
 mkdir -p "$APP.app/Contents/MacOS" "$APP.app/Contents/Resources"
 CGO_ENABLED=1 go build -ldflags="-s -w" -o "$APP.app/Contents/MacOS/$APP" .

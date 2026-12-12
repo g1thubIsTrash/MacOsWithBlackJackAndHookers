@@ -4,6 +4,59 @@ Versions follow MAJOR.MID.MINOR (from 0.1.0 on): MAJOR for breaking changes, MID
 MINOR for fixes. Up to 0.0.2 the parts were counted differently (MID for incompatible changes, MINOR
 for new features).
 
+## 0.2.0
+
+**Menu bar**
+- Hiding icons: bar and arrow look like one item “│›” (an invisible separator placed right next to the
+  arrow at every launch) – nothing can end up between them. Holding ⌘ shows the hidden icons, so icons
+  can be ⌘-dragged into the hidden part also while it is collapsed (can be turned off: Advanced
+  Settings → Menu Bar). CPU/GPU starts in the hidden part on a new install.
+- Energy menu: each app's share over the last x minutes (Advanced Settings → Menu Bar → Energy over,
+  0.5 – 60 min, typed or in half-minute steps, default 1 min). The app keeps the energy counters every
+  10 s (long windows: 60 readings in all), so the menu shows the whole time right away instead of
+  jumpy values from the last seconds. Right after launch the title counts up the time measured so far
+  (“last 40 s”, “last 1:10”), from then on it stays at “last 1 min”.
+- Device batteries in the energy menu, above the apps: connected devices that report their battery
+  (Bluetooth headphones with both earbuds and case, mouse, keyboard, trackpad …), lowest first.
+  Advanced Settings → Device Batteries: Off / All / Below X % (default 20 %), and a notification when
+  a device drops below X % – also with the list turned off (checked every 5 minutes).
+- Settings menu: Restart above Quit; orange with the reason when a restart is needed (modules turned
+  on or off, a new version installed). Advanced Settings → Modules shows it too, with “Restart Now”.
+- Advanced Settings → About the Values: how exact the values are and how the energy shares are
+  calculated, in plain words; it follows the current settings.
+
+**Dock**
+- Advanced Settings → Dock → Show “Always” keeps the dock visible on every screen all the time; “Auto”
+  is the behaviour so far (screen edge or shortcut, hides after a selection).
+- The clock of the Linux taskbar can show time and date, only the time, or nothing (Advanced Settings
+  → Dock → Clock).
+- The dock settings (Position, Mode, Show, Theme) moved from the settings menu to Advanced Settings → Dock.
+
+**Timer & alarm**
+- Optional timer symbol in the menu bar (Advanced Settings → Timer & Alarm → Menu bar icon) to start
+  timers and alarms without the calendar menu; the timer section of the calendar menu can be turned
+  off (Advanced Settings → Calendar → Timer & Alarm, which turns the symbol on).
+
+**Updates and backup**
+- Advanced Settings → Updates: Check Now looks for a newer release on GitHub; after you confirm, the
+  app downloads it, checks it (same app, valid signature), replaces itself and restarts. At launch:
+  Off (default), Ask or Install. A found update also shows in the settings menu. Channel Stable or
+  Beta: Beta also offers pre-releases (shown as “beta”). Versions are always three numbers
+  (MAJOR.MID.MINOR); a beta is only marked by GitHub's pre-release flag.
+- Advanced Settings → Backup: export all settings to a file and import them again (passwords stay in
+  the keychain); importing restarts the app.
+
+**Fixes**
+- The detail menus (CPU/GPU, RAM, energy) are built fresh on every open, so settings such as Top apps
+  apply right away instead of after a restart.
+- The collapsed menu bar stays collapsed after a restart.
+- Notes, lists: long items wrap and grow while editing, like in the preview (before, the field stayed
+  one line high and scrolled).
+- Advanced Settings → Notes: the Add/Edit/Remove buttons are in their own row, no longer cut off.
+
+**Other**
+- ROADMAP.md with the planned features; README with screenshots of every feature.
+
 ## 0.1.0
 
 **Timer & alarm**
@@ -19,29 +72,8 @@ for new features).
   play/pause key goes back to other players after ringing. Notifications of notes and alarm go through one shared handler.
 - No more ringing with the lid closed – macOS allows no sound there. The helper no longer disables
   sleep (protocol 4, the “hold” command is gone); the install text explains both limits.
-- Optional timer symbol in the menu bar (Advanced Settings → Timer & Alarm → Menu bar icon) to start
-  timers and alarms without the calendar menu; the timer section of the calendar menu can be turned
-  off (Advanced Settings → Calendar → Timer & Alarm, which turns the symbol on).
 - The timer item keeps the position it was dragged to, also after it was hidden; the first time it
   appears next to the date.
-
-**Menu bar and dock**
-- Energy menu: each app's share over the last x minutes (Advanced Settings → Menu Bar → Energy over,
-  0.5 – 60 min, typed or in half-minute steps, default 1 min). The app keeps the energy counters every
-  10 s (long windows: 60 readings in all), so the
-  menu shows the whole time right away instead of jumpy values from the last seconds.
-  Right after launch the title counts up the time measured so far (“last 40 s”, “last 1:10”), from
-  then on it stays at “last 1 min”.
-- Hiding icons: bar and arrow look like one item “│›” (an invisible separator placed right next to the
-  arrow at every launch) – nothing can end up between them. Holding ⌘ shows
-  the hidden icons, so icons can be ⌘-dragged into the hidden part also while it is collapsed.
-  CPU/GPU starts in the hidden part on a new install. Showing them with ⌘ can be turned off (Advanced Settings → Menu Bar).
-- Settings menu: Restart above Quit; orange with the reason when a restart is needed (modules turned
-  on or off, a new version installed). The ⌘ watch only runs while that option is on.
-- Advanced Settings → About the Values: how exact the values are and how the energy shares are
-  calculated, in plain words; it follows the current settings.
-- Dock: Advanced Settings → Dock → Show “Always” keeps the dock visible on every screen all the time; “Auto”
-  is the behaviour so far (screen edge or shortcut, hides after a selection).
 
 **Notes**
 - Typing works like in other notes apps: the caret stays where it is (also when the sync changes the
@@ -63,27 +95,6 @@ for new features).
   are logged to ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.
 
 **Other**
-- The detail menus (CPU/GPU, RAM, energy) are built fresh on every open, so settings such as device
-  batteries “Below”, the energy window and Top apps apply right away instead of after a restart.
-- Advanced Settings → Modules: when a restart is pending, the reason and a “Restart Now” button.
-- Notes, lists: long items wrap and grow while editing, like in the preview (before, the field stayed
-  one line high and scrolled).
-- ROADMAP.md with the planned features.
-- Device batteries in the energy menu, above the apps: connected devices that report their battery
-  (Bluetooth headphones with both earbuds and case, mouse, keyboard, trackpad …), lowest first.
-  Advanced Settings → Device Batteries: Off / All / Below X % (default 20 %), and a notification when
-  a device drops below X % – also with the list turned off (checked every 5 minutes).
-- Backup (Advanced Settings → Backup): export all settings to a file and import them again
-  (passwords stay in the keychain); importing restarts the app.
-- The dock settings (Position, Mode, Show, Theme) moved from the settings menu to Advanced Settings → Dock.
-- Updates (Advanced Settings → Updates): Check Now looks for a newer release on GitHub; after you
-  confirm, the app downloads it, checks it (same app, valid signature), replaces itself and restarts.
-  At launch: Off (default), Ask or Install. A found update also shows in the settings menu.
-  Channel Stable or Beta: Beta also offers pre-releases (shown as “beta”). Versions are always three
-  numbers (MAJOR.MID.MINOR); a beta is only marked by GitHub's pre-release flag.
-- Dock: the clock of the Linux taskbar can show time and date, only the time, or nothing
-  (Advanced Settings → Dock → Clock).
-- Advanced Settings → Notes: the Add/Edit/Remove buttons are in their own row, no longer cut off.
 - README: thanks to SaneBar, MultiScreenDock, Stats and DockDoor, which inspired this app.
 - ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z, ⌘W work in all text fields and windows of the app.
 - Battery Wh in the energy menu no longer jumps with the load: voltage without load (internal
