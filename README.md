@@ -192,7 +192,7 @@ Many thanks to these apps – their ideas inspired this one, and some were borro
 ## Versions
 
 MAJOR.MID.MINOR: MAJOR for breaking changes, MID for new features, MINOR for fixes (from 0.1.0 on).
-Changes per version: [CHANGELOG.md](CHANGELOG.md).
+Changes per version: [CHANGELOG.md](CHANGELOG.md). What's planned: [ROADMAP.md](ROADMAP.md).
 
 ## Contributing
 

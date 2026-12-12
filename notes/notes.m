@@ -181,6 +181,33 @@ static NSString *serializeList(NSString *title, NSArray<NTItem *> *items, NTMode
 }
 @end
 
+// Text field that wraps and grows with its text – also while typing (a plain NSTextField keeps the
+// height of one line while editing and scrolls inside it). Height = the text laid out at the
+// field's width; recomputed on every change and when the width changes.
+@interface NTWrapField : NSTextField
+@end
+
+@implementation NTWrapField
+- (NSSize)intrinsicContentSize {
+    CGFloat width = NSWidth(self.frame);
+    if (width <= 0) return [super intrinsicContentSize];
+    NSTextFieldCell *cell = [self.cell copy];
+    NSText *editor = self.currentEditor;
+    if (editor) cell.stringValue = editor.string; // what is typed right now
+    NSSize s = [cell cellSizeForBounds:NSMakeRect(0, 0, width, CGFLOAT_MAX)];
+    return NSMakeSize(NSViewNoIntrinsicMetric, ceil(s.height));
+}
+- (void)textDidChange:(NSNotification *)n {
+    [super textDidChange:n];
+    [self invalidateIntrinsicContentSize];
+}
+- (void)setFrameSize:(NSSize)size {
+    BOOL widthChanged = size.width != NSWidth(self.frame);
+    [super setFrameSize:size];
+    if (widthChanged) [self invalidateIntrinsicContentSize];
+}
+@end
+
 @interface NTListView : NSView <NSTextFieldDelegate>
 @property(copy) void (^onChange)(void);
 @property(readonly) NTMode mode;
@@ -276,7 +303,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
 - (BOOL)shownOpen:(NSUInteger)i { return _mode != NTModeTodo || ![self itemDone:[self rootOf:i]]; }
 
 - (NSTextField *)field:(NSString *)value tag:(NSInteger)tag font:(NSFont *)font {
-    NSTextField *f = [NSTextField textFieldWithString:value ?: @""];
+    NSTextField *f = [NTWrapField textFieldWithString:value ?: @""];
     f.bordered = NO;
     f.bezeled = NO;
     f.drawsBackground = NO;

@@ -63,6 +63,12 @@ for new features).
   are logged to ~/Library/Logs/MacOsWithBlackjackAndHookers/notes-sync.log.
 
 **Other**
+- The detail menus (CPU/GPU, RAM, energy) are built fresh on every open, so settings such as device
+  batteries “Below”, the energy window and Top apps apply right away instead of after a restart.
+- Advanced Settings → Modules: when a restart is pending, the reason and a “Restart Now” button.
+- Notes, lists: long items wrap and grow while editing, like in the preview (before, the field stayed
+  one line high and scrolled).
+- ROADMAP.md with the planned features.
 - Device batteries in the energy menu, above the apps: connected devices that report their battery
   (Bluetooth headphones with both earbuds and case, mouse, keyboard, trackpad …), lowest first.
   Advanced Settings → Device Batteries: Off / All / Below X % (default 20 %), and a notification when

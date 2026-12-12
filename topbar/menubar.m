@@ -353,7 +353,16 @@ static BOOL isRightClick(void) {
 }
 
 - (void)statsClicked:(NSStatusBarButton *)sender {
-    [self popUp:isRightClick() ? [self settingsMenu] : [_menus objectForKey:sender] from:sender];
+    if (isRightClick()) {
+        [self popUp:[self settingsMenu] from:sender];
+        return;
+    }
+    // Built fresh on every open, so settings (device batteries, energy window, …) apply right away.
+    NSMenu *old = [_menus objectForKey:sender];
+    [_rows removeObjectForKey:old];
+    NSMenu *menu = [self buildMenu:(TBMenuKind)old.identifier.integerValue];
+    [_menus setObject:menu forKey:sender];
+    [self popUp:menu from:sender];
 }
 
 - (void)toggleClicked:(NSStatusBarButton *)sender {
@@ -488,6 +497,16 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
         row(names[i], sw, tips[i]);
     }
     [self advNote:@"Turning a module on or off takes effect after a restart."];
+    NSString *reason = mb_restart_reason();
+    if (reason) { // pending: say why, with the button right here
+        NSTextField *t = [NSTextField labelWithString:[reason stringByAppendingString:@" – restart to apply"]];
+        t.textColor = NSColor.systemOrangeColor;
+        t.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+        NSButton *b = [NSButton buttonWithTitle:@"Restart Now" target:self action:@selector(restart)];
+        NSStackView *v = [NSStackView stackViewWithViews:@[ b, t ]];
+        v.spacing = 8;
+        row(@"", v, nil);
+    }
 
     section(@"Menu Bar");
     row(@"RAM in",

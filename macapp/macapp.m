@@ -123,6 +123,7 @@ void mb_restart(void) {
 void module_set_enabled(NSString *key, BOOL on) {
     [NSUserDefaults.standardUserDefaults setBool:on forKey:key];
     [NSUserDefaults.standardUserDefaults synchronize];
+    [NSNotificationCenter.defaultCenter postNotificationName:kAdvancedSettingsChanged object:nil]; // restart note
     dispatch_async(dispatch_get_main_queue(), ^{ // after the menu has closed
       NSAlert *a = [NSAlert new];
       a.messageText = @"Restart to apply?";
