@@ -37,6 +37,7 @@ static NSString *const kDockPositionKey = @"dock.position"; // bottom | left | r
 static NSString *const kDockModeKey = @"dock.mode";         // dock | linux
 static NSString *const kDockVisibilityKey = @"dock.visibility"; // auto | always
 static NSString *const kDockClockKey = @"dock.clock";           // datetime | time | off (Linux taskbar)
+static NSString *const kDockIconSizeKey = @"dock.iconSize";     // 1 – 5
 static NSString *const kDockIconsPerAppKey = @"dock.iconsPerApp"; // 1 – 5
 static NSString *const kDockTintKey = @"dock.instanceColor";     // #RRGGBB
 static NSString *const kDockTintNotification = @"local.topbar.dockTintChanged"; // only the color: doesn't rebuild this window
@@ -545,6 +546,13 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
         row(@"Theme",
             [self segments:@[ @"Default", @"Terminal" ] selected:[[dd stringForKey:kDockThemeKey] isEqualToString:@"terminal"] ? 1 : 0 action:@selector(themeChosen:)],
             @"Default: plain · Terminal: green phosphor monitor");
+        NSInteger size = [dd integerForKey:kDockIconSizeKey]; // 0 = not set
+        row(@"Icon size",
+            [self segments:@[ @"1", @"2", @"3", @"4", @"5" ]
+                  selected:(size >= 1 && size <= 5 ? size : kDockIconSizeDefault) - 1
+                    action:@selector(iconSizeChosen:)],
+            @"Size of the icons in the dock and in the Linux taskbar: 1 = small, 2 = default, 5 = largest. "
+            @"If the icons don't fit on the screen, they are shown smaller");
         row(@"File manager", [self fileManagerPopup], @"Always first in the dock and opens the folders from the dock");
         row(@"Shortcut", [self shortcutPopup], @"Toggles the dock between “always show” and “automatically hide”");
         row(@"Icons per app",
@@ -1112,6 +1120,11 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
 - (void)dockClockChosen:(NSSegmentedControl *)sender {
     NSArray *values = @[ @"datetime", @"time", @"off" ];
     [NSUserDefaults.standardUserDefaults setObject:values[(NSUInteger)MAX(0, sender.selectedSegment)] forKey:kDockClockKey];
+    [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
+}
+
+- (void)iconSizeChosen:(NSSegmentedControl *)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegment + 1 forKey:kDockIconSizeKey];
     [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
 }
 

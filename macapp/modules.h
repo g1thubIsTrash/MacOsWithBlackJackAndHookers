@@ -21,6 +21,7 @@ static inline NSString *colorHex(NSColor *c) {
     return [NSString stringWithFormat:@"#%02X%02X%02X", (int)lround(s.redComponent * 255), (int)lround(s.greenComponent * 255),
                                       (int)lround(s.blueComponent * 255)];
 }
+static const NSInteger kDockIconSizeDefault = 2; // icon size level 1 – 5 (dock)
 static NSString *const kDockTintDefault = @"#FF2D92"; // color filter of further instances (dock)
 
 BOOL module_enabled(NSString *key); // as at launch (macapp.m); all modules are on by default

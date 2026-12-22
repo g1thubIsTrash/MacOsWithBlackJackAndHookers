@@ -30,9 +30,16 @@
 
 extern bool CoreDockGetAutoHideEnabled(void); // private, but stable
 
-static const CGFloat kIcon = 48, kItemPad = 4, kPadV = 7, kSepW = 11, kMargin = 4;
+static const CGFloat kItemPad = 4, kPadV = 7, kSepW = 11, kMargin = 4;
 // Taskbar (“Linux” mode)
-static const CGFloat kBar = 36, kBarIcon = 20, kTaskMax = 190, kTaskMin = 44;
+static const CGFloat kBarPad = 16, kBarMin = 28; // bar = icon + kBarPad; kBarMin: smallest bar when space runs out
+static const CGFloat kTaskText = 170, kTaskPad = 8; // buttons of running apps: at most icon + kTaskText, at least bar + kTaskPad
+// Icon size (setting, 1 – 5), dock and taskbar
+static NSString *const kIconSizeKey = @"dock.iconSize";
+static const CGFloat kIconSizes[] = {36, 48, 64, 80, 96}, kBarIconSizes[] = {16, 20, 28, 36, 44};
+static NSInteger gSizeLevel = kDockIconSizeDefault;
+static CGFloat dockIcon(void) { return kIconSizes[gSizeLevel - 1]; }
+static CGFloat barIcon(void) { return kBarIconSizes[gSizeLevel - 1]; }
 static const NSTimeInterval kShowDelay = 0.20, kHideDelay = 0.35, kBadgeInterval = 2, kBadgeIntervalAlways = 10;
 static const NSTimeInterval kDoubleTapInterval = 0.4, kMaxTapDuration = 0.3;
 static NSString *const kPinnedAppsKey = @"dock.pinnedApps";
@@ -932,6 +939,8 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     _permanent = [[d stringForKey:kVisibilityKey] isEqualToString:@"always"];
     gIconsPerApp = MIN(kIconsPerAppMax, MAX(1, [d integerForKey:kIconsPerAppKey]));
     gTint = hexColor([d stringForKey:kTintKey]) ?: hexColor(kDockTintDefault);
+    NSInteger level = [d integerForKey:kIconSizeKey]; // 0 = not set
+    gSizeLevel = level >= 1 && level <= 5 ? level : kDockIconSizeDefault;
 }
 
 - (BOOL)always { return _alwaysVisible || _permanent; }
@@ -1262,7 +1271,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
     NSUInteger icons = 0, seps = 0;
     for (DKItem *it in _items) it.kind == DKKindSeparator ? seps++ : icons++;
     CGFloat maxLen = (vertical ? vf.size.height : sf.size.width) - 2 * kMargin;
-    CGFloat icon = kIcon;
+    CGFloat icon = dockIcon();
     if (icons && icons * (icon + kItemPad) + seps * kSepW + 2 * kItemPad > maxLen)
         icon = floor((maxLen - seps * kSepW - 2 * kItemPad) / icons - kItemPad);
 
@@ -1310,43 +1319,57 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
     DKContentView *cv = (DKContentView *)w.contentView;
     BOOL vertical = isVertical();
     NSRect sf = screen.frame, vf = screen.visibleFrame;
-    NSRect frame = gPos == DKPosLeft    ? NSMakeRect(NSMinX(sf), NSMinY(vf), kBar, NSHeight(vf))
-                   : gPos == DKPosRight ? NSMakeRect(NSMaxX(sf) - kBar, NSMinY(vf), kBar, NSHeight(vf))
-                                        : NSMakeRect(NSMinX(sf), NSMinY(sf), NSWidth(sf), kBar);
-    CGFloat len = vertical ? NSHeight(frame) : NSWidth(frame);
+    CGFloat len = vertical ? NSHeight(vf) : NSWidth(sf);
+    BOOL (^isWide)(DKItem *) = ^BOOL(DKItem *it) { // pinned apps stay icons
+      return !vertical && it.kind == DKKindApp && it.app && !it.pinned;
+    };
+
+    // Smaller bar if the icons would otherwise not fit.
+    CGFloat bar = barIcon() + kBarPad, space = len - 8 - (vertical ? 0 : clockWidth());
+    NSUInteger icons = 0;
+    for (DKItem *it in _items) {
+        if (it.kind == DKKindSeparator) space -= kSepW;
+        else icons++;
+        if (isWide(it)) space -= kTaskPad;
+    }
+    if (icons) bar = MIN(bar, MAX(kBarMin, floor(space / icons)));
+    CGFloat icon = bar - kBarPad;
+    NSRect frame = gPos == DKPosLeft    ? NSMakeRect(NSMinX(sf), NSMinY(vf), bar, NSHeight(vf))
+                   : gPos == DKPosRight ? NSMakeRect(NSMaxX(sf) - bar, NSMinY(vf), bar, NSHeight(vf))
+                                        : NSMakeRect(NSMinX(sf), NSMinY(sf), NSWidth(sf), bar);
 
     NSMutableArray<DKItemView *> *views = [NSMutableArray array];
     CGFloat fixed = 0;
     NSUInteger tasks = 0;
     for (DKItem *it in _items) {
-        DKItemView *v = [[DKItemView alloc] initWithItem:it iconSize:kBarIcon owner:self];
-        v.wide = !vertical && it.kind == DKKindApp && it.app && !it.pinned; // pinned apps stay icons
+        DKItemView *v = [[DKItemView alloc] initWithItem:it iconSize:icon owner:self];
+        v.wide = isWide(it);
         if (v.wide) tasks++;
-        else fixed += it.kind == DKKindSeparator ? kSepW : kBar;
+        else fixed += it.kind == DKKindSeparator ? kSepW : bar;
         [views addObject:v];
     }
     CGFloat avail = len - 8 - (vertical ? 0 : clockWidth()) - fixed;
-    CGFloat taskW = tasks ? floor(MAX(kTaskMin, MIN(kTaskMax, avail / tasks))) : 0;
+    CGFloat taskW = tasks ? floor(MAX(bar + kTaskPad, MIN(icon + kTaskText, avail / tasks))) : 0;
 
     // Folder section at the far end (right before the clock, or at the bottom).
     CGFloat tailLen = 0;
     for (DKItemView *v in views)
-        if (v.item.tail) tailLen += v.item.kind == DKKindSeparator ? kSepW : kBar;
+        if (v.item.tail) tailLen += v.item.kind == DKKindSeparator ? kSepW : bar;
     CGFloat pos = 4, tailStart = len - 4 - (vertical ? 0 : clockWidth()) - tailLen;
     for (DKItemView *v in views) {
-        CGFloat along = v.wide ? taskW : v.item.kind == DKKindSeparator ? kSepW : kBar;
+        CGFloat along = v.wide ? taskW : v.item.kind == DKKindSeparator ? kSepW : bar;
         if (v.item.tail && pos < tailStart) pos = tailStart;
         if (vertical) {
             pos += along;
-            v.frame = NSMakeRect(0, len - pos, kBar, along);
+            v.frame = NSMakeRect(0, len - pos, bar, along);
         } else {
-            v.frame = NSMakeRect(pos, 0, along, kBar);
+            v.frame = NSMakeRect(pos, 0, along, bar);
             pos += along;
         }
         [cv addSubview:v];
     }
     if (!vertical && gClock != DKClockOff) {
-        DKClockView *clock = [[DKClockView alloc] initWithFrame:NSMakeRect(len - clockWidth(), 0, clockWidth(), kBar)];
+        DKClockView *clock = [[DKClockView alloc] initWithFrame:NSMakeRect(len - clockWidth(), 0, clockWidth(), bar)];
         [cv addSubview:clock];
     }
     [w setFrame:frame display:YES];

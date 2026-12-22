@@ -4,6 +4,12 @@ Versions follow MAJOR.MID.MINOR (from 0.1.0 on): MAJOR for breaking changes, MID
 MINOR for fixes. Up to 0.0.2 the parts were counted differently (MID for incompatible changes, MINOR
 for new features).
 
+## Unreleased
+
+- Dock: **Icon size** in five levels (Advanced Settings → Dock), for the dock and the Linux taskbar. Level 2 is
+  the size so far and the default, level 1 is smaller, 3 to 5 are larger. The Linux taskbar now also gets
+  smaller icons if they would not fit on the screen, as the dock already did.
+
 ## 0.3.0
 
 - Energy menu: an app that was closed stays in the list, marked “(closed)”, as long as its use lies within

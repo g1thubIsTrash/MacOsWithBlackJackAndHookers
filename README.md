@@ -91,7 +91,7 @@ On first launch macOS asks for:
 Right-clicking any of the stats in the menu bar (or the date) opens the settings: which values are
 shown, Live mode, Restart and Quit.
 “Advanced Settings…” opens a window with the modules and their settings: RAM in % or GB, energy time
-window, dock position, mode, theme, file manager, shortcut and icons per app, calendar account, subscriptions and colors,
+window, dock position, mode, theme, icon size, file manager, shortcut and icons per app, calendar account, subscriptions and colors,
 language and format of the date (English, German, system), wake lead and timer presets, notes servers,
 device batteries, updates, backup of all settings, and an explanation of how exact the values are.
 
@@ -180,7 +180,7 @@ and the dock appears; with “Always” it stays visible on every screen. It sho
 running apps, the file manager first. Hover an app for previews of its windows, click one to bring it
 to the front. If an app runs several times (e.g. two Firefox profiles), its icon shows the windows of all
 instances; with Advanced Settings → Dock → Icons per app (up to 5) further instances get their own, tinted
-icon, and the last icon collects the rest.
+icon, and the last icon collects the rest. Icon size sets how large the icons are (5 levels, 2 is the default).
 
 <p><img src="docs/images/dock-preview.png" alt="Dock on the left with a window preview" width="262"></p>
 
