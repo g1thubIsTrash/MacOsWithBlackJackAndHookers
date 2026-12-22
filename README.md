@@ -111,7 +111,7 @@ that use the most memory (× quits an app), energy the battery and the apps that
 
 **Energy menu:** each app's share of the energy all apps use for CPU and GPU (display, Wi-Fi, SSD and
 memory belong to no app) over the last minute – adjustable under Advanced Settings → Energy over –
-plus the battery charge in Wh.
+plus the battery charge in Wh. Apps closed within that time stay in the list, marked “(closed)”.
 
 **Hiding icons:** everything left of the arrow `│›` is hidden when you click it (`‹`). To move an icon
 into the hidden part or out of it, hold ⌘ – the hidden icons appear – and ⌘-drag it (can be turned

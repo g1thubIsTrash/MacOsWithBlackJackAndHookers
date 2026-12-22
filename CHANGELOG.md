@@ -4,8 +4,12 @@ Versions follow MAJOR.MID.MINOR (from 0.1.0 on): MAJOR for breaking changes, MID
 MINOR for fixes. Up to 0.0.2 the parts were counted differently (MID for incompatible changes, MINOR
 for new features).
 
-## Unreleased
+## 0.3.0
 
+- Energy menu: an app that was closed stays in the list, marked “(closed)”, as long as its use lies within
+  the time shown (Energy over). Before, it disappeared right away and the shares of all other apps jumped
+  up. The same goes for ended helpers of an app that keeps running, and for the graphics energy, which was
+  given to the other apps. Closed and opened again counts as one entry.
 - Dock: apps running several times (e.g. a second Firefox with its own profile, `open -n`) show the windows
   of all their instances. New in Advanced Settings → Dock: **Icons per app** (1–5, default 1) gives each
   further instance its own icon next to the first, the last icon collects all remaining instances; **Color
