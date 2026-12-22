@@ -18,9 +18,12 @@ NSRect dock_popup_frame(NSRect anchor, NSSize size, NSScreen *screen, CGFloat ga
 // Side the dock sits on: 0 = bottom, 1 = left, 2 = right.
 int dock_popup_side(void);
 
-// Window preview (preview.m). anchor = icon frame in screen coordinates.
+// Window preview (preview.m): the windows of all given instances of a program.
+// anchor = icon frame in screen coordinates.
 void preview_init(void);
-void preview_show(NSRunningApplication *app, NSRect anchor, NSScreen *screen);
+void preview_show(NSArray<NSRunningApplication *> *apps, NSRect anchor, NSScreen *screen);
+// Brings exactly this instance to the front (opening an app by its path can't tell them apart).
+void preview_activate(NSRunningApplication *app);
 void preview_hide(void);
 void preview_schedule_hide(void); // closes unless the mouse is over the preview or the icon
 BOOL preview_visible(void);

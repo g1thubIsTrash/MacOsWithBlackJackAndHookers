@@ -9,6 +9,9 @@
 //   On first launch the items are imported from the system Dock.
 // - Dragging: reorder icons, drag out of the dock = remove, drop apps/folders from the
 //   Finder = pin, drag files onto an app = open with it.
+// - A program running several times (open -n): one icon for all instances, or up to
+//   dock.iconsPerApp icons next to each other – the last one collects the remaining instances,
+//   further icons are tinted. Order, pinning and dragging always concern the program.
 // - Badges (e.g. unread messages) come from the hidden system Dock.
 // - Auto-hide per screen: mouse to the bottom edge → dock appears.
 //   A shortcut (default: double-tap ⌘, configurable) toggles “always show”.
@@ -22,6 +25,7 @@
 #import "dockinternal.h"
 #include "dock.h"
 #import "../macapp/modules.h"
+#include <libproc.h>
 #include <signal.h>
 
 extern bool CoreDockGetAutoHideEnabled(void); // private, but stable
@@ -51,6 +55,13 @@ static NSString *const kClockKey = @"dock.clock"; // Linux taskbar: datetime (de
 typedef NS_ENUM(NSInteger, DKClock) { DKClockDateTime, DKClockTime, DKClockOff };
 static DKClock gClock;
 static CGFloat clockWidth(void) { return gClock == DKClockOff ? 0 : gClock == DKClockTime ? 66 : 118; }
+static NSString *const kIconsPerAppKey = @"dock.iconsPerApp"; // icons for several instances of an app: 1 (default) – 5
+static NSString *const kTintKey = @"dock.instanceColor";      // color filter of the further icons, #RRGGBB
+static const NSInteger kIconsPerAppMax = 5;
+static const CGFloat kTintMax = 0.6; // strongest filter: the icon stays recognizable
+static NSInteger gIconsPerApp = 1;
+static NSColor *gTint;
+static NSString *const kTintNotification = @"local.topbar.dockTintChanged"; // only the color (sent while choosing)
 static NSString *const kSettingsNotification = @"local.topbar.dockSettingsChanged";
 
 typedef NS_ENUM(NSInteger, DKPos) { DKPosBottom, DKPosLeft, DKPosRight };
@@ -168,7 +179,12 @@ typedef NS_ENUM(NSInteger, DKKind) { DKKindApp, DKKindFolder, DKKindSeparator };
 @property(strong) NSURL *url;
 @property(strong) NSString *name;
 @property(strong) NSImage *icon;
-@property(strong) NSRunningApplication *app; // nil = not running
+@property(copy) NSArray<NSRunningApplication *> *apps; // instances behind this icon, oldest first; empty = not running
+@property(readonly) NSRunningApplication *app;         // first of them, nil = not running
+@property(readonly) BOOL active;                       // one of them is the active app
+@property NSUInteger instances; // running instances of the program, including those behind its other icons
+@property NSUInteger number;    // 0 = first icon of the program, 1 = the next one …
+@property CGFloat tint;         // strength of the color filter, 0 = none
 @property BOOL pinned;
 @property BOOL fixed; // file manager, System Settings: fixed place, not movable
 @property BOOL windowOnly; // listed only because of a visible window (no Dock icon of its own): not pinnable
@@ -178,7 +194,58 @@ typedef NS_ENUM(NSInteger, DKKind) { DKKindApp, DKKindFolder, DKKindSeparator };
 @property(copy) NSString *styledKey;
 @end
 @implementation DKItem
+- (NSRunningApplication *)app { return _apps.firstObject; }
+- (BOOL)active {
+    for (NSRunningApplication *a in _apps)
+        if (a.active) return YES;
+    return NO;
+}
 @end
+
+// ---------- Several instances of a program ----------
+
+static uint64_t startTime(pid_t pid) { // µs; NSRunningApplication.launchDate is missing for apps not opened via LaunchServices
+    struct proc_bsdinfo i;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &i, sizeof i) != sizeof i) return UINT64_MAX;
+    return i.pbi_start_tvsec * 1000000ull + i.pbi_start_tvusec;
+}
+
+static NSArray<NSRunningApplication *> *byStartTime(NSArray<NSRunningApplication *> *apps) {
+    if (apps.count < 2) return apps;
+    return [apps sortedArrayWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSRunningApplication *a, NSRunningApplication *b) {
+      uint64_t x = startTime(a.processIdentifier), y = startTime(b.processIdentifier);
+      return x < y ? NSOrderedAscending : x > y ? NSOrderedDescending : NSOrderedSame;
+    }];
+}
+
+// Distributes the instances over at most n icons: one each, the last icon gets all the rest.
+// Not running → one icon without an instance.
+static NSArray<NSArray *> *splitInstances(NSArray *apps, NSInteger n) {
+    NSUInteger icons = MAX(1, MIN((NSUInteger)MAX(1, n), apps.count));
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSUInteger k = 0; k < icons; k++) {
+        NSUInteger len = k + 1 < icons ? 1 : apps.count - k;
+        [out addObject:[apps subarrayWithRange:NSMakeRange(k, len)]];
+    }
+    return out;
+}
+
+// Filter strength of icon number k (from 0) with n icons set: 0 for the first, kTintMax for the nth.
+static CGFloat tintFor(NSUInteger k, NSInteger n) { return n > 1 ? kTintMax * k / (n - 1) : 0; }
+
+// The instance whose window is furthest in front, nil if none has a visible window.
+static NSRunningApplication *frontInstance(NSArray<NSRunningApplication *> *apps) {
+    NSRunningApplication *found = nil;
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    for (NSDictionary *w in (__bridge NSArray *)list) { // front to back
+        if ([w[(id)kCGWindowLayer] intValue] != 0) continue;
+        for (NSRunningApplication *a in apps)
+            if (a.processIdentifier == [w[(id)kCGWindowOwnerPID] intValue]) found = a;
+        if (found) break;
+    }
+    if (list) CFRelease(list);
+    return found;
+}
 
 // ---------- Themes ----------
 //
@@ -249,8 +316,11 @@ static NSImage *processedIcon(NSImage *src, CGFloat size, NSInteger n, DKPixelFn
 }
 
 static NSImage *DKStyledIcon(DKItem *it, CGFloat size) {
-    if (gTheme != DKThemeTerminal) return it.icon;
-    NSString *key = [NSString stringWithFormat:@"%ld-%.0f", (long)gTheme, size];
+    BOOL terminal = isTerminal();
+    CGFloat tint = gTint ? it.tint : 0;
+    if (!terminal && tint <= 0) return it.icon;
+    NSString *key = [NSString stringWithFormat:@"%ld-%.0f-%@", (long)gTheme, size,
+                                               tint > 0 ? [NSString stringWithFormat:@"%@*%.3f", colorHex(gTint), tint] : @""];
     if ([it.styledKey isEqualToString:key] && it.styledIcon) return it.styledIcon;
     // Items are recreated on every rebuild: keep the processed icons across rebuilds too.
     static NSCache<NSString *, NSImage *> *cache;
@@ -262,15 +332,22 @@ static NSImage *DKStyledIcon(DKItem *it, CGFloat size) {
     NSString *cacheKey = source ? [NSString stringWithFormat:@"%@|%ld|%@", key, (long)it.kind, source] : nil;
     NSImage *img = cacheKey ? [cache objectForKey:cacheKey] : nil;
     if (!img) {
-        // Monochrome green by luminance, like on a phosphor monitor.
+        double r = gTint.redComponent, g = gTint.greenComponent, b = gTint.blueComponent;
         img = processedIcon(it.icon, size, (NSInteger)(size * 2), ^(unsigned char *p) {
           int a = p[3];
           if (!a) return;
-          double l = (0.30 * p[0] + 0.59 * p[1] + 0.11 * p[2]) * 1.12 + 0.10 * a;
-          l = MIN(l, a);
-          p[0] = (unsigned char)(l * 0.28); // slightly desaturated instead of neon
-          p[1] = (unsigned char)l;
-          p[2] = (unsigned char)(l * 0.48);
+          if (terminal) { // monochrome green by luminance, like on a phosphor monitor
+              double l = (0.30 * p[0] + 0.59 * p[1] + 0.11 * p[2]) * 1.12 + 0.10 * a;
+              l = MIN(l, a);
+              p[0] = (unsigned char)(l * 0.28); // slightly desaturated instead of neon
+              p[1] = (unsigned char)l;
+              p[2] = (unsigned char)(l * 0.48);
+          }
+          if (tint > 0) { // color filter of a further instance; premultiplied, so transparent areas stay clear
+              p[0] = (unsigned char)(p[0] * (1 - tint) + r * a * tint);
+              p[1] = (unsigned char)(p[1] * (1 - tint) + g * a * tint);
+              p[2] = (unsigned char)(p[2] * (1 - tint) + b * a * tint);
+          }
         });
         if (img && cacheKey) [cache setObject:img forKey:cacheKey];
     }
@@ -456,7 +533,7 @@ static void DKDrawBadge(NSString *badge, NSPoint corner) {
 // Taskbar button: active app highlighted and underlined, running apps with names.
 - (void)drawTask:(NSRect)ir {
     NSRect btn = isVertical() ? NSInsetRect(self.bounds, 3, 2) : NSInsetRect(self.bounds, 2, 3);
-    BOOL active = _item.app.active;
+    BOOL active = _item.active;
     if (active) {
         [fgColor(isTerminal() ? 0.16 : 0.10) setFill];
         [[NSBezierPath bezierPathWithRoundedRect:btn xRadius:isTerminal() ? 0 : 4 yRadius:isTerminal() ? 0 : 4] fill];
@@ -761,6 +838,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
              object:nil];
     [nc addObserver:self selector:@selector(updateVisibility) name:DKPopupDidHideNotification object:nil];
     [nc addObserver:self selector:@selector(settingsChanged) name:kSettingsNotification object:nil];
+    [nc addObserver:self selector:@selector(tintChanged) name:kTintNotification object:nil];
 
     // Restore the system Dock on quit – also on `pkill`.
     [nc addObserverForName:NSApplicationWillTerminateNotification
@@ -852,6 +930,8 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     NSString *clock = [d stringForKey:kClockKey];
     gClock = [clock isEqualToString:@"off"] ? DKClockOff : [clock isEqualToString:@"time"] ? DKClockTime : DKClockDateTime;
     _permanent = [[d stringForKey:kVisibilityKey] isEqualToString:@"always"];
+    gIconsPerApp = MIN(kIconsPerAppMax, MAX(1, [d integerForKey:kIconsPerAppKey]));
+    gTint = hexColor([d stringForKey:kTintKey]) ?: hexColor(kDockTintDefault);
 }
 
 - (BOOL)always { return _alwaysVisible || _permanent; }
@@ -862,20 +942,51 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     preview_hide();
     downloads_hide();
     [self rebuild]; // file manager may have changed
-    // Briefly show what it looks like now.
-    for (DKDockWindow *w in _windows) [self setWindow:w shown:YES];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      [self updateVisibility];
-      for (DKDockWindow *w in self->_windows)
-          if (![self wantsShown:w mouse:NSEvent.mouseLocation]) [self setWindow:w shown:NO];
-    });
+    [self showBriefly];
 }
 
-- (DKItem *)appItem:(NSString *)path app:(NSRunningApplication *)app pinned:(BOOL)pinned {
+// Color filter changed – arrives continuously while the color is being chosen: only redraw.
+- (void)tintChanged {
+    [self loadSettings];
+    for (DKDockWindow *w in _windows)
+        for (DKItemView *v in [(DKContentView *)w.contentView itemViews])
+            if (v.item.tint > 0) v.needsDisplay = YES;
+    if (gIconsPerApp > 1) [self showBriefly];
+}
+
+// Briefly show what the dock looks like now.
+- (void)showBriefly {
+    for (DKDockWindow *w in _windows) [self setWindow:w shown:YES];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(endBriefShow) object:nil];
+    [self performSelector:@selector(endBriefShow) withObject:nil afterDelay:1.5];
+}
+
+- (void)endBriefShow {
+    [self updateVisibility];
+    for (DKDockWindow *w in _windows)
+        if (![self wantsShown:w mouse:NSEvent.mouseLocation]) [self setWindow:w shown:NO];
+}
+
+// The icons of a program: one, or with several instances up to max.
+- (NSArray<DKItem *> *)appItems:(NSString *)path apps:(NSArray<NSRunningApplication *> *)apps pinned:(BOOL)pinned max:(NSInteger)max {
+    NSMutableArray<DKItem *> *items = [NSMutableArray array];
+    for (NSArray<NSRunningApplication *> *part in splitInstances(byStartTime(apps ?: @[]), max)) {
+        DKItem *it = [self appItem:path apps:part pinned:pinned];
+        it.instances = apps.count;
+        it.number = items.count;
+        it.tint = tintFor(it.number, max);
+        if (it.number) it.badge = nil; // badges are per program: only on the first icon
+        [items addObject:it];
+    }
+    return items;
+}
+
+- (DKItem *)appItem:(NSString *)path apps:(NSArray<NSRunningApplication *> *)apps pinned:(BOOL)pinned {
+    NSRunningApplication *app = apps.firstObject;
     DKItem *it = [DKItem new];
     it.kind = DKKindApp;
     it.url = [path hasPrefix:@"/"] ? [NSURL fileURLWithPath:path] : nil; // "pid:123" = no file
-    it.app = app;
+    it.apps = apps;
     it.pinned = pinned;
     it.badge = it.url ? _badges[path] : nil;
     // Never empty: fall back to a generic app icon and the process name or PID.
@@ -951,23 +1062,26 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 
     NSArray<NSRunningApplication *> *apps = ws.runningApplications;
     _windowPids = pidsWithWindows(apps);
-    NSMutableDictionary<NSString *, NSRunningApplication *> *running = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSRunningApplication *> *> *running = [NSMutableDictionary dictionary]; // all instances per path
     NSMutableArray<NSString *> *runningPaths = [NSMutableArray array];
-    NSMutableSet<NSString *> *windowOnly = [NSMutableSet set];
-    NSRunningApplication *fmApp = nil, *setApp = nil;
+    NSMutableSet<NSString *> *withDockIcon = [NSMutableSet set];
+    NSMutableArray<NSRunningApplication *> *fmApps = [NSMutableArray array], *setApps = [NSMutableArray array];
     for (NSRunningApplication *ra in apps) {
         BOOL regular = ra.activationPolicy == NSApplicationActivationPolicyRegular && ra.bundleURL;
         BOOL hasWindow = [_windowPids containsObject:@(ra.processIdentifier)];
         if (!regular && !hasWindow) continue;
         NSString *path = (ra.bundleURL ?: ra.executableURL).path.stringByStandardizingPath
                              ?: [NSString stringWithFormat:@"pid:%d", ra.processIdentifier];
-        if ([path isEqualToString:fmPath]) { fmApp = fmApp ?: ra; continue; }
-        if ([path isEqualToString:setPath]) { setApp = setApp ?: ra; continue; }
+        if ([path isEqualToString:fmPath]) { [fmApps addObject:ra]; continue; }
+        if ([path isEqualToString:setPath]) { [setApps addObject:ra]; continue; }
         if ([ra.bundleIdentifier isEqualToString:kFinderID]) continue; // no Finder in the dock
-        if (running[path]) continue;
-        running[path] = ra;
+        if (regular) [withDockIcon addObject:path];
+        if (running[path]) { // another instance of the same program
+            [running[path] addObject:ra];
+            continue;
+        }
+        running[path] = [NSMutableArray arrayWithObject:ra];
         [runningPaths addObject:path];
-        if (!regular) [windowOnly addObject:path];
     }
 
     // Running, unpinned apps keep their launch order; newly launched ones go to the end.
@@ -981,19 +1095,20 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 
     NSMutableArray<NSArray<DKItem *> *> *groups = [NSMutableArray array];
     if ([fm fileExistsAtPath:fmPath]) { // 1. file manager, always shown as a plain folder
-        DKItem *it = [self appItem:fmPath app:fmApp pinned:YES];
+        DKItem *it = [self appItems:fmPath apps:fmApps pinned:YES max:1].firstObject;
         it.fixed = YES;
         it.icon = [[NSImage imageNamed:NSImageNameFolder] copy];
         [groups addObject:@[ it ]];
     }
     NSMutableArray<DKItem *> *group = [NSMutableArray array]; // 2. pinned apps
-    for (NSString *p in pinnedList) [group addObject:[self appItem:p app:running[p] pinned:YES]];
+    for (NSString *p in pinnedList) [group addObjectsFromArray:[self appItems:p apps:running[p] pinned:YES max:gIconsPerApp]];
     [groups addObject:group];
     group = [NSMutableArray array]; // 3. running, not pinned
     for (NSString *p in _runOrder) {
-        DKItem *it = [self appItem:p app:running[p] pinned:NO];
-        it.windowOnly = [windowOnly containsObject:p];
-        [group addObject:it];
+        for (DKItem *it in [self appItems:p apps:running[p] pinned:NO max:gIconsPerApp]) {
+            it.windowOnly = ![withDockIcon containsObject:p];
+            [group addObject:it];
+        }
     }
     [groups addObject:group];
 
@@ -1009,7 +1124,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
         [folders addObject:it];
     }
     if (setPath) {
-        DKItem *it = [self appItem:setPath app:setApp pinned:YES];
+        DKItem *it = [self appItems:setPath apps:setApps pinned:YES max:1].firstObject;
         it.fixed = YES;
         [folders addObject:it];
     }
@@ -1047,7 +1162,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
         if ([badges isEqualToDictionary:self->_badges ?: @{}]) return;
         self->_badges = badges;
         for (DKItem *it in self->_items)
-            if (it.kind == DKKindApp) it.badge = badges[it.url.path];
+            if (it.kind == DKKindApp && !it.number) it.badge = badges[it.url.path];
         for (DKDockWindow *w in self->_windows)
             for (DKItemView *v in [(DKContentView *)w.contentView itemViews]) v.needsDisplay = YES;
       });
@@ -1538,7 +1653,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     }
     if (v.item.kind == DKKindApp) {
         downloads_hide();
-        preview_show(v.item.app, anchor, _popupWindow.dkScreen);
+        preview_show(v.item.apps, anchor, _popupWindow.dkScreen);
     } else {
         preview_hide();
         downloads_show(anchor, _popupWindow.dkScreen);
@@ -1547,7 +1662,15 @@ static BOOL inputWithin(NSTimeInterval seconds) {
 
 - (void)itemClicked:(DKItemView *)v {
     DKItem *it = v.item;
-    if (it.kind == DKKindApp && (it.windowOnly || !it.url)) {
+    NSRunningApplication *instance = nil;
+    if (it.instances > 1) { // opening by path can't tell instances apart: pick the one used last (window in front)
+        instance = frontInstance(it.apps);
+        // No visible window: with a single icon for all, open as usual – that also brings up a window.
+        if (!instance && it.apps.count < it.instances) instance = it.app;
+    }
+    if (instance) {
+        preview_activate(instance);
+    } else if (it.kind == DKKindApp && (it.windowOnly || !it.url)) {
         [it.app activateWithOptions:NSApplicationActivateAllWindows]; // no Dock icon: just bring its windows forward
     } else if (it.kind == DKKindApp) {
         // Launches the app or brings it to the front (opens a window if none is open).
@@ -1596,9 +1719,9 @@ static BOOL inputWithin(NSTimeInterval seconds) {
         if (it.app) {
             [m addItem:NSMenuItem.separatorItem];
             [self addTo:m
-                  title:@"Quit"
+                  title:it.apps.count > 1 ? [NSString stringWithFormat:@"Quit All (%lu)", (unsigned long)it.apps.count] : @"Quit"
                  action:^{
-                   [it.app terminate];
+                   for (NSRunningApplication *a in it.apps) [a terminate];
                  }];
         }
     } else if (it.kind == DKKindFolder) {
@@ -1699,7 +1822,7 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     NSPasteboardItem *pi = [NSPasteboardItem new];
     [pi setString:v.item.url.path forType:kDragType]; // deliberately no file URL: Finder must not move anything
     NSDraggingItem *di = [[NSDraggingItem alloc] initWithPasteboardWriter:pi];
-    [di setDraggingFrame:[v iconRect] contents:v.item.icon];
+    [di setDraggingFrame:[v iconRect] contents:v.item.tint > 0 ? DKStyledIcon(v.item, v.iconSize) : v.item.icon];
     [v beginDraggingSessionWithItems:@[ di ] event:e source:self];
 }
 
@@ -1743,20 +1866,27 @@ static BOOL inputWithin(NSTimeInterval seconds) {
     return nil;
 }
 
-// Insertion index within the section (apps or folders) and position of the insertion marker
+// Insertion index within the section (apps or folders; the icons of one program count as one) and position of the insertion marker
 // (x, or y for a vertical dock; there the icons run from top to bottom).
 - (NSInteger)insertionIndexAt:(NSPoint)p kind:(DKKind)kind in:(DKContentView *)cv marker:(CGFloat *)marker {
     BOOL vertical = isVertical();
-    NSMutableArray<DKItemView *> *views = [NSMutableArray array];
-    for (DKItemView *v in cv.itemViews)
-        if (v.item.kind == kind && !v.item.fixed) [views addObject:v];
+    NSMutableArray<NSValue *> *frames = [NSMutableArray array];
+    for (DKItemView *v in cv.itemViews) {
+        if (v.item.kind != kind || v.item.fixed) continue;
+        NSRect f = v.frame;
+        if (v.item.number && frames.count) { // further icon of the same program
+            f = NSUnionRect(f, frames.lastObject.rectValue);
+            [frames removeLastObject];
+        }
+        [frames addObject:[NSValue valueWithRect:f]];
+    }
     NSInteger index = 0;
-    for (DKItemView *v in views)
-        if (vertical ? NSMidY(v.frame) > p.y : NSMidX(v.frame) < p.x) index++;
-    if (index < (NSInteger)views.count)
-        *marker = vertical ? NSMaxY(views[index].frame) : NSMinX(views[index].frame);
-    else if (views.count)
-        *marker = vertical ? NSMinY(views.lastObject.frame) : NSMaxX(views.lastObject.frame);
+    for (NSValue *f in frames)
+        if (vertical ? NSMidY(f.rectValue) > p.y : NSMidX(f.rectValue) < p.x) index++;
+    if (index < (NSInteger)frames.count)
+        *marker = vertical ? NSMaxY(frames[index].rectValue) : NSMinX(frames[index].rectValue);
+    else if (frames.count)
+        *marker = vertical ? NSMinY(frames.lastObject.rectValue) : NSMaxX(frames.lastObject.rectValue);
     else
         *marker = vertical ? kItemPad : cv.bounds.size.width - kItemPad;
     return index;

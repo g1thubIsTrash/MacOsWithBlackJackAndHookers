@@ -37,6 +37,9 @@ static NSString *const kDockPositionKey = @"dock.position"; // bottom | left | r
 static NSString *const kDockModeKey = @"dock.mode";         // dock | linux
 static NSString *const kDockVisibilityKey = @"dock.visibility"; // auto | always
 static NSString *const kDockClockKey = @"dock.clock";           // datetime | time | off (Linux taskbar)
+static NSString *const kDockIconsPerAppKey = @"dock.iconsPerApp"; // 1 – 5
+static NSString *const kDockTintKey = @"dock.instanceColor";     // #RRGGBB
+static NSString *const kDockTintNotification = @"local.topbar.dockTintChanged"; // only the color: doesn't rebuild this window
 static NSString *const kDockThemeKey = @"dock.theme";       // default | terminal
 static NSString *const kDockSettingsNotification = @"local.topbar.dockSettingsChanged";
 static NSString *const kEnergyWindowKey = @"menu.energyWindow"; // s, default 60: energy shares over this time
@@ -539,6 +542,20 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
             @"Default: plain · Terminal: green phosphor monitor");
         row(@"File manager", [self fileManagerPopup], @"Always first in the dock and opens the folders from the dock");
         row(@"Shortcut", [self shortcutPopup], @"Toggles the dock between “always show” and “automatically hide”");
+        row(@"Icons per app",
+            [self segments:@[ @"1", @"2", @"3", @"4", @"5" ]
+                  selected:MIN(5, MAX(1, [dd integerForKey:kDockIconsPerAppKey])) - 1
+                    action:@selector(iconsPerAppChosen:)],
+            @"For apps running several times (e.g. two Firefox profiles): 1 = one icon with the windows of all "
+            @"instances. More: each instance gets its own icon, the last icon collects all remaining ones");
+        NSColorWell *tint = [NSColorWell colorWellWithStyle:NSColorWellStyleMinimal];
+        tint.color = hexColor([dd stringForKey:kDockTintKey]) ?: hexColor(kDockTintDefault);
+        tint.target = self;
+        tint.action = @selector(dockTintChosen:);
+        [tint.widthAnchor constraintEqualToConstant:44].active = YES;
+        [tint.heightAnchor constraintEqualToConstant:22].active = YES;
+        row(@"Color filter", tint,
+            @"With more than one icon per app: the second and further icons are tinted with this color, each one stronger");
         NSString *clock = [NSUserDefaults.standardUserDefaults stringForKey:kDockClockKey];
         row(@"Clock (Linux)",
             [self segments:@[ @"Time & Date", @"Time", @"Off" ]
@@ -1087,6 +1104,21 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     NSArray *values = @[ @"datetime", @"time", @"off" ];
     [NSUserDefaults.standardUserDefaults setObject:values[(NSUInteger)MAX(0, sender.selectedSegment)] forKey:kDockClockKey];
     [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
+}
+
+- (void)iconsPerAppChosen:(NSSegmentedControl *)sender {
+    [NSUserDefaults.standardUserDefaults setInteger:sender.selectedSegment + 1 forKey:kDockIconsPerAppKey];
+    [NSNotificationCenter.defaultCenter postNotificationName:kDockSettingsNotification object:nil];
+}
+
+- (void)dockTintChosen:(NSColorWell *)sender {
+    if (sender.color.alphaComponent <= 0) { // “Clear color” in the picker: back to the default
+        sender.color = hexColor(kDockTintDefault);
+        [NSUserDefaults.standardUserDefaults removeObjectForKey:kDockTintKey];
+    } else {
+        [NSUserDefaults.standardUserDefaults setObject:colorHex(sender.color) forKey:kDockTintKey];
+    }
+    [NSNotificationCenter.defaultCenter postNotificationName:kDockTintNotification object:nil];
 }
 
 - (void)visibilityChosen:(NSSegmentedControl *)sender {

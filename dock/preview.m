@@ -3,6 +3,8 @@
 // ScreenCaptureKit provides the app's windows and small thumbnails,
 // a non-activating panel shows them above the icon. Click → bring window to front,
 // ✕ → close window (quit the app when it's the last window).
+// An icon can stand for several instances of a program: every window belongs to its own
+// process, so focusing, closing and quitting always go to the instance that owns the window.
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import "dockinternal.h"
@@ -132,7 +134,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     DPPanel *_panel;
     NSView *_background; // transparent container for the tiles
     NSTimer *_hideTimer;
-    pid_t _shownPid;
+    NSArray<NSRunningApplication *> *_shownApps; // instances whose windows are shown
     NSRect _anchor;
     NSScreen *_screen;
     NSUInteger _generation; // discards stale asynchronous results
@@ -175,7 +177,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
 
 - (BOOL)visible { return _panel.isVisible; }
 
-- (void)showApp:(NSRunningApplication *)app anchor:(NSRect)anchor screen:(NSScreen *)screen {
+- (void)showApps:(NSArray<NSRunningApplication *> *)apps anchor:(NSRect)anchor screen:(NSScreen *)screen {
     _anchor = anchor;
     _screen = screen;
     [self cancelHide];
@@ -184,73 +186,98 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
                                                                handler:^(NSEvent *e) {
                                                                  [self hide];
                                                                }];
-    if (app.processIdentifier == _shownPid && _panel.isVisible) return;
-    [self loadApp:app];
+    if ([apps isEqualToArray:_shownApps] && _panel.isVisible) return;
+    [self loadApps:apps];
 }
 
-// Collect the app's windows (asynchronously) and show them.
-- (void)loadApp:(NSRunningApplication *)app {
+// Collect the windows of all instances (asynchronously) and show them, grouped by instance.
+- (void)loadApps:(NSArray<NSRunningApplication *> *)apps {
     NSUInteger gen = ++_generation;
-    pid_t pid = app.processIdentifier;
     [SCShareableContent
         getShareableContentExcludingDesktopWindows:YES
                                onScreenWindowsOnly:NO
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
                                    // Only real windows that the app also reports via Accessibility –
                                    // filters out invisible helper windows (e.g. in Electron apps like Beeper).
-                                   NSSet<NSNumber *> *real = axWindowIDs(pid);
-                                   NSMutableArray<SCWindow *> *windows = [NSMutableArray array];
-                                   for (SCWindow *w in content.windows) {
-                                       if (w.owningApplication.processID != pid || w.windowLayer != 0) continue;
-                                       if (real && ![real containsObject:@(w.windowID)]) continue;
-                                       if (w.frame.size.width < 80 || w.frame.size.height < 60) continue;
-                                       if (!w.isOnScreen && w.title.length == 0) continue;
-                                       [windows addObject:w];
-                                       if (windows.count == kMaxTiles) break;
+                                   NSMutableArray<NSArray<SCWindow *> *> *windows = [NSMutableArray array];
+                                   for (NSRunningApplication *app in apps) {
+                                       pid_t pid = app.processIdentifier;
+                                       NSSet<NSNumber *> *real = axWindowIDs(pid);
+                                       NSMutableArray<SCWindow *> *own = [NSMutableArray array];
+                                       for (SCWindow *w in content.windows) {
+                                           if (w.owningApplication.processID != pid || w.windowLayer != 0) continue;
+                                           if (real && ![real containsObject:@(w.windowID)]) continue;
+                                           if (w.frame.size.width < 80 || w.frame.size.height < 60) continue;
+                                           if (!w.isOnScreen && w.title.length == 0) continue;
+                                           [own addObject:w];
+                                       }
+                                       [windows addObject:own];
                                    }
                                    BOOL failed = error || !content; // e.g. no screen recording permission
                                    dispatch_async(dispatch_get_main_queue(), ^{
                                      if (gen != self->_generation) return;
                                      if (failed) { [self hide]; return; } // never offer “Quit” on a failed capture
-                                     [self present:windows app:app generation:gen];
+                                     [self present:windows apps:apps generation:gen];
                                    });
                                  }];
 }
 
-- (void)present:(NSArray<SCWindow *> *)windows app:(NSRunningApplication *)app generation:(NSUInteger)gen {
+// How many windows of each instance are shown: at most max in total, taken from the instances
+// with the most windows, so that none disappears because of another one.
+static NSArray<NSNumber *> *tileCounts(NSArray<NSArray *> *windows, NSUInteger max) {
+    NSMutableArray<NSNumber *> *counts = [NSMutableArray array];
+    NSUInteger total = 0;
+    for (NSArray *own in windows) {
+        [counts addObject:@(own.count)];
+        total += own.count;
+    }
+    for (; total > max; total--) {
+        NSUInteger most = 0;
+        for (NSUInteger i = 1; i < counts.count; i++)
+            if (counts[i].unsignedIntegerValue >= counts[most].unsignedIntegerValue) most = i;
+        counts[most] = @(counts[most].unsignedIntegerValue - 1);
+    }
+    return counts;
+}
+
+// windows: per instance, in the order of apps.
+- (void)present:(NSArray<NSArray<SCWindow *> *> *)windows apps:(NSArray<NSRunningApplication *> *)apps generation:(NSUInteger)gen {
     for (NSView *v in [_background.subviews copy]) [v removeFromSuperview];
     __weak DPController *weakSelf = self;
 
     // App is running without an open window → a small ✕ to quit instead of a preview.
-    if (windows.count == 0) {
+    NSArray<NSNumber *> *counts = tileCounts(windows, kMaxTiles);
+    NSUInteger n = [[counts valueForKeyPath:@"@sum.self"] unsignedIntegerValue];
+    if (n == 0) {
         DPTile *tile = [[DPTile alloc] initWithFrame:NSMakeRect(kInset, kInset, kQuitW, kQuitH)
-                                               title:@"Quit"
+                                               title:apps.count > 1 ? @"Quit All" : @"Quit"
                                                image:redX(26, @"Quit App")];
         tile.imageView.imageScaling = NSImageScaleNone;
-        tile.toolTip = [NSString stringWithFormat:@"Quit %@", app.localizedName];
+        tile.toolTip = [NSString stringWithFormat:@"Quit %@", apps.firstObject.localizedName];
         [tile.closeButton removeFromSuperview];
         tile.closeButton = nil;
         tile.onClick = ^{
           [weakSelf hide];
-          [app terminate];
+          for (NSRunningApplication *a in apps) [a terminate];
         };
         [_background addSubview:tile];
-        [self placePanel:NSMakeSize(kQuitW + 2 * kInset, kQuitH + 2 * kInset) app:app];
+        [self placePanel:NSMakeSize(kQuitW + 2 * kInset, kQuitH + 2 * kInset) apps:apps];
         return;
     }
 
     // Shrink the tiles if they wouldn't fit on the screen otherwise.
-    NSUInteger n = windows.count;
     CGFloat avail = _screen.frame.size.width - 2 * kInset - 20;
     CGFloat need = n * kTileW + (n - 1) * kGap;
     CGFloat scale = MIN(1, avail / need);
     CGFloat tw = floor(kTileW * scale), th = floor((kTileH + kTitleH) * scale);
     NSSize size = NSMakeSize(n * tw + (n - 1) * kGap + 2 * kInset, th + 2 * kInset);
     CGFloat backing = _screen.backingScaleFactor;
-    pid_t pid = app.processIdentifier;
 
-    for (NSUInteger i = 0; i < n; i++) {
-        SCWindow *w = windows[i];
+    NSUInteger i = 0; // tile
+    for (NSUInteger k = 0; k < apps.count; k++) for (NSUInteger j = 0; j < counts[k].unsignedIntegerValue; j++, i++) {
+        SCWindow *w = windows[k][j];
+        NSRunningApplication *app = apps[k]; // the instance that owns the window
+        pid_t pid = app.processIdentifier;
         CGWindowID wid = w.windowID;
         NSImage *cached = [_thumbs objectForKey:@(wid)];
         DPTile *tile = [[DPTile alloc] initWithFrame:NSMakeRect(kInset + i * (tw + kGap), kInset, tw, th)
@@ -261,9 +288,9 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
           focusWindow(pid, wid);
           dock_dismiss();
         };
-        BOOL last = n == 1;
+        BOOL last = windows[k].count == 1; // last window of its instance
         tile.onClose = ^{
-          [weakSelf closeWindow:wid app:app last:last];
+          [weakSelf closeWindow:wid app:app last:last apps:apps];
         };
         [_background addSubview:tile];
 
@@ -291,11 +318,11 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
                                     });
                                   }];
     }
-    [self placePanel:size app:app];
+    [self placePanel:size apps:apps];
 }
 
 // Place the panel next to the icon (towards the screen center), keep it on screen and show it.
-- (void)placePanel:(NSSize)size app:(NSRunningApplication *)app {
+- (void)placePanel:(NSSize)size apps:(NSArray<NSRunningApplication *> *)apps {
     // No margin towards the dock: the tiles sit right at the dock, otherwise a transparent gap would remain.
     switch (dock_popup_side()) {
     case 1: // dock on the left → drop left margin
@@ -312,20 +339,26 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     // The content loads asynchronously: if the mouse left the icon in the meantime, no exit
     // event comes any more – close again unless the mouse is on the icon or the popup.
     [self scheduleHide];
-    _shownPid = app.processIdentifier;
+    _shownApps = apps;
 }
 
-// Last window → quit the app, otherwise close the window and rebuild the preview.
-- (void)closeWindow:(CGWindowID)wid app:(NSRunningApplication *)app last:(BOOL)last {
+// Last window of an instance → quit that instance (only that one), otherwise close the window.
+// The preview is rebuilt as long as there is something left to show.
+- (void)closeWindow:(CGWindowID)wid app:(NSRunningApplication *)app last:(BOOL)last apps:(NSArray<NSRunningApplication *> *)apps {
     [_thumbs removeObjectForKey:@(wid)];
+    NSMutableArray<NSRunningApplication *> *rest = [apps mutableCopy];
     if (last) {
-        [self hide];
         [app terminate];
-        return;
+        [rest removeObject:app];
+        if (!rest.count) {
+            [self hide];
+            return;
+        }
+    } else {
+        closeWindow(app.processIdentifier, wid);
     }
-    closeWindow(app.processIdentifier, wid);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      if (self->_panel.isVisible && self->_shownPid == app.processIdentifier) [self loadApp:app];
+      if (self->_panel.isVisible && [self->_shownApps isEqualToArray:apps]) [self loadApps:rest];
     });
 }
 
@@ -354,7 +387,7 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
     [self cancelHide];
     _generation++;
     BOOL wasVisible = _panel.isVisible;
-    _shownPid = 0;
+    _shownApps = nil;
     if (_clickMonitor) [NSEvent removeMonitor:_clickMonitor];
     _clickMonitor = nil;
     [_panel orderOut:nil];
@@ -413,6 +446,27 @@ static void focusWindow(pid_t pid, CGWindowID wid) {
     [[NSRunningApplication runningApplicationWithProcessIdentifier:pid] activateWithOptions:0];
 }
 
+void preview_activate(NSRunningApplication *ra) {
+    AXUIElementRef app = AXUIElementCreateApplication(ra.processIdentifier);
+    AXUIElementSetMessagingTimeout(app, 1.0);
+    AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+    // Everything minimized → bring back one window, like a click in the system Dock.
+    CFArrayRef windows = NULL;
+    if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, (CFTypeRef *)&windows) == kAXErrorSuccess && windows) {
+        BOOL allMinimized = CFArrayGetCount(windows) > 0;
+        for (CFIndex i = 0; i < CFArrayGetCount(windows) && allMinimized; i++) {
+            CFTypeRef min = NULL;
+            AXUIElementCopyAttributeValue(CFArrayGetValueAtIndex(windows, i), kAXMinimizedAttribute, &min);
+            allMinimized = min && CFEqual(min, kCFBooleanTrue);
+            if (min) CFRelease(min);
+        }
+        if (allMinimized) AXUIElementSetAttributeValue(CFArrayGetValueAtIndex(windows, 0), kAXMinimizedAttribute, kCFBooleanFalse);
+        CFRelease(windows);
+    }
+    CFRelease(app);
+    [ra activateWithOptions:NSApplicationActivateAllWindows];
+}
+
 // Presses the window's close button – like clicking the red traffic light,
 // i.e. the app itself asks about unsaved changes if needed.
 static void closeWindow(pid_t pid, CGWindowID wid) {
@@ -435,8 +489,8 @@ static void closeWindow(pid_t pid, CGWindowID wid) {
 static DPController *preview;
 
 void preview_init(void) { preview = [DPController new]; }
-void preview_show(NSRunningApplication *app, NSRect anchor, NSScreen *screen) {
-    [preview showApp:app anchor:anchor screen:screen];
+void preview_show(NSArray<NSRunningApplication *> *apps, NSRect anchor, NSScreen *screen) {
+    [preview showApps:apps anchor:anchor screen:screen];
 }
 void preview_hide(void) { [preview hide]; }
 void preview_schedule_hide(void) { [preview scheduleHide]; }

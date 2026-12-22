@@ -10,6 +10,19 @@ static NSString *const kModuleCalendarKey = @"module.calendar"; // clock: date +
 static NSString *const kModuleTimerKey = @"module.timer";       // clock: timer + alarm
 static NSString *const kModuleNotesKey = @"module.notes";       // notes in the menu bar
 
+// Colors in the settings are stored as “#RRGGBB” (sRGB). hexColor: nil if h is not one.
+static inline NSColor *hexColor(NSString *h) {
+    unsigned v = 0;
+    if (h.length != 7 || ![[NSScanner scannerWithString:[h substringFromIndex:1]] scanHexInt:&v]) return nil;
+    return [NSColor colorWithSRGBRed:((v >> 16) & 0xff) / 255.0 green:((v >> 8) & 0xff) / 255.0 blue:(v & 0xff) / 255.0 alpha:1];
+}
+static inline NSString *colorHex(NSColor *c) {
+    NSColor *s = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    return [NSString stringWithFormat:@"#%02X%02X%02X", (int)lround(s.redComponent * 255), (int)lround(s.greenComponent * 255),
+                                      (int)lround(s.blueComponent * 255)];
+}
+static NSString *const kDockTintDefault = @"#FF2D92"; // color filter of further instances (dock)
+
 BOOL module_enabled(NSString *key); // as at launch (macapp.m); all modules are on by default
 // Stores the setting for the next launch and offers to restart now.
 void module_set_enabled(NSString *key, BOOL on);

@@ -63,18 +63,6 @@ static NSString *barTemplate(void) { return [NSUserDefaults.standardUserDefaults
 // Calendar colors chosen in Advanced Settings: calendar href → "#RRGGBB".
 static NSString *const kCalColorsKey = @"calendar.colors";
 
-static NSColor *hexColor(NSString *h) {
-    unsigned v = 0;
-    if (h.length == 7 && [[NSScanner scannerWithString:[h substringFromIndex:1]] scanHexInt:&v]) return rgb(v);
-    return nil;
-}
-
-static NSString *colorHex(NSColor *c) {
-    NSColor *s = [c colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-    return [NSString stringWithFormat:@"#%02X%02X%02X", (int)lround(s.redComponent * 255), (int)lround(s.greenComponent * 255),
-                                      (int)lround(s.blueComponent * 255)];
-}
-
 static NSCalendar *cal(void) { static NSCalendar *c; if (!c) c = NSCalendar.autoupdatingCurrentCalendar; return c; } // week start of the user's region
 
 static NSDate *dayStart(NSDate *d) { return [cal() startOfDayForDate:d]; }

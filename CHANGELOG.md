@@ -4,6 +4,15 @@ Versions follow MAJOR.MID.MINOR (from 0.1.0 on): MAJOR for breaking changes, MID
 MINOR for fixes. Up to 0.0.2 the parts were counted differently (MID for incompatible changes, MINOR
 for new features).
 
+## Unreleased
+
+- Dock: apps running several times (e.g. a second Firefox with its own profile, `open -n`) show the windows
+  of all their instances. New in Advanced Settings → Dock: **Icons per app** (1–5, default 1) gives each
+  further instance its own icon next to the first, the last icon collects all remaining instances; **Color
+  filter** is the color these further icons are tinted with, each one stronger. Clicking, closing and
+  quitting go to the instance concerned; closing the last window of an instance quits only that one.
+  “Quit All (n)” on an icon with several instances quits all of them.
+
 ## 0.2.1
 
 - Device batteries: Nag mode (Advanced Settings → Device Batteries) repeats the low-battery
