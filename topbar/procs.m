@@ -10,7 +10,9 @@
 // Energy over a time window (Advanced Settings, default 1 min): the counters are cumulative, so
 // the share of the last x minutes is the difference to a snapshot taken x minutes ago. Snapshots
 // are kept every 10 s while the power display is shown (procs_record) – the menu shows a full
-// window right away. macOS keeps no per-app energy history that an app could read without root.
+// window right away. Processes that ended within the window keep counting with their last known
+// counters (see TBGone), so closing an app doesn't shift the shares of the others.
+// macOS keeps no per-app energy history that an app could read without root.
 #import "procs.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <IOKit/IOKitLib.h>
@@ -75,6 +77,8 @@ typedef struct {
     pid_t pid;
     uint64_t start;  // ri_proc_start_abstime – detects reused PIDs
     uint64_t energy; // ri_energy_nj
+    pid_t owner;     // app the process belongs to – can't be asked any more once the process has ended
+    uint64_t ownerStart; // 0 = unknown (process of another user)
 } sample_t;
 
 // All counters at one moment (sorted by pid).
@@ -92,6 +96,34 @@ typedef struct {
 @implementation TBSnap
 - (void)dealloc { free(samples); }
 @end
+
+// Name and executable of an app, noted while it runs – for the time after it was closed.
+@interface TBAppInfo : NSObject
+@property(copy) NSString *path, *name;
+@property int looks; // how often looked up: right after launch the process may still become another program
+@end
+@implementation TBAppInfo
+@end
+
+// A process that ended: its last known counters, i.e. as of the last snapshot before the end
+// (at most one history step earlier).
+@interface TBGone : NSObject {
+  @public
+    sample_t last;
+    double gpuTime;
+    uint64_t noticed; // time of the first snapshot without it
+}
+@property(strong) TBAppInfo *info; // of the owner
+@end
+@implementation TBGone
+@end
+
+static TBSnap *latest;                // previous snapshot, also those not kept in the history
+static NSMutableArray<TBGone *> *gone; // ended since the oldest snapshot in the history
+static NSDictionary<NSNumber *, TBAppInfo *> *appInfos; // by appKey, apps in the latest snapshot
+
+// PIDs are reused, so an app is identified by PID and start time.
+static NSNumber *appKey(pid_t pid, uint64_t start) { return @(start * 100000 + (uint64_t)pid); }
 
 static NSMutableArray<TBSnap *> *history; // oldest first, every historyStep()
 // Every 10 s; for long windows at most 60 snapshots (60 min: every minute), so the history stays
@@ -176,11 +208,14 @@ static int cmpSample(const void *a, const void *b) {
     return (x > y) - (x < y);
 }
 
-static NSImage *iconFor(pid_t pid, NSRunningApplication *app) {
-    if (app.icon) return app.icon;
+static NSString *pathOf(pid_t pid) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
-    if (proc_pidpath(pid, path, sizeof path) <= 0) return nil;
-    NSString *p = @(path);
+    return proc_pidpath(pid, path, sizeof path) > 0 ? @(path) : nil;
+}
+
+static NSImage *iconFor(NSString *p, NSRunningApplication *app) {
+    if (app.icon) return app.icon;
+    if (!p) return nil;
     // Programs inside a bundle get the bundle icon, everything else gets the Terminal icon.
     NSRange r = [p rangeOfString:@".app/"];
     NSString *key = r.location != NSNotFound ? [p substringToIndex:r.location + 4] : @"";
@@ -194,12 +229,31 @@ static NSImage *iconFor(pid_t pid, NSRunningApplication *app) {
     return img;
 }
 
-static TBProc *groupFor(NSMutableDictionary<NSNumber *, TBProc *> *byApp, pid_t owner) {
-    TBProc *g = byApp[@(owner)];
+static sample_t *find(TBSnap *snap, pid_t pid) {
+    sample_t key = {.pid = pid};
+    return snap ? bsearch(&key, snap->samples, snap->count, sizeof(sample_t), cmpSample) : NULL;
+}
+
+// Same process (not only the same, reused PID) in the snapshot?
+static sample_t *findSame(TBSnap *snap, sample_t s) {
+    sample_t *f = find(snap, s.pid);
+    return f && f->start == s.start ? f : NULL;
+}
+
+// The app's group; info: its name and path if it has ended.
+static TBProc *groupFor(NSMutableDictionary<NSNumber *, TBProc *> *byApp, TBSnap *cur, pid_t owner, uint64_t start, TBAppInfo *info) {
+    NSNumber *key = appKey(owner, start);
+    TBProc *g = byApp[key];
     if (!g) {
         g = [TBProc new];
         g.pid = owner;
-        byApp[@(owner)] = g;
+        sample_t *now = find(cur, owner);
+        g.closed = start && !(now && now->start == start);
+        byApp[key] = g;
+    }
+    if (g.closed && !g.name && info) {
+        g.path = info.path;
+        g.name = info.name;
     }
     return g;
 }
@@ -207,6 +261,54 @@ static TBProc *groupFor(NSMutableDictionary<NSNumber *, TBProc *> *byApp, pid_t 
 static pid_t ownerOf(pid_t pid) {
     pid_t owner = responsibility_get_pid_responsible_for_pid(pid);
     return owner > 0 ? owner : pid;
+}
+
+// Completes the owners and notes name and path of every app that wasn't known yet.
+static void noteApps(TBSnap *snap) {
+    NSMutableDictionary<NSNumber *, TBAppInfo *> *infos = [NSMutableDictionary dictionaryWithCapacity:appInfos.count + 16];
+    for (int i = 0; i < snap->count; i++) {
+        sample_t *s = &snap->samples[i], *o = find(snap, s->owner), *old = findSame(latest, *s);
+        s->ownerStart = o ? o->start : 0;
+        // The app has ended before this helper of it: the helper still belongs to the app.
+        if (old && old->ownerStart && old->owner != s->pid) {
+            sample_t *app = find(snap, old->owner);
+            if (!app || app->start != old->ownerStart) {
+                s->owner = old->owner;
+                s->ownerStart = old->ownerStart;
+            }
+        }
+        NSNumber *key = appKey(s->owner, s->ownerStart);
+        if (infos[key]) continue;
+        TBAppInfo *info = appInfos[key] ?: [TBAppInfo new];
+        infos[key] = info;
+        if (info.looks >= 3) continue;
+        info.looks++;
+        NSString *path = pathOf(s->owner);
+        if (!path) continue;
+        info.path = path;
+        // Only programs in a bundle have another name than their executable.
+        NSString *name = [path containsString:@".app/"] ? [NSRunningApplication runningApplicationWithProcessIdentifier:s->owner].localizedName : nil;
+        info.name = name.length ? name : info.name ?: path.lastPathComponent;
+    }
+    appInfos = infos;
+}
+
+// Processes of the previous snapshot that are missing now have ended.
+static void noteGone(TBSnap *snap, NSDictionary<NSNumber *, TBAppInfo *> *infos) {
+    if (!latest) return;
+    if (!gone) gone = [NSMutableArray array];
+    for (int i = 0; i < latest->count; i++) {
+        sample_t s = latest->samples[i];
+        if (findSame(snap, s)) continue;
+        double gpu = [latest.gpuTime[@(s.pid)] doubleValue];
+        if (!s.energy && gpu <= 0) continue;
+        TBGone *g = [TBGone new];
+        g->last = s;
+        g->gpuTime = gpu;
+        g->noticed = snap->time;
+        g.info = infos[appKey(s.owner, s.ownerStart)];
+        [gone addObject:g];
+    }
 }
 
 static TBSnap *takeSnap(BOOL withFootprint) {
@@ -222,7 +324,7 @@ static TBSnap *takeSnap(BOOL withFootprint) {
     for (int i = 0; i < n; i++) {
         struct rusage_info_v6 ri;
         if (pids[i] <= 0 || proc_pid_rusage(pids[i], RUSAGE_INFO_V6, (rusage_info_t *)&ri) != 0) continue;
-        snap->samples[snap->count++] = (sample_t){pids[i], ri.ri_proc_start_abstime, ri.ri_energy_nj};
+        snap->samples[snap->count++] = (sample_t){pids[i], ri.ri_proc_start_abstime, ri.ri_energy_nj, ownerOf(pids[i]), 0};
         foot[@(pids[i])] = @(ri.ri_phys_footprint);
     }
     free(pids);
@@ -233,6 +335,10 @@ static TBSnap *takeSnap(BOOL withFootprint) {
     snap.gpuEnergy = gpuEnergyJoules();
     snap.footprint = foot;
     snap->time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    NSDictionary<NSNumber *, TBAppInfo *> *before = appInfos;
+    noteApps(snap);
+    noteGone(snap, before);
+    latest = snap;
     return snap;
 }
 
@@ -243,6 +349,9 @@ static void remember(TBSnap *snap, double window) {
     if (history.count && (snap->time - history.lastObject->time) / 1e9 < procs_history_step(window) - 1) return;
     [history addObject:snap];
     while (history.count > 1 && (snap->time - history[1]->time) / 1e9 >= window) [history removeObjectAtIndex:0];
+    // Ended before the oldest snapshot → out of the window for good.
+    uint64_t oldest = history.firstObject->time;
+    [gone filterUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(TBGone *g, NSDictionary *b) { return g->noticed > oldest; }]];
 }
 
 void procs_record(double window) {
@@ -251,7 +360,40 @@ void procs_record(double window) {
     remember(takeSnap(NO), window);
 }
 
-void procs_reset(void) { history = nil; }
+void procs_reset(void) {
+    history = nil;
+    latest = nil;
+    gone = nil;
+    appInfos = nil;
+}
+
+// An app closed and opened again (or several times) is one entry: add the ended runs to the
+// running app with the same executable, otherwise to each other.
+static NSArray<TBProc *> *mergeClosed(NSArray<TBProc *> *groups, NSDictionary<NSNumber *, TBProc *> *byApp) {
+    BOOL any = NO;
+    for (TBProc *g in groups) any |= g.closed;
+    if (!any) return groups;
+    NSMutableDictionary<NSString *, TBProc *> *byPath = [NSMutableDictionary dictionary];
+    for (NSNumber *key in byApp) {
+        TBProc *g = byApp[key];
+        if (g.closed) continue;
+        g.path = appInfos[key].path;
+        TBProc *same = g.path ? byPath[g.path] : nil;
+        if (g.path && (!same || g.pid < same.pid)) byPath[g.path] = g; // several instances: always the same one
+    }
+    NSMutableArray<TBProc *> *out = [NSMutableArray array];
+    for (TBProc *g in groups) {
+        TBProc *same = g.closed && g.path ? byPath[g.path] : nil;
+        if (same) {
+            same.watts += g.watts;
+            same.memoryBytes += g.memoryBytes; // helpers that are still quitting
+            continue;
+        }
+        if (g.closed && g.path) byPath[g.path] = g;
+        [out addObject:g];
+    }
+    return out;
+}
 
 TBProcSample *procs_sample(double window) {
     TBSnap *cur = takeSnap(YES);
@@ -268,14 +410,23 @@ TBProcSample *procs_sample(double window) {
 
     for (int i = 0; i < cur->count; i++) {
         sample_t s = cur->samples[i];
-        TBProc *g = groupFor(byApp, ownerOf(s.pid));
+        TBProc *g = groupFor(byApp, cur, s.owner, s.ownerStart, appInfos[appKey(s.owner, s.ownerStart)]);
         g.memoryBytes += [cur.footprint[@(s.pid)] doubleValue];
         if (seconds > 0) {
-            sample_t *old = bsearch(&s, base->samples, base->count, sizeof(sample_t), cmpSample);
             // A process started within the window counts from its start.
-            uint64_t from = old && old->start == s.start && s.energy >= old->energy ? old->energy : 0;
+            sample_t *old = findSame(base, s);
+            uint64_t from = old && s.energy >= old->energy ? old->energy : 0;
             g.watts += (s.energy - from) / 1e9 / seconds;
         }
+    }
+    // Processes that ended within the window count up to their end.
+    NSMutableArray<TBGone *> *ended = [NSMutableArray array];
+    for (TBGone *e in gone)
+        if (seconds > 0 && e->noticed > base->time && !findSame(cur, e->last)) [ended addObject:e];
+    for (TBGone *e in ended) {
+        sample_t *old = findSame(base, e->last);
+        uint64_t from = old && e->last.energy >= old->energy ? old->energy : 0;
+        groupFor(byApp, cur, e->last.owner, e->last.ownerStart, e.info).watts += (e->last.energy - from) / 1e9 / seconds;
     }
 
     // GPU share: split the energy of the window in proportion to GPU time.
@@ -289,20 +440,35 @@ TBProcSample *procs_sample(double window) {
             delta[pid] = @(d);
             total += d;
         }
+        NSMutableArray<NSNumber *> *endedGPU = [NSMutableArray array];
+        for (TBGone *e in ended) {
+            double before = findSame(base, e->last) ? base.gpuTime[@(e->last.pid)].doubleValue : 0;
+            double d = MAX(0, e->gpuTime - before);
+            [endedGPU addObject:@(d)];
+            total += d;
+        }
         double gpuWatts = (energy - base.gpuEnergy) / seconds;
-        if (total > 0)
+        if (total > 0) {
+            for (NSUInteger i = 0; i < ended.count; i++) {
+                TBGone *e = ended[i];
+                groupFor(byApp, cur, e->last.owner, e->last.ownerStart, e.info).watts += gpuWatts * endedGPU[i].doubleValue / total;
+            }
             for (NSNumber *pid in delta) {
-                TBProc *g = groupFor(byApp, ownerOf(pid.intValue));
+                sample_t *s = find(cur, pid.intValue);
+                pid_t owner = s ? s->owner : ownerOf(pid.intValue);
+                sample_t *o = s ? NULL : find(cur, owner);
+                TBProc *g = groupFor(byApp, cur, owner, s ? s->ownerStart : o ? o->start : 0, nil);
                 g.watts += gpuWatts * delta[pid].doubleValue / total;
                 if (!g.name && g.memoryBytes == 0 && g.pid == pid.intValue) g.name = cur.gpuNames[pid]; // root process without rusage
             }
+        }
     }
     cur.footprint = nil; // not needed in the history
     remember(cur, window);
     // Once the history reaches back the whole window, the menu says “last 1 min” – the baseline
     // closest to it is up to half a history step off, which isn't worth a jumping title.
     BOOL full = history.count && (cur->time - history.firstObject->time) / 1e9 >= window - 1;
-    return [[TBProcSample alloc] initWithGroups:byApp.allValues energyReady:seconds > 0 span:full ? window : seconds];
+    return [[TBProcSample alloc] initWithGroups:mergeClosed(byApp.allValues, byApp) energyReady:seconds > 0 span:full ? window : seconds];
 }
 
 static NSArray<TBProc *> *topOf(NSArray<TBProc *> *groups, TBProcSort sort, NSUInteger n) {
@@ -314,17 +480,19 @@ static NSArray<TBProc *> *topOf(NSArray<TBProc *> *groups, TBProcSort sort, NSUI
     NSMutableArray *top = [NSMutableArray array];
     for (TBProc *g in sorted) {
         if (top.count == n) break;
-        NSRunningApplication *app = g.name && g.icon ? nil : [NSRunningApplication runningApplicationWithProcessIdentifier:g.pid];
+        if (g.closed && (sort == TBProcSortMemory ? g.memoryBytes : g.watts) <= 0) continue; // nothing to show any more
+        NSRunningApplication *app = g.closed || (g.name && g.icon) ? nil : [NSRunningApplication runningApplicationWithProcessIdentifier:g.pid];
         if (!g.name) {
             NSString *name = app.localizedName;
-            if (!name.length) {
+            if (!name.length && g.path) name = g.path.lastPathComponent;
+            if (!name.length && !g.closed) {
                 char buf[2 * MAXCOMLEN + 1] = {0};
                 proc_name(g.pid, buf, sizeof buf);
                 name = buf[0] ? @(buf) : [NSString stringWithFormat:@"PID %d", g.pid];
             }
-            g.name = name;
+            g.name = name.length ? name : [NSString stringWithFormat:@"PID %d", g.pid];
         }
-        if (!g.icon) g.icon = iconFor(g.pid, app);
+        if (!g.icon) g.icon = iconFor(g.closed ? g.path : pathOf(g.pid), app);
         [top addObject:g];
     }
     return top;

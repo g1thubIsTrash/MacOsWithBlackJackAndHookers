@@ -75,6 +75,7 @@ static const NSTimeInterval kKeepBaseline = 30; // how long after closing the la
 @property(copy) NSString *label, *value;
 @property(strong) NSImage *icon;
 @property pid_t pid; // > 0 = app row
+@property BOOL closed; // app row of an app that was closed: dimmed, no ×
 @property(strong, nonatomic) NSView *accessory; // control (e.g. fan switch)
 @property BOOL accessoryLeading;                 // on the left after the label instead of at the far right
 @property(copy) void (^onQuit)(pid_t pid);
@@ -122,13 +123,13 @@ static const NSTimeInterval kKeepBaseline = 30; // how long after closing the la
     self.needsDisplay = YES;
 }
 - (void)mouseMoved:(NSEvent *)e {
-    self.xHover = self.isApp && NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.xRect);
+    self.xHover = self.isApp && !self.closed && NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.xRect);
 }
 - (void)mouseExited:(NSEvent *)e { self.xHover = NO; }
 
 - (void)mouseUp:(NSEvent *)e {
     if (!self.isApp) return;
-    if (NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.xRect)) {
+    if (!self.closed && NSPointInRect([self convertPoint:e.locationInWindow fromView:nil], self.xRect)) {
         if (self.onQuit) self.onQuit(self.pid); // menu stays open, the list refreshes itself
         return;
     }
@@ -154,9 +155,13 @@ static const NSTimeInterval kKeepBaseline = 30; // how long after closing the la
     if (self.accessory && !self.accessoryLeading) right = NSMinX(self.accessory.frame) - 10;
 
     if (self.isApp) {
-        if (self.icon) [self.icon drawInRect:NSMakeRect(x, (h - 16) / 2, 16, 16)];
+        if (self.icon)
+            [self.icon drawInRect:NSMakeRect(x, (h - 16) / 2, 16, 16) fromRect:NSZeroRect operation:NSCompositingOperationSourceOver
+                         fraction:self.closed ? 0.5 : 1 respectFlipped:YES hints:nil];
         x += 22;
         right = NSMinX(self.xRect) - 8;
+    }
+    if (self.isApp && !self.closed) {
         NSRect xr = self.xRect;
         if (_xHover) {
             [(hl ? [NSColor colorWithWhite:1 alpha:0.25] : NSColor.quaternaryLabelColor) setFill];
@@ -180,7 +185,7 @@ static const NSTimeInterval kKeepBaseline = 30; // how long after closing the la
 
     NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
     ps.lineBreakMode = NSLineBreakByTruncatingTail;
-    NSDictionary *la = @{NSFontAttributeName : font, NSForegroundColorAttributeName : fg, NSParagraphStyleAttributeName : ps};
+    NSDictionary *la = @{NSFontAttributeName : font, NSForegroundColorAttributeName : self.isApp && self.closed ? dim : fg, NSParagraphStyleAttributeName : ps};
     CGFloat lh = ceil(font.ascender - font.descender);
     CGFloat labelEnd = self.accessory && self.accessoryLeading ? NSMinX(self.accessory.frame) - 8 : right - vw - 10;
     [self.label drawInRect:NSMakeRect(x, (h - lh) / 2, labelEnd - x, lh) withAttributes:la];
@@ -924,8 +929,12 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
                                  window, formatSpan(step / 2), window]);
     p(@"Only processor and graphics chip count. Display, Wi-Fi, SSD and memory belong to no app, so the shares are "
       @"not shares of the watts in the menu bar.");
-    p(@"Helpers that belong to an app (web content, background parts) are added to that app. Programs that ended "
-      @"within the time are missing; programs started within it count from their start.");
+    p(@"Helpers that belong to an app (web content, background parts) are added to that app. Programs started "
+      @"within the time count from their start.");
+    p([NSString stringWithFormat:@"An app you close stays in the list, marked “(closed)”, until the time shown no longer "
+                                 @"includes it – otherwise the shares of all others would jump. Its last reading before the "
+                                 @"end counts, so up to %@ of its use can be missing. If you open it again, "
+                                 @"both runs count as one.", every]);
 
     h(@"Device batteries");
     p(@"The battery levels are what each device tells macOS – often only in steps of 5 or 10 %. The list is read "
@@ -1481,7 +1490,8 @@ static NSString *formatTemp(double c) { return [NSString stringWithFormat:@"%.0f
         r.enclosingMenuItem.hidden = p == nil;
         if (!p) continue;
         r.pid = p.pid;
-        r.label = p.name;
+        r.closed = p.closed;
+        r.label = p.closed ? [p.name stringByAppendingString:@" (closed)"] : p.name;
         r.icon = p.icon;
         r.value = sort == TBProcSortEnergy
                       ? formatShare(p.watts, apps)

@@ -10,6 +10,8 @@ typedef NS_ENUM(NSInteger, TBProcSort) { TBProcSortEnergy, TBProcSortMemory };
 @property pid_t pid;          // responsible process (the app)
 @property double watts;       // average since the last measurement
 @property double memoryBytes; // total memory footprint of all associated processes
+@property BOOL closed;        // no longer running, but used energy within the window (pid is not valid any more)
+@property(copy) NSString *path; // executable, nil if unknown
 @property(copy) NSString *name;
 @property(strong) NSImage *icon;
 @end
