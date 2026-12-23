@@ -9,6 +9,13 @@ for new features).
 - Dock: **Icon size** in five levels (Advanced Settings → Dock), for the dock and the Linux taskbar. Level 2 is
   the size so far and the default, level 1 is smaller, 3 to 5 are larger. The Linux taskbar now also gets
   smaller icons if they would not fit on the screen, as the dock already did.
+- Dock: apps that start in the background and get their window later (games in CrossOver/Wine) now appear by
+  themselves; before, only when some other app was launched or quit. Menu bar apps also stay in the dock
+  while their window is minimized or on another Space.
+- Window previews: also windows on another Space or in full screen, and windows above the normal level (full
+  screen games, “always on top”). Clicking such a preview switches to its Space.
+- Energy and RAM menu: an app started by another one (a game in CrossOver) has its own entry instead of being
+  counted for the app that started it.
 
 ## 0.3.0
 

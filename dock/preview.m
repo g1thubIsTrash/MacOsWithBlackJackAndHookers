@@ -8,9 +8,14 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import "dockinternal.h"
+#include <dlfcn.h>
 
 // Private API, but stable for years: returns the CGWindowID for an AX window.
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *windowID);
+// Private as well: which Spaces a window is on, and bringing a window of another Space to the front.
+extern int CGSMainConnectionID(void);
+extern CFArrayRef CGSCopyManagedDisplaySpaces(int cid);
+extern CFArrayRef CGSCopySpacesForWindows(int cid, int mask, CFArrayRef windows);
 
 NSString *const DKPopupDidHideNotification = @"DKPopupDidHide";
 
@@ -20,7 +25,8 @@ static const NSUInteger kMaxTiles = 10;
 
 static void focusWindow(pid_t pid, CGWindowID wid);
 static void closeWindow(pid_t pid, CGWindowID wid);
-static NSSet<NSNumber *> *axWindowIDs(pid_t pid);
+static BOOL isRealWindow(CGWindowID wid, NSInteger layer, CGSize size, BOOL onScreen, NSString *title,
+                         NSDictionary<NSNumber *, NSString *> *ax, NSSet<NSNumber *> *otherSpace);
 
 static NSImage *redX(CGFloat pointSize, NSString *description) {
     NSImageSymbolConfiguration *cfg = [[NSImageSymbolConfiguration configurationWithPointSize:pointSize
@@ -197,20 +203,19 @@ static NSImage *redX(CGFloat pointSize, NSString *description) {
         getShareableContentExcludingDesktopWindows:YES
                                onScreenWindowsOnly:NO
                                  completionHandler:^(SCShareableContent *content, NSError *error) {
-                                   // Only real windows that the app also reports via Accessibility –
-                                   // filters out invisible helper windows (e.g. in Electron apps like Beeper).
                                    NSMutableArray<NSArray<SCWindow *> *> *windows = [NSMutableArray array];
                                    for (NSRunningApplication *app in apps) {
                                        pid_t pid = app.processIdentifier;
-                                       NSSet<NSNumber *> *real = axWindowIDs(pid);
+                                       NSDictionary<NSNumber *, NSString *> *ax = preview_ax_windows(pid);
                                        NSMutableArray<SCWindow *> *own = [NSMutableArray array];
-                                       for (SCWindow *w in content.windows) {
-                                           if (w.owningApplication.processID != pid || w.windowLayer != 0) continue;
-                                           if (real && ![real containsObject:@(w.windowID)]) continue;
-                                           if (w.frame.size.width < 80 || w.frame.size.height < 60) continue;
-                                           if (!w.isOnScreen && w.title.length == 0) continue;
-                                           [own addObject:w];
-                                       }
+                                       NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+                                       for (SCWindow *w in content.windows)
+                                           if (w.owningApplication.processID == pid) [ids addObject:@(w.windowID)];
+                                       NSSet<NSNumber *> *other = preview_other_space_windows(ids);
+                                       for (SCWindow *w in content.windows)
+                                           if (w.owningApplication.processID == pid &&
+                                               isRealWindow(w.windowID, w.windowLayer, w.frame.size, w.isOnScreen, w.title, ax, other))
+                                               [own addObject:w];
                                        [windows addObject:own];
                                    }
                                    BOOL failed = error || !content; // e.g. no screen recording permission
@@ -292,6 +297,11 @@ static NSArray<NSNumber *> *tileCounts(NSArray<NSArray *> *windows, NSUInteger m
         tile.onClose = ^{
           [weakSelf closeWindow:wid app:app last:last apps:apps];
         };
+        // On another Space the window can't be closed from here (only its app quit).
+        if (!last && preview_other_space_windows(@[ @(wid) ]).count) {
+            [tile.closeButton removeFromSuperview];
+            tile.closeButton = nil;
+        }
         [_background addSubview:tile];
 
         // Capture a thumbnail at a suitable size.
@@ -397,23 +407,57 @@ static NSArray<NSNumber *> *tileCounts(NSArray<NSArray *> *windows, NSUInteger m
 
 // ---------- Windows via Accessibility ----------
 
-// IDs of all windows the app reports via Accessibility (including minimized ones).
-// nil if the query fails – no filtering is done then.
-static NSSet<NSNumber *> *axWindowIDs(pid_t pid) {
+NSDictionary<NSNumber *, NSString *> *preview_ax_windows(pid_t pid) {
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 0.5);
-    NSMutableSet *ids = nil;
+    NSMutableDictionary *ids = nil;
     CFArrayRef windows = NULL;
     if (AXUIElementCopyAttributeValue(app, kAXWindowsAttribute, (CFTypeRef *)&windows) == kAXErrorSuccess && windows) {
-        ids = [NSMutableSet set];
+        ids = [NSMutableDictionary dictionary];
         for (CFIndex i = 0; i < CFArrayGetCount(windows); i++) {
+            AXUIElementRef w = CFArrayGetValueAtIndex(windows, i);
             CGWindowID id = 0;
-            if (_AXUIElementGetWindow(CFArrayGetValueAtIndex(windows, i), &id) == kAXErrorSuccess) [ids addObject:@(id)];
+            if (_AXUIElementGetWindow(w, &id) != kAXErrorSuccess || !id) continue;
+            CFTypeRef subrole = NULL;
+            AXUIElementCopyAttributeValue(w, kAXSubroleAttribute, &subrole);
+            NSString *s = CFBridgingRelease(subrole);
+            ids[@(id)] = [s isKindOfClass:NSString.class] ? s : @"";
         }
         CFRelease(windows);
     }
     CFRelease(app);
     return ids;
+}
+
+NSSet<NSNumber *> *preview_other_space_windows(NSArray<NSNumber *> *ids) {
+    NSMutableSet<NSNumber *> *found = [NSMutableSet set], *current = [NSMutableSet set];
+    if (!ids.count) return found;
+    int cid = CGSMainConnectionID();
+    NSArray *displays = CFBridgingRelease(CGSCopyManagedDisplaySpaces(cid));
+    for (NSDictionary *d in displays) {
+        NSNumber *space = d[@"Current Space"][@"id64"];
+        if (space) [current addObject:space];
+    }
+    if (!current.count) return found;
+    for (NSNumber *wid in ids) {
+        NSArray *spaces = CFBridgingRelease(CGSCopySpacesForWindows(cid, 7, (__bridge CFArrayRef) @[ wid ])); // 7 = all Spaces
+        if (spaces.count && ![current intersectsSet:[NSSet setWithArray:spaces]]) [found addObject:wid];
+    }
+    return found;
+}
+
+// Does the window belong into the preview? ax: windows reported via Accessibility (nil: query failed).
+static BOOL isRealWindow(CGWindowID wid, NSInteger layer, CGSize size, BOOL onScreen, NSString *title,
+                         NSDictionary<NSNumber *, NSString *> *ax, NSSet<NSNumber *> *otherSpace) {
+    if (size.width < 80 || size.height < 60) return NO;
+    // Confirmed by the app: also untitled, minimized or above the normal level (games, “always on top”).
+    NSString *subrole = ax[@(wid)];
+    if (subrole) return layer == 0 || ![subrole isEqualToString:(__bridge NSString *)kAXSystemDialogSubrole];
+    if (layer != 0) return NO;
+    if ([otherSpace containsObject:@(wid)]) return title.length > 0; // Accessibility only knows the current Space
+    // Not reported although others are: an invisible helper window (e.g. in Electron apps like Beeper).
+    if (ax.count) return NO;
+    return onScreen || (!ax && title.length > 0);
 }
 
 // Finds the AX window for the CGWindowID. The result must be released with CFRelease.
@@ -431,6 +475,22 @@ static AXUIElementRef copyAXWindow(AXUIElementRef app, CGWindowID wid) {
     return found;
 }
 
+// Brings a window on another Space (also full screen) to the front; macOS switches to that Space.
+static BOOL frontOnOtherSpace(pid_t pid, CGWindowID wid) {
+    if (!preview_other_space_windows(@[ @(wid) ]).count) return NO;
+    // Private, looked up at run time: without it the app is just activated.
+    static CGError (*setFront)(ProcessSerialNumber *, uint32_t, uint32_t);
+    static OSStatus (*psnForPID)(pid_t, ProcessSerialNumber *);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      void *sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY);
+      if (sky) setFront = dlsym(sky, "_SLPSSetFrontProcessWithOptions");
+      psnForPID = dlsym(RTLD_DEFAULT, "GetProcessForPID");
+    });
+    ProcessSerialNumber psn;
+    return setFront && psnForPID && psnForPID(pid, &psn) == noErr && setFront(&psn, wid, 0x200) == kCGErrorSuccess; // 0x200 = by the user
+}
+
 static void focusWindow(pid_t pid, CGWindowID wid) {
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     AXUIElementSetMessagingTimeout(app, 1.0);
@@ -441,6 +501,9 @@ static void focusWindow(pid_t pid, CGWindowID wid) {
         AXUIElementPerformAction(w, kAXRaiseAction);
         AXUIElementSetAttributeValue(w, kAXMainAttribute, kCFBooleanTrue);
         CFRelease(w);
+    } else if (frontOnOtherSpace(pid, wid)) { // Accessibility doesn't know it there
+        CFRelease(app);
+        return;
     }
     CFRelease(app);
     [[NSRunningApplication runningApplicationWithProcessIdentifier:pid] activateWithOptions:0];

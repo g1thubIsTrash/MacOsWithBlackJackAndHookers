@@ -79,6 +79,7 @@ typedef struct {
     uint64_t energy; // ri_energy_nj
     pid_t owner;     // app the process belongs to – can't be asked any more once the process has ended
     uint64_t ownerStart; // 0 = unknown (process of another user)
+    BOOL app;            // has a Dock icon of its own → its own entry, whatever started it
 } sample_t;
 
 // All counters at one moment (sorted by pid).
@@ -100,6 +101,7 @@ typedef struct {
 // Name and executable of an app, noted while it runs – for the time after it was closed.
 @interface TBAppInfo : NSObject
 @property(copy) NSString *path, *name;
+@property(strong) NSImage *icon; // only of apps without a bundle: can't be looked up later
 @property int looks; // how often looked up: right after launch the process may still become another program
 @end
 @implementation TBAppInfo
@@ -254,6 +256,7 @@ static TBProc *groupFor(NSMutableDictionary<NSNumber *, TBProc *> *byApp, TBSnap
     if (g.closed && !g.name && info) {
         g.path = info.path;
         g.name = info.name;
+        g.icon = info.icon;
     }
     return g;
 }
@@ -268,9 +271,15 @@ static void noteApps(TBSnap *snap) {
     NSMutableDictionary<NSNumber *, TBAppInfo *> *infos = [NSMutableDictionary dictionaryWithCapacity:appInfos.count + 16];
     for (int i = 0; i < snap->count; i++) {
         sample_t *s = &snap->samples[i], *o = find(snap, s->owner), *old = findSame(latest, *s);
+        // Once an app, always an app (also while quitting).
+        if (old && old->app && !s->app) {
+            s->app = YES;
+            s->owner = s->pid;
+            o = s;
+        }
         s->ownerStart = o ? o->start : 0;
         // The app has ended before this helper of it: the helper still belongs to the app.
-        if (old && old->ownerStart && old->owner != s->pid) {
+        if (!s->app && old && old->ownerStart && old->owner != s->pid) {
             sample_t *app = find(snap, old->owner);
             if (!app || app->start != old->ownerStart) {
                 s->owner = old->owner;
@@ -286,8 +295,11 @@ static void noteApps(TBSnap *snap) {
         NSString *path = pathOf(s->owner);
         if (!path) continue;
         info.path = path;
-        // Only programs in a bundle have another name than their executable.
-        NSString *name = [path containsString:@".app/"] ? [NSRunningApplication runningApplicationWithProcessIdentifier:s->owner].localizedName : nil;
+        // Only programs in a bundle and apps have another name than their executable.
+        BOOL bundle = [path containsString:@".app/"];
+        NSRunningApplication *app = bundle || (o && o->app) ? [NSRunningApplication runningApplicationWithProcessIdentifier:s->owner] : nil;
+        NSString *name = app.localizedName;
+        if (!bundle && app.icon) info.icon = app.icon;
         info.name = name.length ? name : info.name ?: path.lastPathComponent;
     }
     appInfos = infos;
@@ -320,11 +332,17 @@ static TBSnap *takeSnap(BOOL withFootprint) {
     int n = proc_listallpids(pids, sizeof(pid_t) * cap);
     if (n < 0) n = 0;
     snap->samples = malloc(sizeof(sample_t) * (n ? n : 1));
+    // The system attributes an app started by another one (a game in CrossOver, an app started from
+    // the Terminal) to the starter – with a Dock icon of its own it is an app of its own.
+    NSMutableSet<NSNumber *> *dockApps = [NSMutableSet set];
+    for (NSRunningApplication *a in NSWorkspace.sharedWorkspace.runningApplications)
+        if (a.activationPolicy == NSApplicationActivationPolicyRegular) [dockApps addObject:@(a.processIdentifier)];
     NSMutableDictionary *foot = withFootprint ? [NSMutableDictionary dictionary] : nil;
     for (int i = 0; i < n; i++) {
         struct rusage_info_v6 ri;
         if (pids[i] <= 0 || proc_pid_rusage(pids[i], RUSAGE_INFO_V6, (rusage_info_t *)&ri) != 0) continue;
-        snap->samples[snap->count++] = (sample_t){pids[i], ri.ri_proc_start_abstime, ri.ri_energy_nj, ownerOf(pids[i]), 0};
+        BOOL app = [dockApps containsObject:@(pids[i])];
+        snap->samples[snap->count++] = (sample_t){pids[i], ri.ri_proc_start_abstime, ri.ri_energy_nj, app ? pids[i] : ownerOf(pids[i]), 0, app};
         foot[@(pids[i])] = @(ri.ri_phys_footprint);
     }
     free(pids);
@@ -367,6 +385,12 @@ void procs_reset(void) {
     appInfos = nil;
 }
 
+// Same program? Wine puts the executable into a new temporary folder on every start.
+static NSString *programKey(NSString *path) {
+    NSRange r = [path rangeOfString:@"/winetemp-"];
+    return r.location == NSNotFound ? path : [@"wine:" stringByAppendingString:path.lastPathComponent];
+}
+
 // An app closed and opened again (or several times) is one entry: add the ended runs to the
 // running app with the same executable, otherwise to each other.
 static NSArray<TBProc *> *mergeClosed(NSArray<TBProc *> *groups, NSDictionary<NSNumber *, TBProc *> *byApp) {
@@ -378,18 +402,18 @@ static NSArray<TBProc *> *mergeClosed(NSArray<TBProc *> *groups, NSDictionary<NS
         TBProc *g = byApp[key];
         if (g.closed) continue;
         g.path = appInfos[key].path;
-        TBProc *same = g.path ? byPath[g.path] : nil;
-        if (g.path && (!same || g.pid < same.pid)) byPath[g.path] = g; // several instances: always the same one
+        TBProc *same = g.path ? byPath[programKey(g.path)] : nil;
+        if (g.path && (!same || g.pid < same.pid)) byPath[programKey(g.path)] = g; // several instances: always the same one
     }
     NSMutableArray<TBProc *> *out = [NSMutableArray array];
     for (TBProc *g in groups) {
-        TBProc *same = g.closed && g.path ? byPath[g.path] : nil;
+        TBProc *same = g.closed && g.path ? byPath[programKey(g.path)] : nil;
         if (same) {
             same.watts += g.watts;
             same.memoryBytes += g.memoryBytes; // helpers that are still quitting
             continue;
         }
-        if (g.closed && g.path) byPath[g.path] = g;
+        if (g.closed && g.path) byPath[programKey(g.path)] = g;
         [out addObject:g];
     }
     return out;

@@ -783,11 +783,13 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     NSArray<DKItem *> *_items;
     NSMutableArray<NSString *> *_appOrder; // order of apps in the dock: pinned, then running ones
     NSMutableArray<NSString *> *_runOrder; // running, unpinned apps in launch order
-    NSSet<NSNumber *> *_windowPids;         // apps without a Dock icon that currently show a window
+    NSSet<NSNumber *> *_windowPids;         // apps without a Dock icon that have a window (last check)
     NSDictionary<NSString *, NSString *> *_badges;
     NSTimer *_hoverTimer, *_badgeTimer;
     dispatch_queue_t _badgeQueue;
     BOOL _badgeBusy;
+    NSSet<NSNumber *> *_regularPids;        // apps with a Dock icon at the last rebuild
+    BOOL _windowsBusy, _windowsAgain;       // window check running, another one requested meanwhile
     DKDockWindow *_popupWindow; // dock the open preview/list belongs to
     DKDockWindow *_holdWindow;  // dock currently being dragged over – stays visible
     BOOL _alwaysVisible; // shown until the next selection (shortcut)
@@ -829,6 +831,7 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
 
     // Badges are only read while a dock is visible (see updateBadgeTimer).
     [self refreshBadges];
+    [self refreshWindowApps];
 
     NSNotificationCenter *wc = NSWorkspace.sharedWorkspace.notificationCenter;
     [wc addObserver:self selector:@selector(appsChanged) name:NSWorkspaceDidLaunchApplicationNotification object:nil];
@@ -1009,33 +1012,85 @@ typedef NS_ENUM(NSInteger, DKDropAction) { DKDropNone, DKDropMove, DKDropOpenWit
     return it;
 }
 
-// Apps without a Dock icon of their own (menu bar apps, agents, this app) that currently show
-// a normal window. Checked on activation, launch/quit and when a dock appears – no polling.
+// A normal app with a Dock icon of its own – shown whether or not it has a window.
+static BOOL hasDockIcon(NSRunningApplication *ra) {
+    return ra.activationPolicy == NSApplicationActivationPolicyRegular && ra.bundleURL;
+}
+
+// Apps without a Dock icon of their own (menu bar apps, agents, this app) that have a window:
+// visible, minimized, or on another Space (also full screen). Asks other apps via
+// Accessibility where the window list alone doesn't tell – not on the main thread.
 static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps) {
     NSMutableSet<NSNumber *> *candidates = [NSMutableSet set];
     for (NSRunningApplication *ra in apps)
-        if (ra.activationPolicy != NSApplicationActivationPolicyRegular || !ra.bundleURL)
-            [candidates addObject:@(ra.processIdentifier)];
+        if (!hasDockIcon(ra)) [candidates addObject:@(ra.processIdentifier)];
     NSMutableSet<NSNumber *> *found = [NSMutableSet set];
     if (!candidates.count) return found;
-    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    NSMutableDictionary<NSNumber *, NSMutableArray<NSNumber *> *> *unsure = [NSMutableDictionary dictionary]; // pid → windows
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
     for (NSDictionary *w in (__bridge NSArray *)list) {
         NSNumber *pid = w[(id)kCGWindowOwnerPID];
-        if (![candidates containsObject:pid] || [w[(id)kCGWindowLayer] intValue] != 0) continue; // normal windows only
+        if (![candidates containsObject:pid] || [found containsObject:pid]) continue;
+        int layer = [w[(id)kCGWindowLayer] intValue];
+        if (layer < 0 || layer >= kCGDockWindowLevel) continue; // desktop, menus, overlays
         if ([w[(id)kCGWindowAlpha] doubleValue] <= 0) continue;
         CGRect r;
         if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
         if (r.size.width < 80 || r.size.height < 60) continue; // tiny helper windows
-        [found addObject:pid];
+        BOOL onScreen = [w[(id)kCGWindowIsOnscreen] boolValue];
+        if (onScreen && layer == 0) {
+            [found addObject:pid];
+        } else if (onScreen || [w[(id)kCGWindowName] length]) { // floating, minimized, on another Space – or just a hidden helper
+            if (!unsure[pid]) unsure[pid] = [NSMutableArray array];
+            [unsure[pid] addObject:w[(id)kCGWindowNumber]];
+        }
     }
     if (list) CFRelease(list);
+    for (NSNumber *pid in unsure) {
+        if ([found containsObject:pid]) continue;
+        if (preview_other_space_windows(unsure[pid]).count) {
+            [found addObject:pid];
+            continue;
+        }
+        NSDictionary<NSNumber *, NSString *> *ax = preview_ax_windows(pid.intValue);
+        for (NSNumber *wid in unsure[pid])
+            if ([ax[wid] isEqualToString:(__bridge NSString *)kAXStandardWindowSubrole]) [found addObject:pid];
+    }
     return found;
 }
 
-// Re-check the windows of apps without a Dock icon; rebuild only if something changed.
+// Looks for windows of apps without a Dock icon and for apps that got (or lost) their Dock icon
+// after launch: games in Wine/CrossOver start as background processes, macOS sends no launch
+// notification for them. Runs on activation, when a dock appears and regularly while one is
+// visible; rebuilds only if something changed.
 - (void)refreshWindowApps {
-    NSSet *pids = pidsWithWindows(NSWorkspace.sharedWorkspace.runningApplications);
-    if (![pids isEqualToSet:_windowPids ?: [NSSet set]]) [self rebuild];
+    if (_windowsBusy) {
+        _windowsAgain = YES;
+        return;
+    }
+    _windowsBusy = YES;
+    NSArray<NSRunningApplication *> *apps = NSWorkspace.sharedWorkspace.runningApplications;
+    if (!_badgeQueue) _badgeQueue = dispatch_queue_create("dock.badges", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(_badgeQueue, ^{
+      NSSet<NSNumber *> *pids = pidsWithWindows(apps);
+      dispatch_async(dispatch_get_main_queue(), ^{
+        self->_windowsBusy = NO;
+        BOOL changed = ![pids isEqualToSet:self->_windowPids ?: [NSSet set]];
+        self->_windowPids = pids;
+        if (changed || ![[self dockIconPids] isEqualToSet:self->_regularPids ?: [NSSet set]]) [self appsChanged];
+        if (self->_windowsAgain) {
+            self->_windowsAgain = NO;
+            [self refreshWindowApps];
+        }
+      });
+    });
+}
+
+- (NSSet<NSNumber *> *)dockIconPids {
+    NSMutableSet<NSNumber *> *pids = [NSMutableSet set];
+    for (NSRunningApplication *ra in NSWorkspace.sharedWorkspace.runningApplications)
+        if (hasDockIcon(ra)) [pids addObject:@(ra.processIdentifier)];
+    return pids;
 }
 
 - (NSSet<NSString *> *)pinnedApps {
@@ -1070,13 +1125,13 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
     NSSet<NSString *> *pinned = [NSSet setWithArray:pinnedList];
 
     NSArray<NSRunningApplication *> *apps = ws.runningApplications;
-    _windowPids = pidsWithWindows(apps);
+    _regularPids = [self dockIconPids];
     NSMutableDictionary<NSString *, NSMutableArray<NSRunningApplication *> *> *running = [NSMutableDictionary dictionary]; // all instances per path
     NSMutableArray<NSString *> *runningPaths = [NSMutableArray array];
     NSMutableSet<NSString *> *withDockIcon = [NSMutableSet set];
     NSMutableArray<NSRunningApplication *> *fmApps = [NSMutableArray array], *setApps = [NSMutableArray array];
     for (NSRunningApplication *ra in apps) {
-        BOOL regular = ra.activationPolicy == NSApplicationActivationPolicyRegular && ra.bundleURL;
+        BOOL regular = hasDockIcon(ra);
         BOOL hasWindow = [_windowPids containsObject:@(ra.processIdentifier)];
         if (!regular && !hasWindow) continue;
         NSString *path = (ra.bundleURL ?: ra.executableURL).path.stringByStandardizingPath
@@ -1180,6 +1235,12 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
 
 // Timer only while at least one dock is visible; update immediately when shown.
 // In always-on mode the dock is visible all day: poll less often there.
+// Regularly while a dock is visible.
+- (void)refreshShown {
+    [self refreshBadges];
+    if (!_dragItem) [self refreshWindowApps];
+}
+
 - (void)updateBadgeTimer {
     BOOL anyShown = [self anyShown];
     NSTimeInterval interval = self.always ? kBadgeIntervalAlways : kBadgeInterval;
@@ -1191,7 +1252,7 @@ static NSSet<NSNumber *> *pidsWithWindows(NSArray<NSRunningApplication *> *apps)
         [self refreshBadges];
         _badgeTimer = [NSTimer scheduledTimerWithTimeInterval:interval
                                                        target:self
-                                                     selector:@selector(refreshBadges)
+                                                     selector:@selector(refreshShown)
                                                      userInfo:nil
                                                       repeats:YES];
         _badgeTimer.tolerance = interval / 4;

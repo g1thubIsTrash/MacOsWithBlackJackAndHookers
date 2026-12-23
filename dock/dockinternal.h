@@ -18,6 +18,12 @@ NSRect dock_popup_frame(NSRect anchor, NSSize size, NSScreen *screen, CGFloat ga
 // Side the dock sits on: 0 = bottom, 1 = left, 2 = right.
 int dock_popup_side(void);
 
+// Windows an app reports via Accessibility, also minimized ones, but only on the current Spaces:
+// window ID → subrole. nil if the query fails. Waits for the app: not on the main thread.
+NSDictionary<NSNumber *, NSString *> *preview_ax_windows(pid_t pid);
+// Those of the windows that are on a Space not shown right now (including full screen).
+NSSet<NSNumber *> *preview_other_space_windows(NSArray<NSNumber *> *ids);
+
 // Window preview (preview.m): the windows of all given instances of a program.
 // anchor = icon frame in screen coordinates.
 void preview_init(void);
