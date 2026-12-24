@@ -938,7 +938,7 @@ static const CGFloat kAdvWidth = 480, kAdvLabel = 150, kAdvListW = 170;
     p(@"Only processor and graphics chip count. Display, Wi-Fi, SSD and memory belong to no app, so the shares are "
       @"not shares of the watts in the menu bar.");
     p(@"Helpers that belong to an app (web content, background parts) are added to that app; one with its "
-      @"own Dock icon counts on its own, even if another app started it (a game in CrossOver). Programs started "
+      @"own Dock icon counts on its own, even if another app started it (a game in CrossOver, together with the Wine processes it needs). Programs started "
       @"within the time count from their start.");
     p([NSString stringWithFormat:@"An app you close stays in the list, marked “(closed)”, until the time shown no longer "
                                  @"includes it – otherwise the shares of all others would jump. Its last reading before the "

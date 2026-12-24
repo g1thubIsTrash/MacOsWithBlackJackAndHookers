@@ -266,6 +266,46 @@ static pid_t ownerOf(pid_t pid) {
     return owner > 0 ? owner : pid;
 }
 
+// An app started by another app (a game in CrossOver) is its own entry – so what runs only for it
+// must not stay with the starter:
+//   - Wine's own processes (wineserver, explorer.exe, services.exe …): to the Wine app started closest to them
+//   - Metal's shader compiler, one per app that uses it: to the app started last before it
+// Without such an app everything stays with the starter.
+static void assignHelpers(TBSnap *snap) {
+    typedef struct { sample_t *s; pid_t starter; BOOL wine; } started_t;
+    started_t apps[64];
+    int n = 0;
+    for (int i = 0; i < snap->count && n < 64; i++) {
+        sample_t *s = &snap->samples[i];
+        if (!s->app) continue;
+        pid_t starter = ownerOf(s->pid);
+        if (starter != s->pid) apps[n++] = (started_t){s, starter, [pathOf(s->pid) containsString:@"/winetemp-"]};
+    }
+    if (!n) return;
+    for (int i = 0; i < snap->count; i++) {
+        sample_t *s = &snap->samples[i];
+        if (s->app || s->owner == s->pid) continue;
+        BOOL candidate = NO;
+        for (int k = 0; k < n; k++) candidate |= apps[k].starter == s->owner;
+        if (!candidate) continue;
+        NSString *path = pathOf(s->pid), *file = path.lastPathComponent;
+        BOOL wine = [path containsString:@"/winetemp-"] || [file hasPrefix:@"wineloader"] || [file hasPrefix:@"wineserver"];
+        BOOL compiler = [file isEqualToString:@"MTLCompilerService"];
+        if (!wine && !compiler) continue;
+        sample_t *best = NULL;
+        uint64_t bestDistance = UINT64_MAX;
+        for (int k = 0; k < n; k++) {
+            sample_t *a = apps[k].s;
+            if (apps[k].starter != s->owner || (wine ? !apps[k].wine : a->start > s->start)) continue;
+            uint64_t distance = a->start > s->start ? a->start - s->start : s->start - a->start;
+            if (distance >= bestDistance) continue;
+            best = a;
+            bestDistance = distance;
+        }
+        if (best) s->owner = best->pid;
+    }
+}
+
 // Completes the owners and notes name and path of every app that wasn't known yet.
 static void noteApps(TBSnap *snap) {
     NSMutableDictionary<NSNumber *, TBAppInfo *> *infos = [NSMutableDictionary dictionaryWithCapacity:appInfos.count + 16];
@@ -354,6 +394,7 @@ static TBSnap *takeSnap(BOOL withFootprint) {
     snap.footprint = foot;
     snap->time = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     NSDictionary<NSNumber *, TBAppInfo *> *before = appInfos;
+    assignHelpers(snap);
     noteApps(snap);
     noteGone(snap, before);
     latest = snap;

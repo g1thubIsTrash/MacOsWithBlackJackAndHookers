@@ -15,7 +15,8 @@ for new features).
 - Window previews: also windows on another Space or in full screen, and windows above the normal level (full
   screen games, “always on top”). Clicking such a preview switches to its Space.
 - Energy and RAM menu: an app started by another one (a game in CrossOver) has its own entry instead of being
-  counted for the app that started it.
+  counted for the app that started it. What runs only for it – Wine's own processes, Metal's shader
+  compiler – counts for the game too.
 
 ## 0.3.0
 
