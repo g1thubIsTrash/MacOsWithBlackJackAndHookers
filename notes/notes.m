@@ -144,6 +144,22 @@ static NTMode parseNote(NSString *text, NSString **title, NSMutableArray<NTItem 
     return todos ? NTModeTodo : NTModeList;
 }
 
+// A line pasted into a list, with or without a list mark.
+static NTItem *itemFromLine(NSString *l) {
+    NSRange all = NSMakeRange(0, l.length);
+    NTItem *it = [NTItem new];
+    NSTextCheckingResult *m = [todoRE() firstMatchInString:l options:0 range:all];
+    if (m) {
+        it.done = ![[l substringWithRange:[m rangeAtIndex:2]] isEqualToString:@" "];
+        it.text = [l substringWithRange:[m rangeAtIndex:3]];
+    } else if ((m = [bulletRE() firstMatchInString:l options:0 range:all])) {
+        it.text = [l substringWithRange:[m rangeAtIndex:2]];
+    }
+    if (m) it.level = levelOf([l substringWithRange:[m rangeAtIndex:1]]);
+    else it.text = [l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    return it;
+}
+
 static NSString *serializeList(NSString *title, NSArray<NTItem *> *items, NTMode mode) {
     NSMutableString *s = [NSMutableString stringWithFormat:@"%@\n", title ?: @""];
     for (NTItem *it in items) {
@@ -187,7 +203,29 @@ static NSString *serializeList(NSString *title, NSArray<NTItem *> *items, NTMode
 @interface NTWrapField : NSTextField
 @end
 
+@class NTListView;
+
+// The editor inside the fields. Every item is a field of its own, so text can't be selected across
+// them: dragging out of a field selects whole rows instead (NTListView).
+@interface NTFieldEditor : NSTextView
+@end
+
+@interface NTFieldCell : NSTextFieldCell
+@end
+@implementation NTFieldCell
+- (NSTextView *)fieldEditorForView:(NSView *)v {
+    static NTFieldEditor *editor; // the notes are in one window
+    if (!editor) {
+        editor = [NTFieldEditor new];
+        editor.fieldEditor = YES;
+        editor.allowsUndo = YES;
+    }
+    return editor;
+}
+@end
+
 @implementation NTWrapField
++ (Class)cellClass { return NTFieldCell.class; }
 - (NSSize)intrinsicContentSize {
     CGFloat width = NSWidth(self.frame);
     if (width <= 0) return [super intrinsicContentSize];
@@ -214,9 +252,99 @@ static NSString *serializeList(NSString *title, NSArray<NTItem *> *items, NTMode
 - (void)setNoteText:(NSString *)text mode:(NTMode)mode;
 - (NSString *)noteText;
 - (void)focusTitle;
+// Selected rows
+- (NSInteger)rowAt:(NSEvent *)e;
+- (void)selectFrom:(NSInteger)from to:(NSInteger)to;
+- (void)takeRows;
+- (void)selectAllRows;
+- (BOOL)hasRows;
+- (BOOL)extendTo:(NSInteger)tag;
+- (void)fieldActive:(NSInteger)tag;
+- (NSMenu *)rowMenu;
+- (BOOL)pasteLines:(NSString *)text at:(NSInteger)tag;
 @end
 
 static const NSInteger kTitleTag = -1, kAddTag = -2;
+
+@implementation NTFieldEditor {
+    BOOL _dragging;
+    NSUInteger _anchor;
+}
+- (NSUndoManager *)undoManager { return self.window.undoManager; } // not the list's: that one is for rows
+- (NSTextField *)field { return (NSTextField *)self.delegate; }
+- (NTListView *)list { return (NTListView *)self.field.delegate; }
+
+// A plain click and drag is handled here, everything else (double-click, ⇧, dragging selected
+// text) by the system. No event loop: see NTHandle.
+- (void)mouseDown:(NSEvent *)e {
+    _dragging = NO;
+    NSUInteger i = [self characterIndexForInsertionAtPoint:[self convertPoint:e.locationInWindow fromView:nil]];
+    NSEventModifierFlags mods = e.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl |
+                                                   NSEventModifierFlagOption | NSEventModifierFlagCommand);
+    if (e.clickCount != 1 || mods || NSLocationInRange(i, self.selectedRange)) {
+        [super mouseDown:e];
+        return;
+    }
+    _dragging = YES;
+    _anchor = i;
+    self.selectedRange = NSMakeRange(i, 0);
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (!_dragging) {
+        [super mouseDragged:e];
+        return;
+    }
+    NSInteger own = self.field.tag, row = [self.list rowAt:e];
+    if (own != kAddTag && row != own) {
+        self.selectedRange = NSMakeRange(_anchor, 0);
+        [self.list selectFrom:own to:row];
+        return;
+    }
+    [self.list selectFrom:NSNotFound to:NSNotFound];
+    NSUInteger i = [self characterIndexForInsertionAtPoint:[self convertPoint:e.locationInWindow fromView:nil]];
+    self.selectedRange = NSMakeRange(MIN(i, _anchor), i > _anchor ? i - _anchor : _anchor - i);
+}
+- (void)mouseUp:(NSEvent *)e {
+    if (!_dragging) {
+        [super mouseUp:e];
+        return;
+    }
+    _dragging = NO;
+    if (self.list.hasRows) [self.list takeRows];
+}
+// ⌘A: the text of the field, again (or in an empty field): all rows.
+- (void)selectAll:(id)sender {
+    if (self.selectedRange.length == self.string.length) [self.list selectAllRows];
+    else [super selectAll:sender];
+}
+- (void)paste:(id)sender {
+    if (![self.list pasteLines:[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] at:self.field.tag]) [super paste:sender];
+}
+- (void)pasteAsPlainText:(id)sender { [self paste:sender]; }
+@end
+
+// The click that starts editing goes to the field, so its drag arrives here.
+@implementation NTWrapField (Rows)
+- (BOOL)becomeFirstResponder {
+    [(NTListView *)self.delegate fieldActive:self.tag];
+    return [super becomeFirstResponder];
+}
+- (void)mouseDown:(NSEvent *)e {
+    if ((e.modifierFlags & NSEventModifierFlagShift) && [(NTListView *)self.delegate extendTo:self.tag]) return;
+    [super mouseDown:e];
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (self.currentEditor) [self.currentEditor mouseDragged:e];
+}
+- (void)mouseUp:(NSEvent *)e {
+    if (self.currentEditor) [self.currentEditor mouseUp:e];
+}
+- (void)rightMouseDown:(NSEvent *)e {
+    NTListView *list = (NTListView *)self.delegate;
+    if (list.hasRows) [NSMenu popUpContextMenu:list.rowMenu withEvent:e forView:list];
+    else [super rightMouseDown:e];
+}
+@end
 
 @implementation NTListView {
     NSStackView *_stack;
@@ -227,6 +355,10 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     NSMutableArray<NSNumber *> *_visible;                    // tags of the fields in display order
     NSBox *_dropLine;                                        // insertion mark while dragging
     BOOL _showChecked;
+    NSInteger _selFrom, _selTo; // selected rows: tags of both ends, NSNotFound = none
+    NSInteger _dragFrom;
+    NSInteger _active, _before; // the active row or field and the one before it (⇧-click)
+    NSUndoManager *_undo;       // deleted rows
 }
 
 - (instancetype)initWithFrame:(NSRect)f {
@@ -236,6 +368,8 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     _rows = [NSMutableDictionary dictionary];
     _visible = [NSMutableArray array];
     _showChecked = YES;
+    _selFrom = _selTo = NSNotFound;
+    _undo = [NSUndoManager new];
     NSScrollView *sv = [[NSScrollView alloc] initWithFrame:self.bounds];
     sv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     sv.hasVerticalScroller = YES;
@@ -270,6 +404,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
 
 - (void)setNoteText:(NSString *)text mode:(NTMode)mode {
     NSString *title = @"";
+    [_undo removeAllActions];
     [_items removeAllObjects];
     parseNote(text, &title, _items);
     _title = title;
@@ -374,6 +509,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
     [_fields removeAllObjects];
     [_rows removeAllObjects];
     [_visible removeAllObjects];
+    _selFrom = _selTo = _active = _before = NSNotFound;
     NSTextField *title = [self field:_title tag:kTitleTag font:[NSFont boldSystemFontOfSize:16]];
     title.placeholderString = @"Title";
     [self addFull:title];
@@ -407,6 +543,7 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
 }
 
 - (void)changed {
+    [_undo removeAllActions]; // bringing back deleted rows would drop this change
     if (_onChange) _onChange();
 }
 
@@ -475,6 +612,215 @@ static const NSInteger kTitleTag = -1, kAddTag = -2;
         return;
     } else if (f.tag < (NSInteger)_items.count) _items[f.tag].text = f.stringValue;
     [self changed];
+}
+
+// ---------- Selected rows ----------
+// Whole rows, to copy, cut or delete several at once: drag across rows, ⇧-click, ⇧↑/⇧↓ or ⌘A twice.
+// The list itself is the first responder then.
+
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)canBecomeKeyView { return NO; } // not with Tab
+- (NSUndoManager *)undoManager { return _undo; }
+- (BOOL)hasRows { return _selFrom != NSNotFound; }
+
+- (NSView *)viewFor:(NSInteger)tag { return tag == kTitleTag ? _fields[@(tag)] : _rows[@(tag)]; }
+
+// Rows that can be selected, in display order: all but “+ List item”.
+- (NSArray<NSNumber *> *)selectable {
+    NSMutableArray *a = [_visible mutableCopy];
+    [a removeObject:@(kAddTag)];
+    return a;
+}
+
+- (NSArray<NSNumber *> *)selected {
+    NSArray<NSNumber *> *all = [self selectable];
+    NSUInteger a = [all indexOfObject:@(_selFrom)], b = [all indexOfObject:@(_selTo)];
+    if (a == NSNotFound || b == NSNotFound) return @[];
+    return [all subarrayWithRange:NSMakeRange(MIN(a, b), MAX(a, b) - MIN(a, b) + 1)];
+}
+
+// The row at the mouse, or the nearest one above it.
+- (NSInteger)rowAt:(NSEvent *)e {
+    NSView *doc = _stack.superview;
+    CGFloat y = [doc convertPoint:e.locationInWindow fromView:nil].y;
+    NSInteger row = kTitleTag;
+    for (NSNumber *t in [self selectable]) {
+        NSView *v = [self viewFor:t.integerValue];
+        if (NSMinY([doc convertRect:v.bounds fromView:v]) <= y) row = t.integerValue;
+    }
+    return row;
+}
+
+- (void)selectFrom:(NSInteger)from to:(NSInteger)to {
+    if (from == _selFrom && to == _selTo) return;
+    for (NSNumber *t in [self selected]) [self viewFor:t.integerValue].layer.backgroundColor = nil;
+    _selFrom = from;
+    _selTo = to;
+    if (from != NSNotFound) _active = from;
+    for (NSNumber *t in [self selected]) {
+        NSView *v = [self viewFor:t.integerValue];
+        v.wantsLayer = YES;
+        v.layer.cornerRadius = 4;
+        v.layer.backgroundColor = [NSColor.controlAccentColor colorWithAlphaComponent:0.3].CGColor;
+    }
+    if (to == NSNotFound) return;
+    NSView *end = [self viewFor:to];
+    [end scrollRectToVisible:end.bounds];
+}
+
+- (void)takeRows { [self.window makeFirstResponder:self]; }
+
+- (BOOL)resignFirstResponder {
+    [self selectFrom:NSNotFound to:NSNotFound];
+    return YES;
+}
+
+- (void)selectAllRows {
+    NSArray<NSNumber *> *all = [self selectable];
+    [self takeRows];
+    [self selectFrom:all.firstObject.integerValue to:all.lastObject.integerValue];
+}
+- (void)selectAll:(id)sender { [self selectAllRows]; }
+
+// The window makes a clicked field active before the field gets the click: note the one before it.
+- (void)fieldActive:(NSInteger)tag {
+    _before = _active;
+    _active = tag;
+}
+
+// ⇧-click: from the row being edited (or where the selection began) to this one.
+- (BOOL)extendTo:(NSInteger)tag {
+    NSInteger from = _before;
+    if (tag == kAddTag || ![[self selectable] containsObject:@(from)]) return NO;
+    [self takeRows];
+    [self selectFrom:from to:tag];
+    return YES;
+}
+
+// Dragging from beside the text.
+- (void)mouseDown:(NSEvent *)e {
+    [self selectFrom:NSNotFound to:NSNotFound];
+    _dragFrom = [self rowAt:e];
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (self.window.firstResponder != self) [self takeRows];
+    [self selectFrom:_dragFrom to:[self rowAt:e]];
+}
+
+- (void)keyDown:(NSEvent *)e { [self interpretKeyEvents:@[ e ]]; }
+- (void)insertText:(id)s { }
+- (void)extend:(NSInteger)dir {
+    NSArray<NSNumber *> *all = [self selectable];
+    NSUInteger i = [all indexOfObject:@(_selTo)];
+    if (i == NSNotFound || (dir < 0 && i == 0) || (dir > 0 && i + 1 >= all.count)) return;
+    [self selectFrom:_selFrom to:all[i + dir].integerValue];
+}
+- (void)moveUpAndModifySelection:(id)s { [self extend:-1]; }
+- (void)moveDownAndModifySelection:(id)s { [self extend:1]; }
+- (void)leaveRows {
+    if (self.hasRows) [self focus:_selTo caret:-1];
+}
+- (void)moveUp:(id)s { [self leaveRows]; }
+- (void)moveDown:(id)s { [self leaveRows]; }
+- (void)insertNewline:(id)s { [self leaveRows]; }
+- (void)cancelOperation:(id)s {
+    if (self.hasRows) [self leaveRows];
+    else [self.nextResponder tryToPerform:_cmd with:s];
+}
+
+// As in the file (Markdown), indentation relative to the outermost selected item.
+- (NSString *)selectedText {
+    NSArray<NSNumber *> *sel = [self selected];
+    NSMutableArray<NTItem *> *items = [NSMutableArray array];
+    NSInteger min = kMaxLevel;
+    for (NSNumber *t in sel)
+        if (t.integerValue >= 0) min = MIN(min, _items[t.unsignedIntegerValue].level);
+    for (NSNumber *t in sel) {
+        if (t.integerValue < 0) continue;
+        NTItem *it = _items[t.unsignedIntegerValue], *c = [NTItem new];
+        c.text = it.text;
+        c.done = it.done;
+        c.level = it.level - min;
+        [items addObject:c];
+    }
+    NSString *s = serializeList(_title, items, _mode);
+    if (![sel containsObject:@(kTitleTag)]) s = [s substringFromIndex:_title.length + 1];
+    return [s hasSuffix:@"\n"] ? [s substringToIndex:s.length - 1] : s;
+}
+
+- (void)copy:(id)sender {
+    if (!self.hasRows) return;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:[self selectedText] forType:NSPasteboardTypeString];
+}
+- (void)cut:(id)sender {
+    [self copy:sender];
+    [self delete:sender];
+}
+
+// Undo and redo both go back to the items as they were.
+- (void)restore:(NSArray<NTItem *> *)items {
+    [[_undo prepareWithInvocationTarget:self] restore:[self snapshot]];
+    [_items setArray:items];
+    [self rebuild];
+    if (_onChange) _onChange();
+}
+- (NSArray<NTItem *> *)snapshot {
+    NSMutableArray *a = [NSMutableArray array];
+    for (NTItem *it in _items) {
+        NTItem *c = [NTItem new];
+        c.text = it.text;
+        c.done = it.done;
+        c.level = it.level;
+        [a addObject:c];
+    }
+    return a;
+}
+
+// The title stays.
+- (void)delete:(id)sender {
+    NSMutableIndexSet *gone = [NSMutableIndexSet indexSet];
+    for (NSNumber *t in [self selected])
+        if (t.integerValue >= 0) [gone addIndex:t.unsignedIntegerValue];
+    if (!gone.count) return;
+    NSMutableArray<NTItem *> *left = [[self snapshot] mutableCopy];
+    [left removeObjectsAtIndexes:gone];
+    normalizeLevels(left);
+    [self restore:left];
+}
+- (void)deleteBackward:(id)sender { [self delete:sender]; }
+- (void)deleteForward:(id)sender { [self delete:sender]; }
+
+- (BOOL)validateMenuItem:(NSMenuItem *)it {
+    SEL a = it.action;
+    return a == @selector(copy:) || a == @selector(cut:) || a == @selector(delete:) ? self.hasRows : YES;
+}
+
+- (NSMenu *)rowMenu {
+    NSMenu *m = [NSMenu new];
+    [m addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@""];
+    [m addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@""];
+    [m addItemWithTitle:@"Delete" action:@selector(delete:) keyEquivalent:@""];
+    for (NSMenuItem *it in m.itemArray) it.target = self;
+    return m;
+}
+
+// Several lines pasted into an item become items below it (an empty item is replaced). NO: a
+// single line or the title – pasted as text.
+- (BOOL)pasteLines:(NSString *)text at:(NSInteger)tag {
+    if (tag == kTitleTag || !text) return NO;
+    NSMutableArray<NTItem *> *new = [NSMutableArray array];
+    for (NSString *l in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet])
+        if ([l stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].length) [new addObject:itemFromLine(l)];
+    if (new.count < 2) return NO;
+    NSUInteger at = tag == kAddTag ? [self appendOpen:@""] : (NSUInteger)tag;
+    NSInteger level = _items[at].level;
+    if (_items[at].text.length) at++;
+    else [_items removeObjectAtIndex:at];
+    for (NTItem *it in new) it.level = MIN(it.level + level, kMaxLevel);
+    [_items insertObjects:new atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, new.count)]];
+    [self restructure:(NSInteger)(at + new.count - 1) caret:-1];
+    return YES;
 }
 
 // ---------- Moving and indenting ----------

@@ -17,6 +17,10 @@ for new features).
 - Energy and RAM menu: an app started by another one (a game in CrossOver) has its own entry instead of being
   counted for the app that started it. What runs only for it – Wine's own processes, Metal's shader
   compiler – counts for the game too.
+- Notes: several items of a list or to-do list can be selected – drag across them, ⇧-click, ⇧↑/⇧↓ or ⌘A twice –
+  and copied, cut or deleted together (⌘Z brings them back). Several lines pasted into a list become items.
+- Timers: running timers can be changed. In the timer menu, **+1 min** makes one longer, the pencil opens it to
+  change the time left, name and snooze (for alarms the time).
 
 ## 0.3.0
 

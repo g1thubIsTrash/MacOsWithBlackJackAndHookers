@@ -149,7 +149,8 @@ and rings on time. With the lid closed nothing rings – macOS doesn't allow sou
 rings, the play/pause key (F8) stops it – on the lock screen it snoozes it (5 minutes, adjustable in Advanced Settings and per timer/alarm; stopping
 needs a login there). The quick timer buttons can be changed under Advanced Settings → Timer presets.
 Without the calendar – or with its timer section turned off – the timer symbol in the menu bar starts
-timers and alarms (Advanced Settings → Timer & Alarm → Menu bar icon).
+timers and alarms (Advanced Settings → Timer & Alarm → Menu bar icon). Click a running timer in the menu bar
+to add a minute (+1 min), change it (pencil) or cancel it (×).
 
 <p>
 <img src="docs/images/timer-menu.png" alt="Timer menu with a running timer" width="270">
@@ -165,7 +166,7 @@ The kind of a note – text, to-do list (like Google Keep), plain list or Markdo
 it is created and stays. In text notes, `+` at the top right inserts a to-do list or a list. The `#`
 button switches every note between editing and a rendered preview. In lists, Enter adds an
 item, ↑/↓ move between items, Tab/⇧Tab indent, ⌥⌘↑/↓ or the ≡ handle move items, checked items move to the
-bottom. Stored as Markdown (`- [ ]` / `- [x]` / `- `, two spaces per level).
+bottom. Drag across several items (or ⇧-click, ⌘A twice) to copy, cut or delete them together. Stored as Markdown (`- [ ]` / `- [x]` / `- `, two spaces per level).
 At the top you switch between “On this Mac” and WebDAV servers (add, edit, remove – also in Advanced
 Settings). For Nextcloud the server address is enough: the notes live in the “Notes” folder and show up in
 the Nextcloud Notes app. Each server keeps its own notes; changed on both sides → both versions are kept.

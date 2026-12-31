@@ -64,6 +64,7 @@ static NSString *const kHotKeyKey = @"clock.timerHotKey"; // shortcut for the �
 static const NSUInteger kBarNameMax = 14;                  // name of the next timer in the menu bar
 
 typedef NS_ENUM(NSInteger, TMKind) { TMTimer, TMAlarm };
+static const CGFloat kListWidth = 320, kCreateWidth = 266; // rows of the list menu / of the date menu
 
 static BOOL screenLocked(void) {
     NSDictionary *d = CFBridgingRelease(CGSessionCopyCurrentDictionary());
@@ -146,6 +147,8 @@ static NSString *formatDuration(NSTimeInterval s) {
     NSDatePicker *_editPicker;
     NSTextField *_editLabel;
     TMKind _editKind;
+    TMItem *_editing;     // the item being edited, nil = new one
+    NSDate *_editInitial; // what the picker showed at first
 }
 
 - (instancetype)init {
@@ -185,6 +188,19 @@ static NSString *formatDuration(NSTimeInterval s) {
     it.ident = NSUUID.UUID.UUIDString;
     [_items addObject:it];
     [self changed];
+}
+
+// nil once it went off or was cancelled.
+- (TMItem *)itemWithIdent:(NSString *)ident {
+    for (TMItem *it in _items)
+        if ([it.ident isEqualToString:ident]) return it;
+    return nil;
+}
+
+// Moves a timer's end; its total length changes by the same amount.
+- (void)setTimer:(TMItem *)it fire:(NSDate *)fire {
+    it.duration += [fire timeIntervalSinceDate:it.fire];
+    it.fire = fire;
 }
 
 - (void)removeIdent:(NSString *)ident {
@@ -368,7 +384,7 @@ static NSString *const kSavedPosKey = @"clock.timerItemPosition"; // own copy: m
         [menu addItem:none];
     }
     [menu addItem:NSMenuItem.separatorItem];
-    [self addCreateItems:menu];
+    [self addCreateItems:menu width:kListWidth];
     [self updateTick];
     return menu;
 }
@@ -706,7 +722,10 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 
 - (void)windowWillClose:(NSNotification *)n {
     if (n.object == _ringPanel) [self stopRinging];
-    if (n.object == _editPanel) _editPanel = nil;
+    if (n.object == _editPanel) {
+        _editPanel = nil;
+        _editing = nil;
+    }
 }
 
 - (NSString *)clockTime:(NSDate *)d {
@@ -724,10 +743,10 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 // Date menu: only the ways to start one – the list is behind the timer item.
 - (void)addMenuItems:(NSMenu *)menu {
     [menu addItem:[NSMenuItem sectionHeaderWithTitle:@"Timer & Alarm"]];
-    [self addCreateItems:menu];
+    [self addCreateItems:menu width:kCreateWidth];
 }
 
-- (void)addCreateItems:(NSMenu *)menu {
+- (void)addCreateItems:(NSMenu *)menu width:(CGFloat)width {
     // Quick timers
     NSMutableArray *labels = [NSMutableArray array];
     for (NSNumber *m in presets()) [labels addObject:presetLabel(m.doubleValue)];
@@ -738,9 +757,9 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     quick.controlSize = NSControlSizeSmall;
     quick.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
     [quick sizeToFit];
-    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 266, 30)];
-    quick.frame = NSMakeRect(14, 4, 266 - 28, quick.frame.size.height);
-    for (NSInteger i = 0; i < quick.segmentCount; i++) [quick setWidth:(266 - 28 - 8) / quick.segmentCount forSegment:i];
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, 30)];
+    quick.frame = NSMakeRect(14, 4, width - 28, quick.frame.size.height);
+    for (NSInteger i = 0; i < quick.segmentCount; i++) [quick setWidth:(width - 28 - 8) / quick.segmentCount forSegment:i];
     quick.toolTip = @"Start a timer";
     [row addSubview:quick];
     [menu addItem:clock_view_item(row)];
@@ -765,24 +784,43 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     }
 }
 
+// Time and name, then +1 min (timers), edit, cancel.
 - (NSMenuItem *)rowFor:(TMItem *)it {
-    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 266, 24)];
+    NSView *row = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, kListWidth, 24)];
+    __block CGFloat right = kListWidth - 14;
+    NSButton * (^icon)(NSString *, NSString *, SEL) = ^(NSString *symbol, NSString *tip, SEL action) {
+      NSButton *b = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:symbol accessibilityDescription:tip] target:self action:action];
+      b.bordered = NO;
+      b.contentTintColor = NSColor.secondaryLabelColor;
+      b.identifier = it.ident;
+      b.toolTip = tip;
+      right -= 18;
+      b.frame = NSMakeRect(right, 3, 18, 18);
+      right -= 4;
+      [row addSubview:b];
+      return b;
+    };
+    icon(@"xmark.circle.fill", @"Cancel", @selector(cancelItem:));
+    icon(@"pencil.circle.fill", @"Edit…", @selector(editItem:));
+    if (it.kind == TMTimer) {
+        NSButton *plus = [NSButton buttonWithTitle:@"+1 min" target:self action:@selector(addMinute:)];
+        plus.controlSize = NSControlSizeSmall;
+        plus.font = [NSFont systemFontOfSize:NSFont.smallSystemFontSize];
+        plus.identifier = it.ident;
+        plus.toolTip = @"One minute longer";
+        [plus sizeToFit];
+        right -= NSWidth(plus.frame);
+        [plus setFrameOrigin:NSMakePoint(right, round((24 - NSHeight(plus.frame)) / 2))];
+        right -= 4;
+        [row addSubview:plus];
+    }
     NSTextField *l = [NSTextField labelWithString:@""];
     l.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightRegular];
-    l.frame = NSMakeRect(14, 3, 266 - 14 - 34, 18);
+    l.frame = NSMakeRect(14, 3, right - 14, 18);
     l.lineBreakMode = NSLineBreakByTruncatingTail;
     l.identifier = it.ident;
     [row addSubview:l];
     [_menuLabels addObject:l];
-    NSButton *x = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"xmark.circle.fill" accessibilityDescription:@"Cancel"]
-                                     target:self
-                                     action:@selector(cancelItem:)];
-    x.bordered = NO;
-    x.contentTintColor = NSColor.secondaryLabelColor;
-    x.identifier = it.ident;
-    x.frame = NSMakeRect(266 - 14 - 18, 3, 18, 18);
-    x.toolTip = @"Cancel";
-    [row addSubview:x];
     [self updateLabel:l item:it];
     return clock_view_item(row);
 }
@@ -798,9 +836,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 
 - (void)updateMenuLabels {
     for (NSTextField *l in _menuLabels) {
-        TMItem *it = nil;
-        for (TMItem *i in _items)
-            if ([i.ident isEqualToString:l.identifier]) it = i;
+        TMItem *it = [self itemWithIdent:l.identifier];
         if (it) [self updateLabel:l item:it];
         else {
             l.stringValue = @"done";
@@ -839,6 +875,20 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 - (void)cancelItem:(NSButton *)sender {
     [self removeIdent:sender.identifier];
     [self updateMenuLabels];
+}
+
+- (void)addMinute:(NSButton *)sender {
+    TMItem *it = [self itemWithIdent:sender.identifier];
+    if (!it) return;
+    [self setTimer:it fire:[it.fire dateByAddingTimeInterval:60]];
+    [self changed];
+    [self updateMenuLabels];
+}
+
+- (void)editItem:(NSButton *)sender {
+    TMItem *it = [self itemWithIdent:sender.identifier];
+    [sender.enclosingMenuItem.menu cancelTracking];
+    if (it) dispatch_async(dispatch_get_main_queue(), ^{ [self editPanel:it.kind item:it]; }); // after the menu has closed
 }
 
 - (void)installHelper {
@@ -971,7 +1021,12 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 - (void)newAlarm { [self editPanel:TMAlarm]; }
 
 // One window for both: switch at the top, then duration or time, name, Start.
-- (void)editPanel:(TMKind)kind {
+- (void)editPanel:(TMKind)kind { [self editPanel:kind item:nil]; }
+
+// item: change this one instead of starting a new one (its kind stays).
+- (void)editPanel:(TMKind)kind item:(TMItem *)item {
+    if (item || _editing) [_editPanel close]; // the open window is for something else
+    _editing = item;
     if (_editPanel) { // already open (shortcut pressed again): just switch
         _editKindSwitch.selectedSegment = kind;
         [self configurePicker];
@@ -983,7 +1038,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
                                             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
                                               backing:NSBackingStoreBuffered
                                                 defer:NO];
-    _editPanel.title = @"New Timer or Alarm";
+    _editPanel.title = !item ? @"New Timer or Alarm" : kind == TMTimer ? @"Edit Timer" : @"Edit Alarm";
     _editPanel.releasedWhenClosed = NO;
     _editPanel.hidesOnDeactivate = NO; // the app is never active in the background
     _editPanel.level = NSFloatingWindowLevel;
@@ -998,6 +1053,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     _editKindSwitch.frame = NSMakeRect((300 - 160) / 2, 170, 160, _editKindSwitch.frame.size.height);
     [_editKindSwitch setWidth:76 forSegment:0];
     [_editKindSwitch setWidth:76 forSegment:1];
+    _editKindSwitch.enabled = !item;
     [v addSubview:_editKindSwitch];
     _editPickerLabel = [NSTextField labelWithString:@""];
     _editPickerLabel.alignment = NSTextAlignmentRight;
@@ -1012,6 +1068,7 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     l2.frame = NSMakeRect(10, 96, 80, 22);
     [v addSubview:l2];
     _editLabel = [NSTextField textFieldWithString:@""];
+    _editLabel.stringValue = item.label ?: @"";
     _editLabel.placeholderString = @"optional";
     _editLabel.frame = NSMakeRect(98, 96, 186, 22);
     [v addSubview:_editLabel];
@@ -1026,9 +1083,10 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
     for (NSNumber *m in snoozeChoices()) {
         [_editSnooze addItemWithTitle:formatDuration(m.doubleValue * 60)];
         _editSnooze.lastItem.representedObject = m;
+        if (m.doubleValue == item.snooze) [_editSnooze selectItem:_editSnooze.lastItem];
     }
     [v addSubview:_editSnooze];
-    NSButton *ok = [NSButton buttonWithTitle:@"Start" target:self action:@selector(editDone)];
+    NSButton *ok = [NSButton buttonWithTitle:item ? @"Save" : @"Start" target:self action:@selector(editDone)];
     ok.keyEquivalent = @"\r";
     ok.frame = NSMakeRect(300 - 16 - 90, 12, 90, 30);
     [v addSubview:ok];
@@ -1044,43 +1102,58 @@ static void powerCallback(void *ref, io_service_t service, natural_t type, void 
 
 - (void)configurePicker {
     _editKind = _editKindSwitch.selectedSegment == 1 ? TMAlarm : TMTimer;
-    _editPickerLabel.stringValue = _editKind == TMTimer ? @"Duration:" : @"Time:";
+    _editPickerLabel.stringValue = _editKind == TMAlarm ? @"Time:" : _editing ? @"Time left:" : @"Duration:";
     if (_editKind == TMTimer) {
         // A duration as a time of day in UTC: 00:25:00 = 25 minutes.
         _editPicker.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
         _editPicker.datePickerElements = NSDatePickerElementFlagHourMinuteSecond;
-        _editPicker.dateValue = [NSDate dateWithTimeIntervalSince1970:25 * 60];
+        _editPicker.dateValue = [NSDate dateWithTimeIntervalSince1970:_editing ? MAX(1, ceil(_editing.fire.timeIntervalSinceNow)) : 25 * 60];
     } else {
         _editPicker.timeZone = NSTimeZone.localTimeZone;
         _editPicker.datePickerElements = NSDatePickerElementFlagHourMinute;
         NSDate *def = [NSUserDefaults.standardUserDefaults objectForKey:@"clock.lastAlarm"];
-        _editPicker.dateValue = def ?: [NSCalendar.currentCalendar dateBySettingHour:7 minute:0 second:0 ofDate:NSDate.date options:0];
+        _editPicker.dateValue = _editing.fire ?: def ?: [NSCalendar.currentCalendar dateBySettingHour:7 minute:0 second:0 ofDate:NSDate.date options:0];
     }
+    _editInitial = _editPicker.dateValue;
     [_editPanel makeFirstResponder:_editPicker];
 }
 
 - (void)editDone {
     NSString *label = _editLabel.stringValue;
+    double snooze = [_editSnooze.selectedItem.representedObject doubleValue];
+    TMItem *old = [self itemWithIdent:_editing.ident]; // went off meanwhile: starts a new one
+    BOOL sameTime = old && [_editPicker.dateValue isEqualToDate:_editInitial]; // only name or snooze: keeps counting
     if (_editKind == TMTimer) {
         NSTimeInterval secs = fmod(_editPicker.dateValue.timeIntervalSince1970, 86400);
         if (secs < 1) {
             NSBeep();
             return;
         }
-        [self startTimer:secs label:label snooze:[_editSnooze.selectedItem.representedObject doubleValue]];
-    } else {
+        if (!old) [self startTimer:secs label:label snooze:snooze];
+        else if (!sameTime) [self setTimer:old fire:[NSDate dateWithTimeIntervalSinceNow:secs]];
+    } else if (!sameTime) {
         NSCalendar *c = NSCalendar.currentCalendar;
         NSDateComponents *hm = [c components:NSCalendarUnitHour | NSCalendarUnitMinute fromDate:_editPicker.dateValue];
         NSDate *fire = [c dateBySettingHour:hm.hour minute:hm.minute second:0 ofDate:NSDate.date options:0];
         if ([fire compare:NSDate.date] != NSOrderedDescending)
             fire = [c nextDateAfterDate:NSDate.date matchingHour:hm.hour minute:hm.minute second:0 options:NSCalendarMatchNextTime];
         [NSUserDefaults.standardUserDefaults setObject:_editPicker.dateValue forKey:@"clock.lastAlarm"];
-        TMItem *it = [TMItem new];
-        it.kind = TMAlarm;
-        it.label = label;
-        it.fire = fire;
-        it.snooze = [_editSnooze.selectedItem.representedObject doubleValue];
-        [self add:it];
+        if (old) old.fire = fire;
+        else {
+            TMItem *it = [TMItem new];
+            it.kind = TMAlarm;
+            it.label = label;
+            it.fire = fire;
+            it.snooze = snooze;
+            [self add:it];
+        }
+    }
+    if (old) {
+        old.label = label;
+        old.snooze = snooze;
+        [_tick invalidate]; // the seconds now change at another moment
+        _tick = nil;
+        [self changed];
     }
     [_editPanel close];
 }
