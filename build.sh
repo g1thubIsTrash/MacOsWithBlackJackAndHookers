@@ -3,10 +3,11 @@
 set -e
 cd "$(dirname "$0")"
 APP=MacOsWithBlackjackAndHookers
-VERSION=0.3.0
+VERSION=0.4.0
 rm -rf "$APP.app"
 mkdir -p "$APP.app/Contents/MacOS" "$APP.app/Contents/Resources"
-CGO_ENABLED=1 go build -ldflags="-s -w" -o "$APP.app/Contents/MacOS/$APP" .
+# -trimpath: no paths of this Mac (user name) in the program
+CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$APP.app/Contents/MacOS/$APP" .
 # Fan helper (runs as root, see fanhelper/fanhelper.c)
 clang -O2 -Wall -framework IOKit -framework CoreFoundation -o "$APP.app/Contents/Resources/fanhelper" fanhelper/fanhelper.c
 cp fanhelper/install.sh "$APP.app/Contents/Resources/install-fanhelper.sh"
